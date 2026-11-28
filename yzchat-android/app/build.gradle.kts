@@ -60,7 +60,7 @@ android {
     }
 
     sourceSets {
-        main {
+        getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")
         }
     }
