@@ -234,6 +234,17 @@ jobs:
           "$NM" -D --defined-only "$SO" | grep -q " T _ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: libyzchat.so does not define __hash_memory — the libc++ shim did not export the symbol, the app will crash at launch (run #132)"; exit 1; }
           "$NM" -D --undefined-only "$SO" | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" && { echo "FATAL: libyzchat.so still has an undefined __hash_memory reference"; exit 1; }
           echo "libyzchat.so defines __hash_memory (shim present)"
+          # The native camera backend links `libcamera2ndk.so` /
+          # `libmediandk.so` explicitly (see android_camera.rs —
+          # `ndk-sys` declares the Camera2 FFI but links neither
+          # library, and the NDK linker allows undefined symbols in
+          # a shared library, so a missing link only shows up as a
+          # loader crash on the phone, run #155). Guard it here:
+          # the library must carry DT_NEEDED for both.
+          READLINE="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READLINE" -d "$SO" | grep -q "libcamera2ndk.so" || { echo "FATAL: libyzchat.so has no DT_NEEDED for libcamera2ndk.so — the app will crash at launch with 'cannot locate symbol ACameraManager_create' (run #155)"; exit 1; }
+          "$READLINE" -d "$SO" | grep -q "libmediandk.so" || { echo "FATAL: libyzchat.so has no DT_NEEDED for libmediandk.so — the app will crash at launch on AImageReader symbols (run #155)"; exit 1; }
+          echo "libyzchat.so links camera2ndk and mediandk"
           MISSING=$("$NM" -D --undefined-only "$SO" | awk '$1 == "U" {print $2}' | grep "^_ZNSt6__ndk1" | sort -u | while read -r sym; do
             "$NM" -D --defined-only "$SO" | grep -q " $sym$" && continue
             "$NM" -D --defined-only "$STAGED" | grep -q " $sym$" && continue
@@ -266,7 +277,7 @@ jobs:
       - name: Verify libc++_shared.so is in the APK
         if: always()
         run: |
-          APK=$(find target -name '*.apk' -path '*apk*' | head -n 1)
+          APK="target/release/apk/yzchat.apk"
           test -n "$APK" || { echo "no APK found under target"; exit 1; }
           unzip -l "$APK" | grep -E "lib/arm64-v8a/(libyzchat|libc\+\+_shared)\.so"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from $APK — the app will crash at launch (run #132)"; exit 1; }
@@ -283,7 +294,12 @@ jobs:
       # aapt2 badging must not list application-debuggable.
       - name: Verify release signature
         run: |
-          APK=$(find target -name '*.apk' -path '*apk*' | head -n 1)
+          # Pinned to the signed, aligned APK: ndk-build2 leaves the
+          # unsigned intermediate `yzchat-unaligned.apk` next to it,
+          # and a `find ... | head -n 1` picked that file in run #155
+          # (verify failed on an unsigned APK, and the wrong file was
+          # uploaded as the artifact).
+          APK="target/release/apk/yzchat.apk"
           test -n "$APK" || { echo "no APK found under target"; exit 1; }
           APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
@@ -301,7 +317,9 @@ jobs:
         id: apk
         if: always()
         run: |
-          APK=$(find target -name '*.apk' -path '*apk*' | head -n 1)
+          # Same pin as the verify steps (see above): only the signed,
+          # aligned APK is a shippable artifact.
+          APK="target/release/apk/yzchat.apk"
           test -n "$APK" || { echo "no APK found under target"; exit 1; }
           echo "found APK: $APK"
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
