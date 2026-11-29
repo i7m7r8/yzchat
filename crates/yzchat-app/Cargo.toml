@@ -88,6 +88,20 @@ use_aapt2 = true
 resources = "android/res"
 assets = "assets"
 apk_name = "yzchat"
+# The Slint Android renderer is Skia, which is C++: the `cc` crate
+# links `c++_shared` by default on Android (cc 1.12,
+# `get_cpp_link_stdlib`), so libyzchat.so needs libc++_shared.so at
+# runtime. libc++ is NOT a system library — the NDK's copy is not the
+# OS copy, and it must ship inside the APK. Run #132's APK had no
+# libc++_shared.so, so on the user's Android 16 device the loader
+# fell back to the platform copy, which lacks
+# `std::__ndk1::__hash_memory`, and the app died at load with
+# `UnsatisfiedLinkError: dlopen failed: cannot locate symbol
+# "_ZNSt6__ndk113__hash_memoryEPKvm"`. cargo-apk2 copies
+# `runtime_libs/<android-abi>/*.so` into `lib/<abi>/` of the APK;
+# CI stages the exact NDK 27.2 copy the library was linked against
+# into this folder before the packaging step (see ci.yml).
+runtime_libs = "android/runtime-libs"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
