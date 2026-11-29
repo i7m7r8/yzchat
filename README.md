@@ -128,7 +128,11 @@ A peer-to-peer messenger where:
 - **mDNS / DHT discovery**: manual invite exchange + known-peer
   cache work, and the app starts a real mDNS browser at startup
   (`MdnsDiscovery` via `mdns-sd`) with a "Nearby on LAN" list in
-  the Contacts view. Pkarr/DNS lookup (opt-in only) is not built.
+  the Contacts view. Advertisements carry the device's real LAN
+  IPv4 address (private ranges preferred: 192.168/16, 10/8,
+  172.16/12), falling back to loopback only when no LAN address
+  exists — so discovered peers dial a reachable address. Pkarr/DNS
+  lookup (opt-in only) is not built.
 - **No audit**: the crypto is real, tested code, but it has not been
   independently audited. Do not rely on it for life-or-death
   communications yet.
@@ -138,10 +142,14 @@ A peer-to-peer messenger where:
   On Android the store key uses the encrypted-file fallback
   (`store-key.bin`, 0600, in the app-private data directory) because
   the keyring Android Keystore backend has never been exercised by
-  this app; there is no passphrase prompt on Android (no terminal),
-  the sticker/GIF pickers list nothing until the app layer reads APK
-  assets through `android::read_asset`, and the camera/mic/screen
-  capture backend is not built yet. See
+  this app. The passphrase can be set from the Settings page (it
+  wraps the same store key with Argon2id, exactly as the
+  command-line prompt does), and a locked store shows an unlock
+  screen in the app instead of failing at startup. The sticker/GIF
+  pickers read the shipped APK assets through `android::read_asset`
+  (NDK AssetManager), and mDNS advertisements carry the device's
+  real LAN IPv4 address and the node's bound UDP port. The
+  camera/mic/screen capture backend is not built yet. See
   [`crates/yzchat-app/android/README.md`](crates/yzchat-app/android/README.md).
 
 ## Quick start

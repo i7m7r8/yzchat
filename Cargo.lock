@@ -10266,11 +10266,13 @@ name = "yzchat-p2p"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "if-addrs",
  "iroh",
  "mdns-sd",
  "serde",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "yzchat-crypto",
 ]
@@ -10282,6 +10284,7 @@ dependencies = [
  "redb",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "yzchat-crypto",
 ]

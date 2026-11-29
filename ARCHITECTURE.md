@@ -235,16 +235,31 @@ build commands, permissions, icon, and limits — is in
   `android:allowBackup="false"` keeps Android auto-backup from
   copying the private files off the device.
 - Assets: the sticker and GIF packs ship in the APK under `assets/`
-  and are readable through the NDK `AssetManager`
-  (`android::read_asset`); the desktop code path that reads them
-  from the crate directory cannot work on a device.
+  and are read on Android through the NDK `AssetManager`
+  (`android::read_asset` / `list_asset_dir`, via `asset_bytes` /
+  `asset_names`), so the sticker/GIF pickers list the 8 stickers +
+  2 GIFs on a device; on desktop the same helpers read from the
+  crate directory. The Android asset path is only proven by a real
+  APK build / device run.
+- Passphrase on Android: the Settings page has an identity
+  passphrase field (set/change, current passphrase verified before
+  a change, wrong passphrase is an honest error, never a silent
+  re-key), and a locked store shows an unlock screen in the app
+  instead of failing at startup — both feed the same
+  Argon2id-wrapped store key (`key-wrap.bin`) the command-line
+  prompt uses.
+- mDNS advertises the device's real LAN IPv4 address
+  (`advertise_addr` in `discovery.rs`: `if-addrs` interface list,
+  private ranges preferred), loopback only when no LAN address
+  exists, and the fallback is logged — and the node's bound UDP
+  port (`advertise_port` from `Node::addr()`), so LAN peers learn
+  a dialable `LAN_IP:port`; port 0 is advertised only when the
+  endpoint has no IPv4 direct address yet, and that is logged.
 - Not yet proven: no APK has been built or run (no NDK in this
   sandbox; the CI `android-apk` job is the first real build), the
-  Android camera/mic/screen capture backend is not built yet, and
-  there is no passphrase entry UI on Android — first run without
-  `YZCHAT_PASSPHRASE` takes the generated-key path. CI builds
-  aarch64 only; armv7 is a one-line extension that has not been
-  verified.
+  Android camera/mic/screen capture backend is not built yet. CI
+  builds aarch64 only; armv7 is a one-line extension that has not
+  been verified.
 
 ## Threat model (summary)
 
