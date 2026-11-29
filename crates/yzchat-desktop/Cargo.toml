@@ -1,0 +1,19 @@
+[package]
+name = "yzchat-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "yzchat desktop binary: thin entry point over the yzchat-app library"
+
+# The desktop binary is `yzchat` (same binary name as before).
+[[bin]]
+name = "yzchat"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+yzchat-app = { path = "../yzchat-app" }
+
+[lints]
+workspace = true
