@@ -437,6 +437,32 @@ impl Store {
         self.list(CONTACTS)
     }
 
+    /// Delete a contact by peer id. Messages and conversations are
+    /// left in the store (the UI deletes the direct conversation
+    /// separately when the user deletes a contact).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_contact(&self, peer_id: &str) -> Result<()> {
+        self.remove(CONTACTS, peer_id)
+    }
+
+    /// Delete one value from a table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    fn remove(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(table)?;
+            t.remove(key)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Store a conversation.
     ///
     /// # Errors
@@ -453,6 +479,17 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn list_conversations(&self) -> Result<Vec<ConversationRecord>> {
         self.list(CONVERSATIONS)
+    }
+
+    /// Delete a conversation record by id. Its messages stay in the
+    /// store (orphaned but harmless) so deleting a chat never
+    /// destroys message history that a backup could still restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_conversation(&self, conversation_id: &str) -> Result<()> {
+        self.remove(CONVERSATIONS, conversation_id)
     }
 
     /// Store a message, maintaining the conversation, word and media
@@ -832,6 +869,7 @@ mod tests {
             display_name: "Alice".into(),
             safety_number: None,
             verified: false,
+            blocked: false,
             created_millis: 1,
         };
         store.put_contact(&contact).unwrap();
@@ -857,6 +895,7 @@ mod tests {
             display_name: "Alice".into(),
             safety_number: None,
             verified: false,
+            blocked: false,
             created_millis: 1,
         };
         store.put_contact(&contact).unwrap();

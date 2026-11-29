@@ -30,6 +30,12 @@ pub struct ContactRecord {
     pub safety_number: Option<String>,
     /// Whether the safety number has been verified.
     pub verified: bool,
+    /// Whether the peer is blocked: incoming frames from a blocked
+    /// peer are dropped and the contact is shown as blocked.
+    /// `#[serde(default)]` so contacts stored before blocking
+    /// existed still deserialize (as unblocked).
+    #[serde(default)]
+    pub blocked: bool,
     /// Unix millis of first contact.
     pub created_millis: u64,
 }
@@ -115,17 +121,34 @@ pub struct MediaRecord {
 }
 
 /// App settings.
+#[allow(clippy::struct_excessive_bools)]
+// The booleans are independent user settings, not a state machine;
+// an enum per toggle would be noise.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SettingsRecord {
     /// Display name for this identity.
     pub display_name: String,
     /// Whether to use the opt-in n0 relay for NAT traversal.
     pub use_n0_relay: bool,
+    /// TURN server URL for WebRTC relay (empty = none configured).
+    /// TURN credentials live here, in the encrypted store — never
+    /// in the plaintext `app-settings.json`.
+    #[serde(default)]
+    pub turn_url: String,
+    /// TURN username (empty = none configured).
+    #[serde(default)]
+    pub turn_username: String,
+    /// TURN credential / password (empty = none configured).
+    #[serde(default)]
+    pub turn_credential: String,
+    /// Force relay-only ICE candidates when a TURN server is set.
+    #[serde(default)]
+    pub turn_relay_only: bool,
     /// Whether to enable read receipts.
     pub read_receipts: bool,
     /// Whether to enable typing indicators.
     pub typing_indicators: bool,
-    /// Maximum video quality: "720p", "1080p", "4k".
+    /// Maximum video quality: "720p", "1080p", "4k", "4k60".
     pub max_video_quality: String,
 }
 
@@ -134,9 +157,48 @@ impl Default for SettingsRecord {
         Self {
             display_name: String::new(),
             use_n0_relay: false,
+            turn_url: String::new(),
+            turn_username: String::new(),
+            turn_credential: String::new(),
+            turn_relay_only: false,
             read_receipts: true,
             typing_indicators: true,
             max_video_quality: "1080p".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_record_parses_without_turn_fields() {
+        // Records written before TURN settings existed have no
+        // turn_* fields; they must still parse, with TURN off.
+        let old = serde_json::json!({
+            "display_name": "Ada",
+            "use_n0_relay": false,
+            "read_receipts": true,
+            "typing_indicators": true,
+            "max_video_quality": "1080p",
+        });
+        let settings: SettingsRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(settings.display_name, "Ada");
+        assert_eq!(settings.turn_url, "");
+        assert_eq!(settings.turn_username, "");
+        assert_eq!(settings.turn_credential, "");
+        assert!(!settings.turn_relay_only);
+        // And a record with TURN configured round-trips.
+        let settings = SettingsRecord {
+            turn_url: "turn:turn.example.org:3478".to_string(),
+            turn_username: "ada".to_string(),
+            turn_credential: "secret".to_string(),
+            turn_relay_only: true,
+            ..SettingsRecord::default()
+        };
+        let back: SettingsRecord =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert_eq!(back, settings);
     }
 }
