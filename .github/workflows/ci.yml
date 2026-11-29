@@ -162,8 +162,12 @@ jobs:
         run: cargo install cargo-ndk cargo-apk2 --locked
       # Wiring is in place: `mod android;` in main.rs and the cdylib
       # `[lib]` target in the app crate, so this job builds the APK.
+      # cpal links AAudio (`-laaudio`), which only exists in the NDK
+      # from API 26 — cargo-ndk defaults to platform 21, where the
+      # link fails with "unable to find library -laaudio", so pin the
+      # platform to the app's minSdk (26).
       - name: Build the Android shared library
-        run: cargo ndk -t aarch64-linux-android build -p yzchat-app --lib
+        run: cargo ndk --platform 26 -t aarch64-linux-android build -p yzchat-app --lib
       - name: Package the debug APK
         working-directory: crates/yzchat-app
         run: cargo apk2 build --target aarch64-linux-android
