@@ -27,20 +27,37 @@
 //!    microphone, notifications, media) through the Java activity.
 //!    `android_main` runs on android-activity's dedicated main-loop
 //!    thread, not the Java UI thread, so the actual
-//!    `requestPermissions` call is posted to the Java main thread with
-//!    `AndroidApp::run_on_java_main_thread`; the grant check itself
+//!    `requestPermissions` call is posted to the Java main thread
+//!    with `AndroidApp::run_on_java_main_thread`; the grant check itself
 //!    (`checkSelfPermission`) is a plain binder call and runs on any
 //!    thread. The permission dialog is asynchronous and its result is
 //!    delivered to the activity's `onRequestPermissionsResult`, which
 //!    NativeActivity does not forward to Rust, so callers must re-check
 //!    with `granted_runtime_permissions` when a call starts or media is
-//!    picked. `request_runtime_permissions` returns the permissions it
-//!    asked for, so the app knows what is still undecided.
+//!    picked — `call_permissions_granted` is the call-site check.
+//!    `request_runtime_permissions` returns the permissions it
+//!    asked for, so the app knows what is still undecided. The
+//!    legacy `READ_EXTERNAL_STORAGE` permission is only requested
+//!    on API 32 and below (see `runtime_permissions_for_sdk`).
 //! 4. Reads files shipped in the APK (`assets/`, e.g. the sticker and
 //!    GIF packs) through the NDK `AssetManager` (`read_asset`). The
 //!    desktop code paths that read those files from the crate directory
 //!    cannot work on a device, so the app layer uses this helper on
 //!    Android.
+//! 5. Platform services the call flow needs, all over JNI from Rust
+//!    (no Kotlin/Gradle layer): the system clipboard
+//!    (`copy_text_to_clipboard`, for the invite link), the Wi-Fi
+//!    multicast lock mDNS needs (`acquire_multicast_lock` /
+//!    `release_multicast_lock`), the foreground call service
+//!    (`start_call_service` / `stop_call_service`, backed by the
+//!    Java `org.yzchat.CallService` declared in the manifest), and
+//!    the MediaProjection screen-share bridge
+//!    (`start_android_screen_capture` /
+//!    `stop_android_screen_capture`, backed by the Java
+//!    `org.yzchat.ScreenCaptureActivity`). The JNI helpers that do
+//!    the work take a `&JavaVM` and an activity pointer, so they can
+//!    be type-checked for the Android target without an activity
+//!    (see the scratch check in `android/README.md`).
 //!
 //! Store key and the OS keychain: the app's store key handling lives in
 //! `main.rs` (`obtain_store_key`). It tries, in order, a local
@@ -83,7 +100,11 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
+    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.FOREGROUND_SERVICE_CAMERA",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
     "android.permission.CAMERA",
     "android.permission.RECORD_AUDIO",
     "android.permission.POST_NOTIFICATIONS",
@@ -92,6 +113,12 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.READ_MEDIA_AUDIO",
     "android.permission.READ_EXTERNAL_STORAGE",
 ];
+/// Legacy storage permission, only meaningful on API 32 and below
+/// (Android 8-12): on API 33+ it is superseded by the
+/// `READ_MEDIA_*` permissions, so
+/// [`runtime_permissions_for_sdk`] only includes it up to 32.
+/// It is declared in the manifest with `maxSdkVersion="32"`.
+pub const LEGACY_STORAGE_PERMISSION: &str = "android.permission.READ_EXTERNAL_STORAGE";
 /// Runtime ("dangerous") permissions: declared in the manifest, but
 /// Android only grants them after the user accepts a system dialog.
 /// These are the permissions the app requests at startup; a denied one
@@ -104,6 +131,7 @@ pub const RUNTIME_PERMISSIONS: &[&str] = &[
     "android.permission.READ_MEDIA_IMAGES",
     "android.permission.READ_MEDIA_VIDEO",
     "android.permission.READ_MEDIA_AUDIO",
+    "android.permission.READ_EXTERNAL_STORAGE",
 ];
 /// Permissions granted at install time; the app can rely on them from
 /// first launch.
@@ -111,7 +139,11 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
     "android.permission.ACCESS_WIFI_STATE",
+    "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+    "android.permission.FOREGROUND_SERVICE_CAMERA",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
 ];
 /// File name of the encrypted-file fallback for the store key, as used
 /// by `obtain_store_key` in `main.rs`.
@@ -215,9 +247,60 @@ pub fn read_asset_bytes(relative_path: &str) -> Option<Vec<u8>> {
 #[cfg(target_os = "android")]
 const PERMISSION_GRANTED: i32 = 0;
 
-/// The subset of [`RUNTIME_PERMISSIONS`] the user has already granted,
-/// checked synchronously through `Activity.checkSelfPermission` over
-/// JNI. This is a plain binder call, so it runs on any thread.
+/// Runtime permissions to request on a device at this SDK level:
+/// [`RUNTIME_PERMISSIONS`], except the legacy storage permission
+/// is only included on API 32 and below (Android 8-12), where
+/// file picking still needs it. On API 33+ it is superseded by
+/// the `READ_MEDIA_*` permissions and requesting it is ignored
+/// by the system, so it is left out rather than asked for on
+/// every launch and denied forever.
+#[must_use]
+pub fn runtime_permissions_for_sdk(sdk_int: i32) -> Vec<&'static str> {
+    RUNTIME_PERMISSIONS
+        .iter()
+        .copied()
+        .filter(|permission| *permission != LEGACY_STORAGE_PERMISSION || sdk_int <= 32)
+        .collect()
+}
+
+/// The device's SDK level (`android.os.Build.VERSION.SDK_INT`),
+/// read over JNI. Falls back to [`TARGET_SDK_VERSION`] when the
+/// read fails, so a failure never asks for the legacy storage
+/// permission by mistake.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn android_sdk_int(app: &slint::android::AndroidApp) -> i32 {
+    let Some(vm) = java_vm(app) else {
+        return TARGET_SDK_VERSION;
+    };
+    sdk_int_via_vm(&vm)
+}
+
+/// Read `Build.VERSION.SDK_INT` over JNI.
+#[cfg(target_os = "android")]
+fn sdk_int_via_vm(vm: &jni::JavaVM) -> i32 {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+        let version_class = env.find_class(jni::jni_str!("android/os/Build$VERSION"))?;
+        // `get_static_field` needs a `FieldSignature`, not a bare
+        // string: "I" with the `Int` primitive type.
+        // Safety: the signature string "I" and the `Int` type
+        // agree (SDK_INT is an `int` field).
+        let sig = unsafe {
+            jni::signature::FieldSignature::from_raw_parts(
+                jni::jni_str!("I"),
+                jni::signature::JavaType::Primitive(jni::signature::Primitive::Int),
+            )
+        };
+        let value = env.get_static_field(version_class, jni::jni_str!("SDK_INT"), sig)?;
+        value.i()
+    });
+    outcome.unwrap_or(TARGET_SDK_VERSION)
+}
+
+/// The subset of runtime permissions (for this device's SDK level)
+/// the user has already granted, checked synchronously through
+/// `Activity.checkSelfPermission` over JNI. This is a plain binder
+/// call, so it runs on any thread.
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn granted_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'static str> {
@@ -225,11 +308,37 @@ pub fn granted_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'st
         return Vec::new();
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    RUNTIME_PERMISSIONS
-        .iter()
-        .copied()
+    let sdk = android_sdk_int(app);
+    runtime_permissions_for_sdk(sdk)
+        .into_iter()
         .filter(|permission| permission_granted(&vm, activity_raw, permission))
         .collect()
+}
+
+/// Check whether one runtime permission is granted right now (for
+/// a call or a media pick), without requesting anything. Returns
+/// `false` when the activity is not published yet or the JNI call
+/// fails: callers treat that as "not granted" and surface a clear
+/// error instead of starting the call.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn runtime_permission_granted(app: &slint::android::AndroidApp, permission: &str) -> bool {
+    let Some(vm) = java_vm(app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    permission_granted(&vm, activity_raw, permission)
+}
+
+/// The runtime permissions a call needs, and whether they are all
+/// granted right now. The app calls this before starting a call
+/// (or a screen share) and refuses with a clear error when one is
+/// missing, instead of starting a call that cannot capture.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn call_permissions_granted(app: &slint::android::AndroidApp) -> bool {
+    runtime_permission_granted(app, "android.permission.CAMERA")
+        && runtime_permission_granted(app, "android.permission.RECORD_AUDIO")
 }
 
 /// Request every not-yet-granted runtime permission.
@@ -247,9 +356,9 @@ pub fn granted_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'st
 #[must_use]
 pub fn request_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'static str> {
     let granted = granted_runtime_permissions(app);
-    let missing: Vec<&'static str> = RUNTIME_PERMISSIONS
-        .iter()
-        .copied()
+    let sdk = android_sdk_int(app);
+    let missing: Vec<&'static str> = runtime_permissions_for_sdk(sdk)
+        .into_iter()
         .filter(|permission| !granted.contains(permission))
         .collect();
     if missing.is_empty() {
@@ -368,6 +477,485 @@ fn request_permissions_on_ui_thread(
     }
 }
 
+/// Copy text to the system clipboard (`ClipboardManager`), for
+/// example the invite link. Uses the published `AndroidApp`, so
+/// the Slint UI thread can call it without threading the activity
+/// through. Returns `false` when the activity is not published
+/// yet or the JNI call fails; callers keep the status text as the
+/// fallback and say the copy failed.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    copy_text_to_clipboard_via_vm(&vm, activity_raw, text)
+}
+
+/// Copy text to the clipboard over JNI. Split out from
+/// [`copy_text_to_clipboard`] so the JNI calls can be checked
+/// without an activity (see the scratch typecheck in the
+/// android README).
+#[cfg(target_os = "android")]
+fn copy_text_to_clipboard_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    text: &str,
+) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("clipboard")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        let label = env.new_string("yzchat")?;
+        let body = env.new_string(text)?;
+        let clip_data_class = env.find_class(jni::jni_str!("android/content/ClipData"))?;
+        let clip = env
+            .call_static_method(
+                clip_data_class,
+                jni::jni_str!("newPlainText"),
+                jni::jni_sig!(
+                    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"
+                ),
+                &[
+                    jni::objects::JValue::Object(label.as_ref()),
+                    jni::objects::JValue::Object(body.as_ref()),
+                ],
+            )?
+            .l()?;
+        env.call_method(
+            &manager,
+            jni::jni_str!("setPrimaryClip"),
+            jni::jni_sig!("(Landroid/content/ClipData;)V"),
+            &[jni::objects::JValue::Object(clip.as_ref())],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("yzchat: copy to clipboard failed: {error}");
+            false
+        }
+    }
+}
+
+/// The `WifiManager.MulticastLock` held while mDNS discovery runs,
+/// as a global reference so it survives the JNI frame that created
+/// it. `None` means no lock is held. mDNS multicast packets are
+/// dropped by Android's Wi-Fi stack without a lock, so LAN
+/// discovery silently finds nothing; the lock is acquired when
+/// mDNS starts and released when the app stops.
+#[cfg(target_os = "android")]
+static MULTICAST_LOCK: std::sync::Mutex<
+    Option<jni::objects::Global<jni::objects::JObject<'static>>>,
+> = std::sync::Mutex::new(None);
+
+/// Acquire the Wi-Fi multicast lock for mDNS discovery. Returns
+/// `true` when the lock is held afterwards (including when it was
+/// already held). Returns `false` when the activity is not
+/// published yet or the JNI call fails; mDNS still runs, but LAN
+/// discovery may find nothing on that device.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn acquire_multicast_lock() -> bool {
+    if let Ok(guard) = MULTICAST_LOCK.lock() {
+        if guard.is_some() {
+            return true;
+        }
+    }
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    acquire_multicast_lock_via_vm(&vm, activity_raw)
+}
+
+/// Acquire the multicast lock over JNI (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+#[cfg(target_os = "android")]
+fn acquire_multicast_lock_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject) -> bool {
+    let outcome = vm.attach_current_thread(
+        |env| -> jni::errors::Result<jni::objects::Global<jni::objects::JObject<'static>>> {
+            // Safety: `activity_raw` is the live activity
+            // reference, and the wrapper is a non-owning borrow
+            // tied to this JNI frame.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let service_name = env.new_string("wifi")?;
+            let wifi = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getSystemService"),
+                    jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                    &[jni::objects::JValue::Object(service_name.as_ref())],
+                )?
+                .l()?;
+            let tag = env.new_string("yzchat-mdns")?;
+            let lock = env
+                .call_method(
+                    &wifi,
+                    jni::jni_str!("createMulticastLock"),
+                    jni::jni_sig!(
+                        "(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;"
+                    ),
+                    &[jni::objects::JValue::Object(tag.as_ref())],
+                )?
+                .l()?;
+            env.call_method(
+                &lock,
+                jni::jni_str!("setReferenceCounted"),
+                jni::jni_sig!("(Z)V"),
+                &[jni::objects::JValue::Bool(false)],
+            )?
+            .v()?;
+            env.call_method(&lock, jni::jni_str!("acquire"), jni::jni_sig!("()V"), &[])?
+                .v()?;
+            env.new_global_ref(&lock)
+        },
+    );
+    match outcome {
+        Ok(global) => {
+            if let Ok(mut guard) = MULTICAST_LOCK.lock() {
+                *guard = Some(global);
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("yzchat: acquiring multicast lock failed: {error}");
+            false
+        }
+    }
+}
+
+/// Release the Wi-Fi multicast lock, if one is held. Safe to call
+/// when no lock is held. The global reference is dropped, which
+/// deletes it; if the activity is gone by now the `release()` call
+/// is skipped and the lock stays held until the process exits,
+/// which is the best that can be done without an activity.
+#[cfg(target_os = "android")]
+pub fn release_multicast_lock() {
+    let taken = MULTICAST_LOCK
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let Some(lock) = taken else {
+        return;
+    };
+    let Some(app) = android_app() else {
+        return;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return;
+    };
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        env.call_method(
+            lock.as_obj(),
+            jni::jni_str!("release"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?
+        .v()?;
+        Ok(())
+    });
+    if let Err(error) = outcome {
+        eprintln!("yzchat: releasing multicast lock failed: {error}");
+    }
+}
+
+/// Start the foreground service for an active call
+/// (`org.yzchat.CallService`, declared in the manifest with
+/// `foregroundServiceType="microphone|camera"`). The service
+/// holds a partial wake lock and a call notification, so a call
+/// survives the app being backgrounded. Returns `false` when the
+/// activity is not published yet or the JNI call fails.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn start_call_service() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    call_service_via_vm(&vm, activity_raw, true)
+}
+
+/// Stop the foreground call service. Returns `false` when the
+/// activity is not published yet or the JNI call fails.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn stop_call_service() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    call_service_via_vm(&vm, activity_raw, false)
+}
+
+/// Start or stop `org.yzchat.CallService` over JNI (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+#[cfg(target_os = "android")]
+fn call_service_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, start: bool) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_class = env.find_class(jni::jni_str!("org/yzchat/CallService"))?;
+        let intent = env.new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Object(service_class.as_ref()),
+            ],
+        )?;
+        if start {
+            env.call_method(
+                &activity,
+                jni::jni_str!("startForegroundService"),
+                jni::jni_sig!("(Landroid/content/Intent;)Landroid/content/ComponentName;"),
+                &[jni::objects::JValue::Object(intent.as_ref())],
+            )?
+            .l()?;
+            Ok(true)
+        } else {
+            let stopped = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("stopService"),
+                    jni::jni_sig!("(Landroid/content/Intent;)Z"),
+                    &[jni::objects::JValue::Object(intent.as_ref())],
+                )?
+                .z()?;
+            Ok(stopped)
+        }
+    });
+    match outcome {
+        Ok(done) => done,
+        Err(error) => {
+            eprintln!(
+                "yzchat: {} call service failed: {error}",
+                if start { "starting" } else { "stopping" }
+            );
+            false
+        }
+    }
+}
+
+/// Frames arriving from the MediaProjection screen capture
+/// activity, as RGBA `VideoFrame`s. The sender is stored here so
+/// the native `onFrame` callback (a static method on
+/// `ScreenCaptureActivity`, registered by
+/// [`start_android_screen_capture`]) can forward frames without
+/// owning the channel. Newest-wins, bound 2: a slow consumer
+/// drops frames instead of growing a queue.
+#[cfg(target_os = "android")]
+static SCREEN_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<yzchat_media::VideoFrame>>> =
+    std::sync::Mutex::new(None);
+
+/// Start screen capture through the MediaProjection permission
+/// flow (`org.yzchat.ScreenCaptureActivity`, a transparent
+/// activity declared in the manifest).
+///
+/// The activity asks the user for the capture permission
+/// (`MediaProjectionManager.createScreenCaptureIntent`); once
+/// granted it creates a `VirtualDisplay` backed by an
+/// `ImageReader`, and forwards each frame to the native
+/// `onFrame` method registered here as tightly-packed Y/U/V
+/// planes (I420 layout). The native callback converts them to
+/// RGBA with `yzchat_media::yuv420_to_rgba` and sends them on
+/// the returned channel, which the call pipeline feeds into a
+/// [`yzchat_media::ChannelScreenCapture`].
+///
+/// Returns the receiver on success; the error is a plain string
+/// because the failure is reported to the user as status text.
+/// Call [`stop_android_screen_capture`] when the share ends.
+/// This only starts the flow: the user can still decline the
+/// system dialog, in which case no frames ever arrive and the
+/// caller times out on the receiver.
+#[cfg(target_os = "android")]
+pub fn start_android_screen_capture(
+    width: u32,
+    height: u32,
+) -> std::result::Result<std::sync::mpsc::Receiver<yzchat_media::VideoFrame>, String> {
+    let Some(app) = android_app() else {
+        return Err("Android app not published yet".to_string());
+    };
+    let Some(vm) = java_vm(&app) else {
+        return Err("no JavaVM available".to_string());
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    // Create the channel first, so no frame is lost between the
+    // activity starting and the receiver being handed out.
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    if let Ok(mut guard) = SCREEN_TX.lock() {
+        *guard = Some(tx);
+    }
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let class = env.find_class(jni::jni_str!("org/yzchat/ScreenCaptureActivity"))?;
+        // Safety: `screen_frame_native` matches the declared
+        // signature `(II[B[B[B)V` exactly (see its docs), and
+        // the method is registered on the class it belongs to.
+        let methods = [unsafe {
+            jni::NativeMethod::from_raw_parts(
+                jni::jni_str!("onFrame"),
+                jni::jni_str!("(II[B[B[B)V"),
+                screen_frame_native as *mut std::ffi::c_void,
+            )
+        }];
+        unsafe {
+            env.register_native_methods(class, &methods)?;
+        }
+        let class = env.find_class(jni::jni_str!("org/yzchat/ScreenCaptureActivity"))?;
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        env.call_static_method(
+            class,
+            jni::jni_str!("requestCapture"),
+            jni::jni_sig!("(Landroid/app/Activity;II)V"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Int(i32::try_from(width).unwrap_or(0)),
+                jni::objects::JValue::Int(i32::try_from(height).unwrap_or(0)),
+            ],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => Ok(rx),
+        Err(error) => {
+            if let Ok(mut guard) = SCREEN_TX.lock() {
+                *guard = None;
+            }
+            Err(format!("starting screen capture failed: {error}"))
+        }
+    }
+}
+
+/// Stop screen capture: drop the frame channel (later frames are
+/// discarded by the native callback) and tell the capture
+/// activity to release its `MediaProjection` / `VirtualDisplay`.
+/// Safe to call when no capture is running.
+#[cfg(target_os = "android")]
+pub fn stop_android_screen_capture() {
+    if let Ok(mut guard) = SCREEN_TX.lock() {
+        *guard = None;
+    }
+    let Some(app) = android_app() else {
+        return;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return;
+    };
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let class = env.find_class(jni::jni_str!("org/yzchat/ScreenCaptureActivity"))?;
+        env.call_static_method(
+            class,
+            jni::jni_str!("stopCapture"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?
+        .v()?;
+        Ok(())
+    });
+    if let Err(error) = outcome {
+        eprintln!("yzchat: stopping screen capture failed: {error}");
+    }
+}
+
+/// Native callback for `ScreenCaptureActivity.onFrame(int, int,
+/// byte[], byte[], byte[])`: one screen frame as tightly-packed
+/// Y, U and V planes (I420 layout, strides `width` and
+/// `width / 2`). Converts to RGBA and forwards it to the
+/// receiver from [`start_android_screen_capture`]; frames that
+/// arrive with no receiver, or that fail conversion, are dropped
+/// silently — screen sharing degrades to a frozen frame rather
+/// than crashing the call.
+///
+/// This is a static native method, so the first two arguments are
+/// the unowned `Env` and the class, not a `this` object. It must
+/// never panic: `with_env` catches panics, and errors are logged
+/// instead of thrown, because the caller is the Java capture
+/// loop.
+#[cfg(target_os = "android")]
+extern "system" fn screen_frame_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+    y: jni::objects::JByteArray<'_>,
+    u: jni::objects::JByteArray<'_>,
+    v: jni::objects::JByteArray<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let y_bytes = env.convert_byte_array(&y)?;
+        let u_bytes = env.convert_byte_array(&u)?;
+        let v_bytes = env.convert_byte_array(&v)?;
+        let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
+            return Ok(());
+        };
+        let Some(rgba) = yzchat_media::yuv420_to_rgba(
+            yzchat_media::YuvPlane {
+                data: &y_bytes,
+                row_stride: width,
+                pixel_stride: 1,
+            },
+            yzchat_media::YuvPlane {
+                data: &u_bytes,
+                row_stride: width / 2,
+                pixel_stride: 1,
+            },
+            yzchat_media::YuvPlane {
+                data: &v_bytes,
+                row_stride: width / 2,
+                pixel_stride: 1,
+            },
+            width,
+            height,
+        ) else {
+            return Ok(());
+        };
+        let frame = yzchat_media::VideoFrame {
+            width: u32::try_from(width).unwrap_or(0),
+            height: u32::try_from(height).unwrap_or(0),
+            format: "RGBA".to_string(),
+            data: rgba,
+        };
+        if let Ok(guard) = SCREEN_TX.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(frame);
+            }
+        }
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
 /// Android activity entry point.
 ///
 /// Prepares the Android environment (data directory, Slint backend,
@@ -467,5 +1055,58 @@ mod tests {
         assert_eq!(MIN_SDK_VERSION, 26);
         assert_eq!(TARGET_SDK_VERSION, 34);
         assert_eq!(PACKAGE_NAME, "org.yzchat");
+    }
+
+    #[test]
+    fn runtime_permissions_for_sdk_legacy_storage_only_up_to_32() {
+        // Android 8-12 (API 26-32): file picking still needs the
+        // legacy storage permission.
+        for sdk in [26, 30, 32] {
+            assert!(
+                runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
+                "SDK {sdk} must include the legacy storage permission"
+            );
+        }
+        // API 33+: superseded by READ_MEDIA_*, never requested.
+        for sdk in [33, 34] {
+            assert!(
+                !runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
+                "SDK {sdk} must not include the legacy storage permission"
+            );
+            assert_eq!(
+                runtime_permissions_for_sdk(sdk).len(),
+                RUNTIME_PERMISSIONS.len() - 1
+            );
+        }
+    }
+
+    #[test]
+    fn sdk_aware_permissions_are_all_declared_and_unique() {
+        for sdk in [26, 32, 33, 34] {
+            let permissions = runtime_permissions_for_sdk(sdk);
+            let mut seen = std::collections::HashSet::new();
+            for permission in permissions {
+                assert!(
+                    MANIFEST_PERMISSIONS.contains(&permission),
+                    "{permission} (SDK {sdk}) is requested but not declared in the manifest list"
+                );
+                assert!(seen.insert(permission), "duplicate permission {permission}");
+            }
+        }
+    }
+
+    #[test]
+    fn foreground_service_types_are_install_time() {
+        for permission in [
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+            "android.permission.FOREGROUND_SERVICE_CAMERA",
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+            "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+        ] {
+            assert!(
+                INSTALL_TIME_PERMISSIONS.contains(&permission),
+                "{permission} must be install-time so it is granted from first launch"
+            );
+        }
     }
 }

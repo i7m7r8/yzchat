@@ -25,25 +25,38 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{Image, ModelRc, SharedString, VecModel, Weak};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
 use yzchat_crypto::{
     safety_number, HybridKemPublicKey, HybridVerifyingKey, Identity, PublicIdentity,
 };
+#[cfg(test)]
+use yzchat_media::webrtc::create_peer_connection;
+#[cfg(test)]
+use yzchat_media::webrtc::DEFAULT_STUN_URL;
 use yzchat_media::webrtc::{
-    add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
-    handle_answer, handle_ice_candidate,
+    add_audio_track, add_video_track, create_answer, create_offer,
+    create_peer_connection_configured, handle_answer, handle_ice_candidate,
 };
-use yzchat_media::{CallSession, CallSignaling, CallState, MediaKind, PeerConnection};
+#[cfg(target_os = "android")]
+use yzchat_media::ChannelScreenCapture;
+use yzchat_media::{
+    AudioDevice, CallSession, CallSignaling, CallState, IceConfig, MediaKind, MediaPipeline,
+    OpusAudio, PeerConnection, PipelineConfig, RemoteTrackSink, TurnConfig, VideoConfig,
+    VideoQuality,
+};
 use yzchat_messaging::{
-    Chunk, Conversation, DeliveryStatus, FileTransfer, MessagingSession, Reassembler, Receipt,
+    Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
+    Receipt,
 };
 use yzchat_p2p::{
     advertise_port, safety_number_for_invite, safety_number_from_public_identity, HandshakeFrame,
@@ -61,6 +74,13 @@ use yzchat_store::Store;
 /// than in that file.
 #[allow(dead_code)]
 mod android;
+
+/// QR code PNG for the invite link (`src/invite_qr.rs`): pure-Rust
+/// `qrcode` matrix + `png` encoding. Declared unconditionally so
+/// its tests run on host; the UI fixer renders the bytes (see
+/// [`invite_qr_png`]).
+#[allow(dead_code)]
+mod invite_qr;
 
 /// libc++ `__hash_memory` compatibility shim (`src/libcxx_hash_memory.rs`):
 /// defines the one libc++ symbol the prebuilt Skia binary needs on
@@ -947,6 +967,17 @@ enum NodeRequest {
         addr: iroh::EndpointAddr,
         frame: HandshakeFrame,
     },
+    /// Send a reaction frame to a peer (best-effort, fire-and-
+    /// forget): the local store was already updated by the UI
+    /// thread, so a failure here only means the peer does not
+    /// learn about the reaction this time.
+    SendReaction {
+        addr: iroh::EndpointAddr,
+        conversation_id: Uuid,
+        message_id: Uuid,
+        emoji: String,
+        added: bool,
+    },
 }
 
 /// Header frame sent before the chunks of a file transfer.
@@ -1031,6 +1062,65 @@ pub struct AppState {
     /// arrive before the header (separate streams), so the header
     /// is optional until it shows up.
     reassemblers: Mutex<HashMap<Uuid, (Reassembler, Option<FileHeader>)>>,
+    /// Voice-note recording in progress, if any (stop flag + start
+    /// time). The capture thread owns the microphone and encodes
+    /// Opus frames until the flag is set.
+    voice_recording: Mutex<Option<VoiceRecording>>,
+    /// Voice-note playback in progress, if any (stop flag + the
+    /// message id being played, so the UI can show its state).
+    voice_playing: Mutex<Option<VoicePlayback>>,
+    /// An incoming call offer that has not been answered or declined
+    /// yet. Offers are NOT auto-answered: the call page shows an
+    /// accept / decline panel until the user chooses.
+    pending_call_offer: Mutex<Option<PendingCallOffer>>,
+    /// Live media pipeline for the current call (mic -> Opus ->
+    /// audio track, remote audio -> speaker, camera/screen -> local
+    /// preview), if one started. Stopped when the call ends.
+    media_pipeline: Mutex<Option<Arc<MediaPipeline>>>,
+    /// Set by the WebRTC layer when the peer connection reaches
+    /// Connected; the node task polls it and marks the call
+    /// connected (see `CallSession::mark_connected`). One flag is
+    /// shared because there is only ever one call at a time; it is
+    /// cleared when a call starts and when it ends.
+    call_connected: Arc<AtomicBool>,
+    /// mDNS discovery handle, kept alive in app state: dropping it
+    /// unregisters the advertisement and stops browsing. The node
+    /// task re-registers through it when the node's direct
+    /// addresses arrive or change.
+    mdns_discovery: Mutex<Option<MdnsDiscovery>>,
+    /// Full name of the current mDNS registration, for
+    /// re-registration (see `reregister_mdns_if_needed`).
+    mdns_fullname: Mutex<Option<String>>,
+    /// Port the current mDNS registration advertises.
+    mdns_port: Mutex<u16>,
+    /// Last time the offline queue was flushed (millis).
+    last_queue_flush_millis: Mutex<u64>,
+    /// Last time mDNS registration was checked (millis).
+    last_mdns_check_millis: Mutex<u64>,
+}
+
+/// A voice-note recording in progress.
+struct VoiceRecording {
+    /// Set by the UI thread to stop the capture thread.
+    stop: Arc<AtomicBool>,
+}
+
+/// A voice-note playback in progress.
+struct VoicePlayback {
+    /// Set by the UI thread to stop the playback thread.
+    stop: Arc<AtomicBool>,
+    /// Message id of the voice note being played.
+    message_id: String,
+}
+
+/// An incoming call offer waiting for accept / decline.
+struct PendingCallOffer {
+    /// Caller peer id.
+    peer_id: String,
+    /// Dialable address for the caller (for the answer / hangup).
+    addr: iroh::EndpointAddr,
+    /// The SDP offer to answer if the user accepts.
+    offer: yzchat_media::SdpOffer,
 }
 
 impl AppState {
@@ -2027,6 +2117,7 @@ fn handle_group_message_frame(
     {
         return false;
     }
+    bump_unread(state, group_id);
     touch_conversation(state, group_id);
     true
 }
@@ -2045,22 +2136,25 @@ fn handle_group_message_frame(
 /// browse receiver the node task polls. Either is `None` when mDNS
 /// is unavailable — discovery is best-effort and the app works
 /// without it.
+/// Start mDNS discovery and advertisement. The discovery handle,
+/// registration name and advertised port are kept in app state:
+/// dropping the handle would unregister the advertisement and stop
+/// browsing, and the node task re-registers through it when the
+/// node's direct addresses arrive or change. Returns the browse
+/// receiver for the node task, or `None` when mDNS is unavailable.
 fn start_mdns(
     state: &Arc<AppState>,
     endpoint_addr: &iroh::EndpointAddr,
-) -> (
-    Option<MdnsDiscovery>,
-    Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
-) {
+) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {
     let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
         warn!("mDNS discovery skipped: no node endpoint id");
-        return (None, None);
+        return None;
     };
     let discovery = match MdnsDiscovery::new() {
         Ok(discovery) => discovery,
         Err(e) => {
             warn!("mDNS discovery unavailable: {e}");
-            return (None, None);
+            return None;
         }
     };
     let port = advertise_port(endpoint_addr);
@@ -2069,24 +2163,48 @@ fn start_mdns(
             "mDNS advertising port 0: the endpoint has no IPv4 direct address yet — LAN peers will learn an undiallable address until the endpoint reports one"
         );
     }
-    if let Err(e) = discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint))
-    {
-        warn!("mDNS advertisement failed: {e}");
-        return (None, None);
-    }
-    match discovery.browse() {
-        Ok(receiver) => {
-            if let Ok(mut available) = state.mdns_available.lock() {
-                *available = true;
+    let fullname =
+        match discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint)) {
+            Ok(fullname) => fullname,
+            Err(e) => {
+                warn!("mDNS advertisement failed: {e}");
+                return None;
             }
-            info!("mDNS browser started; advertising this node on the LAN");
-            (Some(discovery), Some(receiver))
+        };
+    if let Ok(mut guard) = state.mdns_discovery.lock() {
+        *guard = Some(discovery);
+    }
+    if let Ok(mut guard) = state.mdns_fullname.lock() {
+        *guard = Some(fullname);
+    }
+    if let Ok(mut guard) = state.mdns_port.lock() {
+        *guard = port;
+    }
+    // mDNS multicast packets are dropped by Android's Wi-Fi stack
+    // without a multicast lock; acquire it while discovery runs.
+    #[cfg(target_os = "android")]
+    {
+        if !crate::android::acquire_multicast_lock() {
+            warn!("Wi-Fi multicast lock not acquired; LAN discovery may find nothing");
         }
+    }
+    // The discovery handle is in state now; borrow it back for the
+    // browse channel.
+    let guard = state.mdns_discovery.lock().ok()?;
+    let discovery = guard.as_ref()?;
+    let receiver = match discovery.browse() {
+        Ok(receiver) => receiver,
         Err(e) => {
             warn!("mDNS browse failed: {e}");
-            (None, None)
+            return None;
         }
+    };
+    drop(guard);
+    if let Ok(mut available) = state.mdns_available.lock() {
+        *available = true;
     }
+    info!("mDNS browser started; advertising this node on the LAN");
+    Some(receiver)
 }
 
 /// Merge one discovered LAN peer into state: remember its dialable
@@ -2433,27 +2551,617 @@ fn wire_lan_peers(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
-/// Show an error in the UI and in the log.
+/// Show an error in the UI and in the log. The error goes on the
+/// page the user is looking at (each page has its own error line),
+/// so switching pages never shows a stale error from another page;
+/// the legacy shared `error-text` is kept in sync for anything
+/// that still reads it.
 fn show_error(weak: &Weak<AppWindow>, message: &str) {
     error!("{message}");
     if let Some(app) = weak.upgrade() {
         app.set_error_text(SharedString::from(message));
+        match app.get_current_page().as_str() {
+            "contacts" => app.set_contacts_error(SharedString::from(message)),
+            "groups" => app.set_groups_error(SharedString::from(message)),
+            "call" => app.set_call_error(SharedString::from(message)),
+            "settings" => app.set_settings_error(SharedString::from(message)),
+            _ => app.set_chats_error(SharedString::from(message)),
+        }
     }
 }
 
-/// Clear the error line in the UI.
+/// Clear every per-page error line in the UI.
 fn clear_error(weak: &Weak<AppWindow>) {
     if let Some(app) = weak.upgrade() {
         app.set_error_text(SharedString::from(""));
+        app.set_chats_error(SharedString::from(""));
+        app.set_contacts_error(SharedString::from(""));
+        app.set_groups_error(SharedString::from(""));
+        app.set_call_error(SharedString::from(""));
+        app.set_settings_error(SharedString::from(""));
     }
 }
 
-/// Display text for a stored message record.
+/// Show a busy / progress line in the UI (cleared with
+/// [`clear_busy`]). Slint callbacks run on the UI thread, so a busy
+/// line set around a blocking send or import is state the user can
+/// see before and after the work, even though it cannot animate
+/// while the UI thread itself is busy.
+fn set_busy(weak: &Weak<AppWindow>, text: &str) {
+    if let Some(app) = weak.upgrade() {
+        app.set_busy_text(SharedString::from(text));
+    }
+}
+
+/// Clear the busy / progress line in the UI.
+fn clear_busy(weak: &Weak<AppWindow>) {
+    if let Some(app) = weak.upgrade() {
+        app.set_busy_text(SharedString::from(""));
+    }
+}
+
+/// Strip the " (N chunks)" suffix media messages carry in their
+/// body, leaving just the file name.
+fn strip_chunk_suffix(body: &str) -> &str {
+    if let Some(start) = body.rfind(" (") {
+        if body.ends_with(" chunks)") {
+            return &body[..start];
+        }
+    }
+    body
+}
+
+/// Human-readable file size: "512 B", "12 KiB", "3.4 MiB".
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+// File sizes are displayed with one decimal; precision loss above
+// 2^52 bytes is irrelevant to the display.
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Display text for a stored message record. Media is never rendered
+/// as "[kind: name]": the chat list shows a real media label
+/// ("🖼 photo.png", "🎙 Voice note", "📄 report.pdf") and the
+/// conversation view renders the media itself (see
+/// [`refresh_messages`]).
 fn display_text(record: &MessageRecord) -> String {
     match record.kind.as_str() {
-        "text" => record.body.clone(),
-        kind => format!("[{kind}: {}]", record.body),
+        "text" | "reply" => record.body.clone(),
+        "image" => format!("🖼 {}", strip_chunk_suffix(&record.body)),
+        "gif" => format!("🎞 {}", strip_chunk_suffix(&record.body)),
+        "sticker" => format!("✦ {}", strip_chunk_suffix(&record.body)),
+        "voice" => "🎙 Voice note".to_string(),
+        "video" => format!("🎬 {}", strip_chunk_suffix(&record.body)),
+        _ => format!("📄 {}", strip_chunk_suffix(&record.body)),
     }
+}
+
+/// Short label for a media message in the conversation view:
+/// file name plus size, e.g. "photo.png · 128 KiB".
+fn media_label(kind: &str, file_name: &str, size_bytes: u64) -> String {
+    let icon = match kind {
+        "image" => "🖼",
+        "gif" => "🎞",
+        "sticker" => "✦",
+        "voice" => "🎙",
+        "video" => "🎬",
+        _ => "📄",
+    };
+    format!("{icon} {file_name} · {}", format_file_size(size_bytes))
+}
+
+/// Truncate text to at most `max_chars` characters (on a char
+/// boundary), adding "…" when truncated.
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = chars[..max_chars].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Quoted-reply line for a message that replies to another one:
+/// the quoted sender's display name and a snippet of the quoted
+/// text — never the raw reply UUID. Empty when the message is not
+/// a reply or the quoted message is gone.
+fn reply_quote_for(state: &AppState, reply_to: &str) -> String {
+    let Ok(Some(quoted)) = state.store.get_message(reply_to) else {
+        return String::new();
+    };
+    let name = display_name_for(state, &quoted.sender_id);
+    let snippet = truncate_snippet(&display_text(&quoted), 120);
+    format!("↩ {name}: {snippet}")
+}
+
+/// Whether a peer is blocked (contact record flag).
+fn is_blocked(state: &AppState, peer_id: &str) -> bool {
+    state
+        .store
+        .get_contact(peer_id)
+        .ok()
+        .flatten()
+        .is_some_and(|contact| contact.blocked)
+}
+
+/// Rename a contact (display name) and the title of its direct
+/// conversation, so the chat list follows the new name.
+///
+/// # Errors
+///
+/// Returns an error when the contact does not exist, the name is
+/// empty, or the store fails.
+pub fn rename_contact(state: &AppState, peer_id: &str, new_name: &str) -> anyhow::Result<()> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        anyhow::bail!("enter a name first");
+    }
+    let Some(mut contact) = state.store.get_contact(peer_id)? else {
+        anyhow::bail!("no such contact");
+    };
+    contact.display_name = new_name.to_string();
+    state.store.put_contact(&contact)?;
+    for mut conversation in state.store.list_conversations()? {
+        if conversation.kind == "direct" && conversation.members.contains(&peer_id.to_string()) {
+            conversation.title = new_name.to_string();
+            state.store.put_conversation(&conversation)?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete a contact and its direct conversation (the chat row goes
+/// away with it). Message history stays in the store, so a backup
+/// can still restore it.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
+    state.store.delete_contact(peer_id)?;
+    for conversation in state.store.list_conversations()? {
+        if conversation.kind == "direct" && conversation.members.contains(&peer_id.to_string()) {
+            state.store.delete_conversation(&conversation.id)?;
+        }
+    }
+    if let Ok(mut peers) = state.known_peers.lock() {
+        peers.remove(peer_id);
+    }
+    Ok(())
+}
+
+/// Block or unblock a contact. Blocked peers' incoming frames are
+/// dropped in [`handle_incoming_frame`]; the contact row stays
+/// visible, marked blocked, with an Unblock action.
+///
+/// # Errors
+///
+/// Returns an error when the contact does not exist or the store fails.
+pub fn set_contact_blocked(state: &AppState, peer_id: &str, blocked: bool) -> anyhow::Result<()> {
+    let Some(mut contact) = state.store.get_contact(peer_id)? else {
+        anyhow::bail!("no such contact");
+    };
+    contact.blocked = blocked;
+    state.store.put_contact(&contact)?;
+    Ok(())
+}
+
+/// Find the existing direct conversation with a peer, or create one
+/// (`create_direct_conversation` always creates a new row, so
+/// opening a contact's chat must check first or every tap would
+/// duplicate the chat).
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub fn open_direct_chat(state: &AppState, peer_id: &str) -> anyhow::Result<Uuid> {
+    for conversation in state.store.list_conversations()? {
+        if conversation.kind == "direct" && conversation.members.contains(&peer_id.to_string()) {
+            return Ok(Uuid::parse_str(&conversation.id)?);
+        }
+    }
+    let name = display_name_for(state, peer_id);
+    let conversation = state.session.create_direct_conversation(peer_id, &name)?;
+    Ok(conversation.id)
+}
+
+/// Add one unread to a conversation — but only when it is not the
+/// conversation currently open (an open chat is already read).
+fn bump_unread(state: &AppState, conversation_id: Uuid) {
+    let is_current = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        == Some(conversation_id);
+    if is_current {
+        return;
+    }
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    for mut conversation in conversations {
+        if conversation.id == conversation_id.to_string() {
+            conversation.unread_count = conversation.unread_count.saturating_add(1);
+            if let Err(e) = state.store.put_conversation(&conversation) {
+                warn!("could not bump unread count: {e}");
+            }
+        }
+    }
+}
+
+/// Clear the unread count of a conversation (called when it is opened).
+fn clear_unread(state: &AppState, conversation_id: Uuid) {
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    for mut conversation in conversations {
+        if conversation.id == conversation_id.to_string() && conversation.unread_count != 0 {
+            conversation.unread_count = 0;
+            if let Err(e) = state.store.put_conversation(&conversation) {
+                warn!("could not clear unread count: {e}");
+            }
+        }
+    }
+}
+
+/// Validate a custom relay URL for the settings screen: empty
+/// means "no custom relay" and is fine; otherwise it must be an
+/// `http(s)://host[:port][/path]` URL with a real host and no spaces.
+///
+/// # Errors
+///
+/// Returns an error describing what is wrong with the URL.
+pub fn validate_relay_url(url: &str) -> anyhow::Result<()> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Ok(());
+    }
+    if url.contains(char::is_whitespace) {
+        anyhow::bail!("relay URL must not contain spaces");
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| anyhow::anyhow!("relay URL must start with https:// or http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split('@').next_back().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        anyhow::bail!("relay URL has no host (expected https://relay.example.com)");
+    }
+    if !host.contains('.') && host != "localhost" {
+        anyhow::bail!("relay URL host looks incomplete: {host}");
+    }
+    Ok(())
+}
+
+/// Warning to show under the relay field on the settings screen:
+/// a custom URL that will be silently ignored because the relay is
+/// off, or a URL that failed at startup and fell back to n0.
+///
+/// Returns `None` when there is nothing to warn about.
+#[must_use]
+pub fn relay_warning_for(url: &str, use_relay: bool, startup_fell_back: bool) -> Option<String> {
+    if startup_fell_back {
+        return Some(
+            "The custom relay failed at startup — using the opt-in n0 relay instead.              Check the URL and restart to retry it."
+                .to_string(),
+        );
+    }
+    if !url.trim().is_empty() && !use_relay {
+        return Some(
+            "This relay URL is saved but the relay is off, so it will be ignored              until you turn the relay on."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Open a file with the system's default app (desktop only). On
+/// Android there is no desktop opener: the caller reports the saved
+/// path and the user opens it from their file manager.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be opened.
+pub fn open_file_with_system(path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        anyhow::bail!(
+            "saved at {} — open it from your file manager",
+            path.display()
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(target_os = "windows") {
+            "cmd"
+        } else {
+            "xdg-open"
+        };
+        let mut command = std::process::Command::new(program);
+        if cfg!(target_os = "windows") {
+            command.args(["/C", "start", ""]);
+        }
+        let status = command
+            .arg(path)
+            .status()
+            .map_err(|e| anyhow::anyhow!("could not open {}: {e}", path.display()))?;
+        if status.success() {
+            Ok(())
+        } else {
+            anyhow::bail!("could not open {} (opener exited {status})", path.display())
+        }
+    }
+}
+
+/// Restart the app process in place (desktop): re-exec the current
+/// binary and exit, so a restored backup's identity takes effect
+/// without the user hunting for the launcher. On Android a process
+/// cannot re-exec itself, so this fails and the UI tells the user
+/// to relaunch from the launcher instead.
+///
+/// # Errors
+///
+/// Returns an error when the restart cannot be started.
+pub fn restart_app_process() -> anyhow::Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        anyhow::bail!("restart the app from the launcher to use the restored identity");
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let exe = std::env::current_exe()?;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::Command::new(exe)
+            .args(&args)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("could not restart: {e}"))?;
+        std::process::exit(0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voice notes: recording, framing and playback
+// ---------------------------------------------------------------------------
+//
+// A recorded voice note is a file of raw Opus packets with a tiny
+// frame header, so playback needs no container decoder:
+//
+//   magic "YZOPUS1\n" (8 bytes) | channels u8 | frames:
+//   u32 LE length + Opus packet, repeated.
+//
+// Recording captures 20 ms frames from `AudioDevice`, resamples
+// them to 48 kHz when the device runs at another rate, and encodes
+// them with `OpusAudio`. Playback decodes the packets and queues
+// the PCM with `AudioDevice::play_pcm`, paced in real time. Picked
+// audio files (WAV) are played by parsing their PCM directly;
+// other containers (MP3 / Ogg / M4A) have no decoder in this crate
+// and are reported honestly instead of failing silently.
+
+/// Magic bytes at the start of a recorded voice-note file.
+const VOICE_MAGIC: &[u8; 8] = b"YZOPUS1\n";
+
+/// Frame Opus packets into voice-note file bytes.
+#[must_use]
+pub fn encode_voice_frames(packets: &[Vec<u8>], channels: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(VOICE_MAGIC);
+    out.push(channels);
+    for packet in packets {
+        out.extend_from_slice(
+            &u32::try_from(packet.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(packet);
+    }
+    out
+}
+
+/// Parse voice-note file bytes back into (channels, packets).
+///
+/// # Errors
+///
+/// Returns an error when the bytes are not a voice-note file or a
+/// frame is truncated.
+pub fn decode_voice_frames(bytes: &[u8]) -> anyhow::Result<(u8, Vec<Vec<u8>>)> {
+    if bytes.len() < VOICE_MAGIC.len() + 1 || &bytes[..VOICE_MAGIC.len()] != VOICE_MAGIC {
+        anyhow::bail!("not a yzchat voice-note file");
+    }
+    let channels = bytes[VOICE_MAGIC.len()];
+    if channels != 1 && channels != 2 {
+        anyhow::bail!("voice-note channel count must be 1 or 2, got {channels}");
+    }
+    let mut packets = Vec::new();
+    let mut offset = VOICE_MAGIC.len() + 1;
+    while offset < bytes.len() {
+        if offset + 4 > bytes.len() {
+            anyhow::bail!("voice-note frame header is truncated");
+        }
+        let len = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if offset + len > bytes.len() {
+            anyhow::bail!("voice-note frame is truncated");
+        }
+        packets.push(bytes[offset..offset + len].to_vec());
+        offset += len;
+    }
+    Ok((channels, packets))
+}
+
+/// Parse a PCM WAV file into (interleaved i16 samples, sample rate,
+/// channels). Only uncompressed PCM (format 1), 16-bit, is
+/// supported — anything else is an honest error, not silence.
+///
+/// # Errors
+///
+/// Returns an error when the bytes are not a supported WAV file.
+pub fn parse_wav_pcm16(bytes: &[u8]) -> anyhow::Result<(Vec<i16>, u32, u16)> {
+    if bytes.len() < 44 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        anyhow::bail!("not a WAV file");
+    }
+    let mut offset = 12;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits: u16 = 0;
+    let mut format: u16 = 0;
+    let mut data: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let start = offset + 8;
+        if start + size > bytes.len() {
+            anyhow::bail!("WAV chunk is truncated");
+        }
+        let chunk = &bytes[start..start + size];
+        match id {
+            b"fmt " => {
+                if chunk.len() < 16 {
+                    anyhow::bail!("WAV fmt chunk is too short");
+                }
+                format = u16::from_le_bytes([chunk[0], chunk[1]]);
+                channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+                sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                bits = u16::from_le_bytes([chunk[14], chunk[15]]);
+            }
+            b"data" => data = Some(chunk),
+            _ => {}
+        }
+        offset = start + size + (size & 1);
+    }
+    if format != 1 {
+        anyhow::bail!("only uncompressed PCM WAV files can be played (format {format})");
+    }
+    if bits != 16 {
+        anyhow::bail!("only 16-bit WAV files can be played ({bits}-bit found)");
+    }
+    if channels == 0 || sample_rate == 0 {
+        anyhow::bail!("WAV file has no audio format");
+    }
+    let Some(data) = data else {
+        anyhow::bail!("WAV file has no audio data");
+    };
+    let mut samples = Vec::with_capacity(data.len() / 2);
+    for pair in data.chunks_exact(2) {
+        samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+    }
+    Ok((samples, sample_rate, channels))
+}
+
+/// Linear-interpolation resample of interleaved i16 PCM from one
+/// sample rate to another. Used when a microphone or a WAV file
+/// does not run at the 48 kHz the Opus codec / output stream use:
+/// without it the audio would play back at the wrong speed.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+// Sample indices are bounded by `frames_in` (the loop position
+// stays inside the input) and the interpolated value is clamped
+// to the i16 range before conversion, so the casts cannot lose
+// meaningful data; precision loss at these scales is inaudible.
+pub fn resample_pcm_i16(samples: &[i16], in_rate: u32, out_rate: u32, channels: u16) -> Vec<i16> {
+    if in_rate == out_rate || in_rate == 0 || out_rate == 0 || channels == 0 {
+        return samples.to_vec();
+    }
+    let channels = usize::from(channels);
+    let frames_in = samples.len() / channels;
+    if frames_in == 0 {
+        return Vec::new();
+    }
+    let frames_out =
+        usize::try_from(frames_in as u64 * u64::from(out_rate) / u64::from(in_rate)).unwrap_or(0);
+    let mut out = Vec::with_capacity(frames_out * channels);
+    for frame in 0..frames_out {
+        let position = frame as f64 * f64::from(in_rate) / f64::from(out_rate);
+        let index = position.floor() as usize;
+        let frac = position - index as f64;
+        for channel in 0..channels {
+            let a = f64::from(
+                samples
+                    .get(index * channels + channel)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            let b = f64::from(
+                samples
+                    .get((index + 1).min(frames_in - 1) * channels + channel)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            let value = (a + (b - a) * frac).round() as i32;
+            out.push(
+                i16::try_from(value.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0),
+            );
+        }
+    }
+    out
+}
+
+/// Load the preview image for a media message, if it is an image,
+/// GIF or sticker with bytes we can read: a received / sent file on
+/// disk (under the 8 MiB preview cap), or a shipped sticker / GIF
+/// asset by name. Returns the default (empty) image otherwise, so
+/// the row falls back to its file label.
+fn message_image(state: &AppState, record: &MessageRecord) -> Image {
+    if !matches!(record.kind.as_str(), "image" | "gif" | "sticker") {
+        return Image::default();
+    }
+    let media = record
+        .media_id
+        .as_deref()
+        .and_then(|id| state.store.get_media(id).ok().flatten());
+    if let Some(media) = &media {
+        if let Some(path) = &media.local_path {
+            let path = Path::new(path);
+            if media.size_bytes <= 8 * 1024 * 1024 && path.exists() {
+                if let Ok(image) = Image::load_from_path(path) {
+                    return image;
+                }
+            }
+        }
+        if matches!(record.kind.as_str(), "gif" | "sticker") {
+            if let Some(name) = &media.file_name {
+                let subdir = if record.kind == "gif" {
+                    "gifs"
+                } else {
+                    "stickers"
+                };
+                let ext = if record.kind == "gif" { "gif" } else { "png" };
+                if let Ok(bytes) = asset_bytes(subdir, name) {
+                    if let Ok(image) = Image::load_from_data(&bytes, Some(ext)) {
+                        return image;
+                    }
+                }
+            }
+        }
+    }
+    Image::default()
 }
 
 /// Refresh the chat list from the store.
@@ -2510,11 +3218,23 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
         {
             chat_peer.insert(conversation.title.clone(), peer.clone());
         }
+        let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
+        let initial = conversation
+            .title
+            .chars()
+            .next()
+            .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect::<String>());
         items.push(ChatItem {
             name: SharedString::from(conversation.title),
             last_message: SharedString::from(last_text),
             time: SharedString::from(time),
-            unread: i32::try_from(conversation.unread_count).unwrap_or(0),
+            unread,
+            unread_text: SharedString::from(if unread > 99 {
+                "99+".to_string()
+            } else {
+                unread.to_string()
+            }),
+            initial: SharedString::from(initial),
         });
     }
     drop(chat_id);
@@ -2542,13 +3262,110 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
                 name: SharedString::from(contact.display_name),
                 peer_id: SharedString::from(contact.peer_id),
                 safety_number: SharedString::from(safety_number),
+                blocked: contact.blocked,
             }
         })
         .collect();
     app.set_contacts(ModelRc::new(VecModel::from(contact_items)));
 }
 
-/// Refresh the message list for the current conversation.
+/// Refresh the conversation header strip (the identity / safety
+/// strip that travels with the conversation): kind, member list
+/// for groups, safety / verification for 1:1 chats, and the
+/// connection path (direct vs relay). Called from
+/// [`refresh_messages`] so the header always matches the open chat.
+fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
+    let Some(record) = conversation_record(state, conversation_id) else {
+        app.set_current_chat_kind(SharedString::from(""));
+        app.set_current_chat_members_text(SharedString::from(""));
+        app.set_current_chat_safety(SharedString::from(""));
+        app.set_current_chat_verified(false);
+        app.set_current_chat_path(SharedString::from(""));
+        return;
+    };
+    app.set_current_chat_kind(SharedString::from(record.kind.clone()));
+    if record.kind == "group" {
+        let members: Vec<String> = record
+            .members
+            .iter()
+            .map(|member| display_name_for(state, member))
+            .collect();
+        app.set_current_chat_members_text(SharedString::from(format!(
+            "{} member{}: {}",
+            members.len(),
+            if members.len() == 1 { "" } else { "s" },
+            members.join(", ")
+        )));
+        app.set_current_chat_safety(SharedString::from(
+            "Group key shared with members — messages are encrypted under the group key.",
+        ));
+        app.set_current_chat_verified(false);
+    } else {
+        let peer = record
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+            .cloned();
+        let (safety, verified) = match &peer {
+            Some(peer_id) => match state.store.get_contact(peer_id).ok().flatten() {
+                Some(contact) => (
+                    match &contact.safety_number {
+                        Some(number) => format!(
+                            "Safety number: {number}{}",
+                            if contact.verified {
+                                " ✓ verified"
+                            } else {
+                                ""
+                            }
+                        ),
+                        None => "No safety number yet — no fingerprint exchanged".to_string(),
+                    },
+                    contact.verified,
+                ),
+                None => (
+                    "No safety number yet — no fingerprint exchanged".to_string(),
+                    false,
+                ),
+            },
+            None => (String::new(), false),
+        };
+        app.set_current_chat_members_text(SharedString::from(String::new()));
+        app.set_current_chat_safety(SharedString::from(safety));
+        app.set_current_chat_verified(verified);
+    }
+    let path = match &record
+        .members
+        .iter()
+        .find(|member| *member != &state.local_peer_id)
+    {
+        Some(peer_id) => {
+            let has_direct = state
+                .peer_addr(peer_id)
+                .is_some_and(|addr| !addr.ip_addrs().collect::<Vec<_>>().is_empty());
+            if has_direct {
+                "Direct P2P · direct address known".to_string()
+            } else if state
+                .extra_settings
+                .lock()
+                .is_ok_and(|guard| !guard.relay_url.is_empty())
+                || state.store.settings().is_ok_and(|s| s.use_n0_relay)
+            {
+                "Via relay".to_string()
+            } else {
+                "Direct P2P · no relay".to_string()
+            }
+        }
+        None => "Direct P2P · no relay".to_string(),
+    };
+    app.set_current_chat_path(SharedString::from(path));
+}
+
+/// Refresh the message list for the current conversation. Media
+/// renders as media: images / stickers / GIFs get a real preview
+/// image, voice notes get a play control, files get an open action
+/// (see the Slint row, which switches on `kind`). Replies quote
+/// the sender's name and a snippet, never a UUID; senders show
+/// the contact display name; reactions are their own field.
 fn refresh_messages(app: &AppWindow, state: &AppState) {
     let Some(conversation_id) = state
         .current_conversation
@@ -2557,47 +3374,104 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         .and_then(|guard| *guard)
     else {
         app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+        app.set_current_chat_kind(SharedString::from(""));
+        app.set_current_chat_members_text(SharedString::from(""));
+        app.set_current_chat_safety(SharedString::from(""));
+        app.set_current_chat_verified(false);
+        app.set_current_chat_path(SharedString::from(""));
         return;
     };
+    refresh_conversation_header(app, state, conversation_id);
     let Ok(records) = state.session.history(conversation_id) else {
         return;
     };
+    let playing_id = state
+        .voice_playing
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()));
     let items: Vec<MessageItem> = records
         .into_iter()
         .map(|record| {
-            let mut text = display_text(&record);
-            if let Some(reply_to) = &record.reply_to {
-                text = format!("Reply to {reply_to}: {text}");
-            }
-            if let Ok(message_id) = Uuid::parse_str(&record.id) {
-                if let Ok(reactions) = state.session.list_reactions_for(message_id) {
-                    if !reactions.is_empty() {
-                        let emojis: Vec<&str> =
-                            reactions.iter().map(|r| r.emoji.as_str()).collect();
-                        text = format!("{text} [{}]", emojis.join(" "));
-                    }
+            let media = record
+                .media_id
+                .as_deref()
+                .and_then(|id| state.store.get_media(id).ok().flatten());
+            let (text, media_label_text) = match record.kind.as_str() {
+                "text" | "reply" => (record.body.clone(), String::new()),
+                kind => {
+                    let file_name = media
+                        .as_ref()
+                        .and_then(|media| media.file_name.clone())
+                        .unwrap_or_else(|| strip_chunk_suffix(&record.body).to_string());
+                    let size = media.as_ref().map_or(0, |media| media.size_bytes);
+                    (file_name.clone(), media_label(kind, &file_name, size))
                 }
-            }
+            };
+            let reply_quote = record
+                .reply_to
+                .as_deref()
+                .map_or_else(String::new, |reply_to| reply_quote_for(state, reply_to));
+            let reactions = if let Ok(message_id) = Uuid::parse_str(&record.id) {
+                state
+                    .session
+                    .list_reactions_for(message_id)
+                    .ok()
+                    .map(|reactions| {
+                        reactions
+                            .iter()
+                            .map(|reaction| reaction.emoji.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let image = message_image(state, &record);
+            let has_image = image.size().width > 0 && image.size().height > 0;
+            let voice_playing = playing_id.as_deref() == Some(record.id.as_str());
             let is_mine = record.sender_id == state.local_peer_id;
             MessageItem {
                 id: SharedString::from(record.id),
-                sender: SharedString::from(if is_mine {
-                    "Me".to_string()
-                } else {
-                    record.sender_id.chars().take(12).collect()
-                }),
+                sender: SharedString::from(display_name_for(state, &record.sender_id)),
                 text: SharedString::from(text),
                 is_mine,
                 time: SharedString::from(format_time(record.sent_millis)),
                 status: SharedString::from(record.status),
+                kind: SharedString::from(record.kind),
+                media_label: SharedString::from(media_label_text),
+                image,
+                has_image,
+                reactions: SharedString::from(reactions),
+                reply_quote: SharedString::from(reply_quote),
+                voice_playing,
             }
         })
         .collect();
     app.set_messages(ModelRc::new(VecModel::from(items)));
 }
 
-/// Update the call screen from the live call session.
+/// Update the call screen from the live call session — and from a
+/// pending incoming offer, which shows the accept / decline panel.
+/// When an offer first appears the call page is opened so the user
+/// actually sees it.
 fn sync_call_ui(app: &AppWindow, state: &AppState) {
+    if let Some(offer) = state
+        .pending_call_offer
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|offer| offer.peer_id.clone()))
+    {
+        app.set_incoming_call(true);
+        app.set_call_peer(SharedString::from(display_name_for(state, &offer)));
+        app.set_call_state(SharedString::from("Incoming call"));
+        if app.get_current_page() != "call" {
+            app.set_current_page(SharedString::from("call"));
+        }
+        return;
+    }
+    app.set_incoming_call(false);
     let Some(call) = state.call.lock().ok().and_then(|guard| guard.clone()) else {
         app.set_call_state(SharedString::from("Idle"));
         return;
@@ -3225,6 +4099,16 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         group_draft_id: Mutex::new(None),
         extra_settings: Mutex::new(extra),
         reassemblers: Mutex::new(HashMap::new()),
+        voice_recording: Mutex::new(None),
+        voice_playing: Mutex::new(None),
+        pending_call_offer: Mutex::new(None),
+        media_pipeline: Mutex::new(None),
+        call_connected: Arc::new(AtomicBool::new(false)),
+        mdns_discovery: Mutex::new(None),
+        mdns_fullname: Mutex::new(None),
+        mdns_port: Mutex::new(0),
+        last_queue_flush_millis: Mutex::new(0),
+        last_mdns_check_millis: Mutex::new(0),
     });
     Ok(Startup {
         state,
@@ -3271,6 +4155,267 @@ fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
     });
 }
 
+/// ICE configuration from the encrypted settings: the default
+/// public STUN server for discovery, plus the user's TURN relay
+/// when one is configured. STUN is discovery-only (it tells a peer
+/// our public address); no media is relayed through it. TURN
+/// credentials live in the encrypted store, never in the
+/// plaintext `app-settings.json`.
+fn ice_config_from_settings(state: &AppState) -> IceConfig {
+    let Ok(settings) = state.store.settings() else {
+        return IceConfig::default();
+    };
+    let turn = if settings.turn_url.trim().is_empty() {
+        TurnConfig::default()
+    } else {
+        TurnConfig {
+            url: settings.turn_url.clone(),
+            username: settings.turn_username.clone(),
+            credential: settings.turn_credential.clone(),
+        }
+    };
+    IceConfig {
+        turn,
+        relay_only: settings.turn_relay_only,
+        ..IceConfig::default()
+    }
+}
+
+/// Video configuration from the encrypted settings: the saved
+/// maximum quality (720p / 1080p / 4k / 4k60) drives the capture
+/// size and frame rate the pipeline requests.
+fn video_config_from_settings(state: &AppState) -> VideoConfig {
+    let quality = state
+        .store
+        .settings()
+        .map_or(VideoQuality::P1080, |settings| {
+            VideoQuality::from_settings(&settings.max_video_quality)
+        });
+    VideoConfig::new(quality)
+}
+
+/// Screen-capture factory for the call pipeline, Android only:
+/// the pipeline calls it when screen sharing starts, and it opens
+/// the MediaProjection bridge at the call's video size. Desktop
+/// has no factory (the pipeline's default xcap capturer).
+#[cfg(target_os = "android")]
+fn screen_capture_factory(video: &VideoConfig) -> Option<yzchat_media::ScreenCaptureFactory> {
+    let (width, height, _fps) = video.quality.dimensions();
+    Some(Arc::new(move || {
+        let receiver = crate::android::start_android_screen_capture(width, height)
+            .map_err(yzchat_media::CaptureError::Unavailable)?;
+        Ok(Box::new(ChannelScreenCapture::new(receiver)) as Box<dyn yzchat_media::ScreenCapture>)
+    }))
+}
+
+/// Create the peer connection and media pipeline for one call:
+/// configured ICE (STUN + optional user TURN), a remote-track sink,
+/// the shared connected flag, audio (+video) tracks, and the
+/// pipeline (mic -> Opus -> audio track, remote audio -> speaker,
+/// camera/screen -> local preview). The pipeline is stored in app
+/// state so the mute/camera/screen-share toggles can act on it.
+/// Returns the peer connection; the pipeline lives in state.
+async fn setup_call_media(
+    state: &Arc<AppState>,
+    signalling_tx: tokio::sync::mpsc::Sender<CallSignaling>,
+    kind: MediaKind,
+) -> Result<Arc<dyn PeerConnection>, yzchat_media::MediaError> {
+    let ice = ice_config_from_settings(state);
+    let video = video_config_from_settings(state);
+    let sink = RemoteTrackSink::new();
+    state.call_connected.store(false, Ordering::SeqCst);
+    let pc = Box::pin(create_peer_connection_configured(
+        Some(signalling_tx),
+        Some(sink.clone()),
+        Some(state.call_connected.clone()),
+        &ice,
+    ))
+    .await?;
+    let audio_track = add_audio_track(&pc).await?;
+    if kind == MediaKind::Video {
+        if let Err(e) = add_video_track(&pc).await {
+            warn!("video track setup failed: {e}; call continues audio-only");
+        }
+    }
+    let config = PipelineConfig {
+        video,
+        video_enabled: kind == MediaKind::Video,
+        #[cfg(target_os = "android")]
+        screen_capture_factory: screen_capture_factory(&video),
+        #[cfg(not(target_os = "android"))]
+        screen_capture_factory: None,
+    };
+    let pipeline = MediaPipeline::start(state.runtime.handle(), audio_track, sink, config).await;
+    if let Some(error) = pipeline.last_error() {
+        warn!("media pipeline started with a warning: {error}");
+    }
+    if let Ok(mut guard) = state.media_pipeline.lock() {
+        *guard = Some(pipeline);
+    }
+    Ok(pc)
+}
+
+/// Stop the call's media: pipeline, peer connection, connected
+/// flag, and (on Android) the foreground call service and any
+/// screen capture. The `CallSession` itself is ended by the
+/// caller (hangup paths differ); this only tears down the media.
+fn end_call_cleanup(state: &AppState) {
+    if let Ok(mut pipeline) = state.media_pipeline.lock() {
+        if let Some(pipeline) = pipeline.take() {
+            pipeline.stop();
+        }
+    }
+    if let Ok(mut pc) = state.peer_connection.lock() {
+        *pc = None;
+    }
+    state.call_connected.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::stop_call_service();
+        crate::android::stop_android_screen_capture();
+    }
+}
+
+/// Flush queued messages to their peers: store records with
+/// status "queued" sent by us, rebuilt with the same id
+/// (`Message::from_record`) and re-sent over the node, with a
+/// 10 s timeout each. Returns how many were sent. A record that
+/// cannot be rebuilt (non-text) or whose peer has no dialable
+/// address is skipped, and stays queued for the next flush.
+async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
+    let Ok(records) = state.store.list_messages() else {
+        return 0;
+    };
+    let mut sent = 0;
+    for record in records {
+        if record.status != "queued" || record.sender_id != state.local_peer_id {
+            continue;
+        }
+        let Some(message) = Message::from_record(&record) else {
+            warn!(
+                "queued message {} cannot be rebuilt (kind {}); leaving queued",
+                record.id, record.kind
+            );
+            continue;
+        };
+        let Ok(peer_id) = state.session.peer_of_conversation(message.conversation_id) else {
+            continue;
+        };
+        let Some(addr) = state.peer_addr(&peer_id) else {
+            continue;
+        };
+        let resend = tokio::time::timeout(
+            Duration::from_secs(10),
+            state.session.send_existing_via_node(node, addr, &message),
+        )
+        .await;
+        match resend {
+            Ok(Ok(())) => {
+                state.session.drop_queued(message.id);
+                sent += 1;
+            }
+            Ok(Err(e)) => {
+                warn!("queued message {} could not be flushed: {e}", message.id);
+            }
+            Err(_) => {
+                warn!("queued message {} flush timed out", message.id);
+            }
+        }
+    }
+    if sent > 0 {
+        info!("flushed {sent} queued message(s)");
+    }
+    sent
+}
+
+/// Re-register the mDNS advertisement when the node's direct
+/// addresses arrive or change. Checked at most once every 2 s
+/// (the node task calls this every loop). A port-0 node is left
+/// alone: there is still nothing dialable to advertise.
+fn reregister_mdns_if_needed(state: &Arc<AppState>, node: &Node) {
+    let now = now_millis();
+    let last = state
+        .last_mdns_check_millis
+        .lock()
+        .ok()
+        .map_or(0, |guard| *guard);
+    if now.saturating_sub(last) < 2000 {
+        return;
+    }
+    if let Ok(mut guard) = state.last_mdns_check_millis.lock() {
+        *guard = now;
+    }
+    let port = advertise_port(&node.addr());
+    if port == 0 {
+        return;
+    }
+    let current = state.mdns_port.lock().ok().map_or(0, |guard| *guard);
+    if current == port {
+        return;
+    }
+    let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
+        return;
+    };
+    // The handle is borrowed, not taken: it must stay in state.
+    // `MdnsDiscovery` is not `Clone`, so re-registration runs
+    // under the lock (the daemon calls are fast).
+    let Ok(mut discovery_guard) = state.mdns_discovery.lock() else {
+        return;
+    };
+    let Some(discovery) = discovery_guard.as_mut() else {
+        return;
+    };
+    if let Some(old) = state
+        .mdns_fullname
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        let _ = discovery.unregister(&old);
+    }
+    match discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint)) {
+        Ok(fullname) => {
+            if let Ok(mut guard) = state.mdns_fullname.lock() {
+                *guard = Some(fullname);
+            }
+            if let Ok(mut guard) = state.mdns_port.lock() {
+                *guard = port;
+            }
+            info!("mDNS re-registered advertising port {port}");
+        }
+        Err(e) => warn!("mDNS re-registration failed: {e}"),
+    }
+}
+
+/// Copy text to the system clipboard: `arboard` on desktop, the
+/// JNI `ClipboardManager` on Android. Returns `false` when the
+/// copy fails; callers fall back to telling the user to copy the
+/// text manually.
+fn copy_text_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::copy_text_to_clipboard(text)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(text))
+            .is_ok()
+    }
+}
+
+/// QR code PNG bytes for an invite text, for the UI fixer's invite
+/// screen: declare `in-out property <image> invite-qr-image;` in
+/// `app.slint` and set it with
+/// `app.set_invite_qr_image(slint::Image::load_from_data(&png,
+/// Some("png")).unwrap_or_default())` once this returns `Some`.
+/// Returns `None` when the text is empty or does not fit in a QR
+/// code.
+#[must_use]
+pub fn invite_qr_png(invite_text: &str) -> Option<Vec<u8>> {
+    invite_qr::invite_qr_png(invite_text)
+}
+
 /// Answer an incoming call offer: create a peer connection with
 /// audio and video tracks, generate an SDP answer, send it back
 /// over P2P, and forward gathered ICE candidates the same way.
@@ -3283,17 +4428,11 @@ async fn answer_call_offer(
 ) -> bool {
     info!("incoming call offer from {peer_id}");
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
-    let setup = async {
-        let pc = Box::pin(create_peer_connection(Some(signalling_tx))).await?;
-        if let Err(e) = add_audio_track(&pc).await {
-            warn!("audio track setup failed: {e}");
-        }
-        if let Err(e) = add_video_track(&pc).await {
-            warn!("video track setup failed: {e}");
-        }
+    let setup = Box::pin(async {
+        let pc = setup_call_media(state, signalling_tx, MediaKind::Video).await?;
         let answer = create_answer(&pc, offer).await?;
         Ok::<_, yzchat_media::MediaError>((pc, answer))
-    }
+    })
     .await;
     let Ok((pc, answer)) = setup else {
         warn!("could not answer incoming call");
@@ -3308,6 +4447,10 @@ async fn answer_call_offer(
     }
     if let Ok(mut guard) = state.call.lock() {
         *guard = Some(call);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::start_call_service();
     }
     send_signaling_async(state, addr, &CallSignaling::Answer(answer)).await;
     spawn_ice_forwarder(state, signalling_rx, addr.clone());
@@ -3368,15 +4511,16 @@ async fn apply_ice_candidate(state: &Arc<AppState>, json: &str) -> bool {
 
 /// End the call when the peer hangs up.
 fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
+    if let Ok(mut guard) = state.pending_call_offer.lock() {
+        *guard = None;
+    }
     if let Ok(mut guard) = state.call.lock() {
         if let Some(call) = guard.as_mut() {
             call.end();
         }
         *guard = None;
     }
-    if let Ok(mut pc) = state.peer_connection.lock() {
-        *pc = None;
-    }
+    end_call_cleanup(state);
     info!("peer {peer_id} hung up");
     true
 }
@@ -3394,16 +4538,87 @@ async fn handle_call_signaling(
         .peer_addr(&peer_id)
         .unwrap_or_else(|| iroh::EndpointAddr::new(*peer));
     match signal {
-        CallSignaling::Offer(offer) => answer_call_offer(state, &peer_id, &addr, &offer).await,
+        // An offer is NOT auto-answered: it waits in
+        // `pending_call_offer` for the user's accept / decline on
+        // the call page (see `accept_pending_call` /
+        // `decline_pending_call`). While already in a call, a new
+        // offer is declined straight away.
+        CallSignaling::Offer(offer) => {
+            let busy = state
+                .call
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .is_some();
+            if busy {
+                send_signaling_async(state, &addr, &CallSignaling::Hangup).await;
+                info!("declined incoming call from {peer_id}: already in a call");
+                false
+            } else {
+                if let Ok(mut guard) = state.pending_call_offer.lock() {
+                    *guard = Some(PendingCallOffer {
+                        peer_id: peer_id.clone(),
+                        addr,
+                        offer,
+                    });
+                }
+                info!("incoming call offer from {peer_id} — waiting for accept / decline");
+                true
+            }
+        }
         CallSignaling::Answer(answer) => apply_call_answer(state, &peer_id, &answer).await,
         CallSignaling::IceCandidate(json) => apply_ice_candidate(state, &json).await,
         CallSignaling::Hangup => end_call_from_peer(state, &peer_id),
     }
 }
 
+/// Accept the pending incoming call: answer the stored offer for
+/// real (peer connection + SDP answer + ICE forwarding, via
+/// [`answer_call_offer`]). Returns `true` when the call is now
+/// Connecting.
+pub fn accept_pending_call(state: &Arc<AppState>) -> bool {
+    let Some(offer) = state
+        .pending_call_offer
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    else {
+        return false;
+    };
+    state.runtime.block_on(answer_call_offer(
+        state,
+        &offer.peer_id,
+        &offer.addr,
+        &offer.offer,
+    ))
+}
+
+/// Decline the pending incoming call: tell the caller we hung up
+/// and clear the offer. Returns `true` when there was an offer to
+/// decline.
+pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
+    let Some(offer) = state
+        .pending_call_offer
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    else {
+        return false;
+    };
+    send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+    info!("declined incoming call from {}", offer.peer_id);
+    true
+}
+
 /// Handle one incoming P2P frame: try a media chunk first, then a
 /// messaging envelope. Returns `true` when the UI should refresh.
 async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: IncomingFrame) -> bool {
+    // Blocked peers are dropped before anything else: no call,
+    // media, handshake or message from them is processed.
+    if is_blocked(state, &frame.peer.to_string()) {
+        warn!("dropped frame from blocked peer {}", frame.peer);
+        return false;
+    }
     // Call-signalling frames are JSON `CallSignaling` objects.
     if let Ok(signal) = serde_json::from_slice::<CallSignaling>(&frame.payload) {
         return handle_call_signaling(state, &frame.peer, signal).await;
@@ -3474,6 +4689,7 @@ async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: Incomi
             let peer = message.sender_id.clone();
             let conversation_id = message.conversation_id;
             ensure_conversation(state, &conversation_id.to_string(), &peer);
+            bump_unread(state, conversation_id);
             touch_conversation(state, conversation_id);
             if state
                 .store
@@ -3596,6 +4812,7 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
     if state.store.put_message(&record).is_err() {
         return false;
     }
+    bump_unread(state, conversation_id);
     touch_conversation(state, conversation_id);
     info!("received file {} from {}", header.file_name, peer);
     true
@@ -3605,6 +4822,73 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
 /// serves send requests from the UI. The poll loop uses a short
 /// timeout so send requests are served promptly without borrowing
 /// the node twice at once.
+/// Flush the offline queue when due (at most once per
+/// `min_interval_millis`). Returns `true` when at least one queued
+/// message was sent.
+async fn flush_if_due(state: &Arc<AppState>, node: &Node, min_interval_millis: u64) -> bool {
+    let now = now_millis();
+    let last = state
+        .last_queue_flush_millis
+        .lock()
+        .ok()
+        .map_or(0, |guard| *guard);
+    if now.saturating_sub(last) < min_interval_millis {
+        return false;
+    }
+    if let Ok(mut guard) = state.last_queue_flush_millis.lock() {
+        *guard = now;
+    }
+    flush_queued_messages(state, node).await > 0
+}
+
+/// Poll call and queue state from the node task. Returns
+/// `(call UI changed, messages changed)`.
+async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
+    let mut call_changed = false;
+    let mut messages_changed = false;
+    // ICE reached Connected: mark the call connected (once).
+    if state.call_connected.load(Ordering::SeqCst) {
+        state.call_connected.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = state.call.lock() {
+            if let Some(call) = guard.as_mut() {
+                if call.mark_connected().is_ok() {
+                    info!("call with {} connected", call.peer_id);
+                    call_changed = true;
+                }
+            }
+        }
+    }
+    // A call ringing/connecting past the timeout has failed: end
+    // it instead of showing "Ringing" forever.
+    let mut expired_peer: Option<String> = None;
+    if let Ok(mut guard) = state.call.lock() {
+        if let Some(call) = guard.as_mut() {
+            if call.is_ring_expired() && call.fail() {
+                expired_peer = Some(call.peer_id.clone());
+                call_changed = true;
+            }
+        }
+    }
+    if let Some(peer_id) = expired_peer {
+        if let Some(addr) = state.peer_addr(&peer_id) {
+            send_signaling_async(state, &addr, &CallSignaling::Hangup).await;
+        }
+        end_call_cleanup(state);
+        warn!("call with {peer_id} failed: no answer within the ring timeout");
+    }
+    // mDNS re-registration (throttled inside).
+    reregister_mdns_if_needed(state, node);
+    // Offline-queue flush, at most once every 15 s.
+    if flush_if_due(state, node, 15_000).await {
+        messages_changed = true;
+    }
+    (call_changed, messages_changed)
+}
+
+// The node task is one event loop: node requests, mDNS browse,
+// incoming frames, and call/mDNS/queue polling. Splitting it
+// would scatter the loop's shared state across helpers.
+#[allow(clippy::too_many_lines)]
 async fn node_task(
     state: Arc<AppState>,
     mut node: Node,
@@ -3661,7 +4945,48 @@ async fn node_task(
                         state.clear_handshake_inflight(&peer_id);
                     }
                 }
+                NodeRequest::SendReaction {
+                    addr,
+                    conversation_id,
+                    message_id,
+                    emoji,
+                    added,
+                } => {
+                    if let Err(e) = state
+                        .session
+                        .send_reaction_via_node(
+                            &node,
+                            addr,
+                            conversation_id,
+                            message_id,
+                            &emoji,
+                            added,
+                        )
+                        .await
+                    {
+                        warn!("reaction to {message_id} could not be sent: {e}");
+                    }
+                }
             }
+        }
+        // Poll the call and mDNS state (cheap checks, throttled
+        // inside): ICE-connected -> mark the call connected,
+        // ringing past the timeout -> fail it, node addresses
+        // changed -> re-register mDNS, queued messages -> flush.
+        // Any change refreshes the UI.
+        let (call_changed, messages_changed) = poll_call_and_mdns(&state, &node).await;
+        if call_changed || messages_changed {
+            let weak = weak.clone();
+            let state_clone = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    if messages_changed {
+                        refresh_chats(&app, &state_clone);
+                        refresh_messages(&app, &state_clone);
+                    }
+                    sync_call_ui(&app, &state_clone);
+                }
+            });
         }
         // Poll the mDNS browser (non-blocking): newly discovered
         // LAN peers refresh the "Nearby on LAN" list.
@@ -3686,6 +5011,10 @@ async fn node_task(
         match tokio::time::timeout(std::time::Duration::from_millis(50), node.next_frame()).await {
             Ok(Some(frame)) => {
                 if handle_incoming_frame(&state, &node, frame).await {
+                    // A frame from a peer means the peer is
+                    // reachable: flush the offline queue to it
+                    // (throttled to once per 5 s).
+                    let _ = flush_if_due(&state, &node, 5_000).await;
                     let weak = weak.clone();
                     let state_clone = state.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -3720,16 +5049,31 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
         if text.is_empty() {
             return;
         }
+        if state_clone
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_none()
+        {
+            show_error(&weak, "select a chat first, then send a message");
+            return;
+        }
+        set_busy(&weak, "Sending…");
         match send_text_message(&state_clone, &text) {
             Ok(()) => {
                 clear_error(&weak);
+                clear_busy(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
                     refresh_messages(&app, &state_clone);
                     app.set_message_input(SharedString::from(""));
                 }
             }
-            Err(e) => show_error(&weak, &e.to_string()),
+            Err(e) => {
+                clear_busy(&weak);
+                show_error(&weak, &e.to_string());
+            }
         }
     });
 
@@ -3745,8 +5089,14 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut current) = state_clone.current_conversation.lock() {
             *current = id;
         }
+        // Opening a chat marks it read: the unread badge clears.
+        if let Some(id) = id {
+            clear_unread(&state_clone, id);
+        }
         if let Some(app) = weak.upgrade() {
             app.set_current_chat(SharedString::from(name));
+            clear_error(&weak);
+            refresh_chats(&app, &state_clone);
             refresh_messages(&app, &state_clone);
         }
     });
@@ -3770,8 +5120,116 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    wire_contacts(app, state);
     wire_message_actions(app, state);
     wire_media_pick(app, state);
+}
+
+/// Wire contact rows: tap to open the chat, rename, delete and
+/// block / unblock. Tapping a contact opens its existing 1:1 chat
+/// (no duplicate conversation is created).
+fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_contact_chat(move |peer_id| {
+        match open_direct_chat(&state_clone, peer_id.as_str()) {
+            Ok(conversation_id) => {
+                if let Ok(mut current) = state_clone.current_conversation.lock() {
+                    *current = Some(conversation_id);
+                }
+                clear_unread(&state_clone, conversation_id);
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    let title = conversation_record(&state_clone, conversation_id).map_or_else(
+                        || display_name_for(&state_clone, peer_id.as_str()),
+                        |record| record.title,
+                    );
+                    app.set_current_chat(SharedString::from(title));
+                    app.set_current_page(SharedString::from("chats"));
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_rename_contact(move |peer_id, new_name| {
+        match rename_contact(&state_clone, peer_id.as_str(), new_name.as_str()) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_contact_rename_input(SharedString::from(""));
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_contact(move |peer_id| {
+        let peer_id = peer_id.to_string();
+        match delete_contact_and_chat(&state_clone, &peer_id) {
+            Ok(()) => {
+                if let Ok(mut current) = state_clone.current_conversation.lock() {
+                    // The deleted chat is no longer open.
+                    if let Some(id) = *current {
+                        let gone =
+                            state_clone
+                                .store
+                                .list_conversations()
+                                .is_ok_and(|conversations| {
+                                    !conversations.iter().any(|c| c.id == id.to_string())
+                                });
+                        if gone {
+                            *current = None;
+                        }
+                    }
+                }
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_selected_contact(SharedString::from(""));
+                    app.set_current_chat(SharedString::from(""));
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_block_contact(move |peer_id| {
+        match set_contact_blocked(&state_clone, peer_id.as_str(), true) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_unblock_contact(move |peer_id| {
+        match set_contact_blocked(&state_clone, peer_id.as_str(), false) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
 }
 
 /// Toggle a reaction on a message: remove it when this peer
@@ -3782,13 +5240,38 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
 /// Returns an error when the message id is invalid or the store fails.
 pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyhow::Result<()> {
     let reactions = state.session.list_reactions_for(message_id)?;
-    if reactions
+    let added = !reactions
         .iter()
-        .any(|reaction| reaction.peer_id == state.local_peer_id && reaction.emoji == emoji)
-    {
-        state.session.remove_reaction(message_id, emoji)?;
-    } else {
+        .any(|reaction| reaction.peer_id == state.local_peer_id && reaction.emoji == emoji);
+    if added {
         state.session.add_reaction(message_id, emoji)?;
+    } else {
+        state.session.remove_reaction(message_id, emoji)?;
+    }
+    // Carry the reaction to the peer when the conversation has one
+    // (1:1). Best-effort: the node task sends it fire-and-forget;
+    // if there is no peer, no address, or the send fails, the
+    // reaction stays local-only for now and the failure is logged.
+    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string()) {
+        if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) {
+            if let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) {
+                if let Some(addr) = state.peer_addr(&peer_id) {
+                    if state
+                        .node_tx
+                        .try_send(NodeRequest::SendReaction {
+                            addr,
+                            conversation_id,
+                            message_id,
+                            emoji: emoji.to_string(),
+                            added,
+                        })
+                        .is_err()
+                    {
+                        warn!("reaction to {message_id} could not be queued for sending; it stays local-only");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3823,7 +5306,12 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut reply_to) = state_clone.reply_to.lock() {
             *reply_to = Some(message_id);
         }
-        let context = format!("Replying to message {message_id}");
+        let context = reply_quote_for(&state_clone, &message_id.to_string());
+        let context = if context.is_empty() {
+            "Replying…".to_string()
+        } else {
+            format!("Replying — {context}")
+        };
         if let Ok(mut stored) = state_clone.reply_context.lock() {
             stored.clone_from(&context);
         }
@@ -3858,8 +5346,31 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_pick_voice(move || {
-        pick_and_send(&weak, &state_clone, Some("voice"));
+        // The Voice button is a real recorder now (tap to record,
+        // tap again to stop & send); sending an existing audio file
+        // is the File button's job.
+        toggle_voice_record(&weak, &state_clone);
     });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_play_voice_message(move |id| {
+        toggle_voice_playback(&weak, &state_clone, id.as_str());
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_message_file(
+        move |id| match open_message_file(&state_clone, id.as_str()) {
+            Ok(path) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_status_text(SharedString::from(format!("Opened {path}")));
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        },
+    );
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -3904,6 +5415,7 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
         display_name: display_name.clone(),
         safety_number,
         verified: false,
+        blocked: false,
         created_millis: now_millis(),
     })?;
     let conversation = state
@@ -4064,13 +5576,384 @@ fn send_asset(weak: &Weak<AppWindow>, state: &AppState, subdir: &str, name: &str
     }
 }
 
+// ---------------------------------------------------------------------------
+// Voice notes: record (microphone -> Opus) and playback
+// ---------------------------------------------------------------------------
+
+/// Maximum voice-note length: 2 minutes.
+const MAX_VOICE_SECONDS: u64 = 120;
+
+/// Start recording a voice note in the current chat, or stop the
+/// recording in progress and send it. This is the Voice button's
+/// toggle: tap once to record from the real microphone
+/// (`AudioDevice` + Opus), tap again to stop and send the note as
+/// a voice message. Picking an existing audio file is still
+/// available through the File button.
+///
+/// # Errors
+///
+/// Starting fails with no chat selected or no microphone; stopping
+/// never fails (the capture thread finishes and sends on its own).
+pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+    if state
+        .voice_recording
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|recording| Arc::clone(&recording.stop)))
+        .is_some()
+    {
+        // Stop: the capture thread sees the flag, encodes what it
+        // has and sends the note.
+        if let Ok(guard) = state.voice_recording.lock() {
+            if let Some(recording) = guard.as_ref() {
+                recording.stop.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_voice_recording(false);
+            app.set_busy_text(SharedString::from("Finishing voice note…"));
+        }
+        return;
+    }
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        show_error(weak, "select a chat first, then record a voice note");
+        return;
+    };
+    let _ = conversation_id;
+    let device = match AudioDevice::new() {
+        Ok(device) => device,
+        Err(e) => {
+            show_error(weak, &format!("no microphone available for recording: {e}"));
+            return;
+        }
+    };
+    if !device.has_input() {
+        show_error(weak, "no microphone available for recording");
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.voice_recording.lock() {
+        *guard = Some(VoiceRecording {
+            stop: Arc::clone(&stop),
+        });
+    }
+    if let Some(app) = weak.upgrade() {
+        app.set_voice_recording(true);
+        app.set_busy_text(SharedString::from(
+            "Recording voice note — tap Voice again to stop & send",
+        ));
+    }
+    let state_clone = state.clone();
+    let weak_clone = weak.clone();
+    std::thread::spawn(move || {
+        record_voice_note(&state_clone, &weak_clone, device, stop);
+    });
+}
+
+/// Capture thread for one voice note: read 20 ms frames, resample
+/// to 48 kHz when needed, encode Opus, and on stop send the framed
+/// packets as a voice message in the (then-current) chat.
+//
+// The stop flag is moved into the spawned thread, so passing the
+// `Arc` by value is the point, not a needless copy.
+#[allow(clippy::needless_pass_by_value)]
+fn record_voice_note(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    mut device: AudioDevice,
+    stop: Arc<AtomicBool>,
+) {
+    let started = now_millis();
+    let channels_in = device.input_channels();
+    let rate_in = device.input_sample_rate();
+    let mut opus = match OpusAudio::with_channels(if channels_in == 1 {
+        opus::Channels::Mono
+    } else {
+        opus::Channels::Stereo
+    }) {
+        Ok(opus) => opus,
+        Err(e) => {
+            finish_recording_ui(state, weak, &format!("voice encoder failed: {e}"));
+            return;
+        }
+    };
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    while !stop.load(Ordering::SeqCst)
+        && now_millis().saturating_sub(started) < MAX_VOICE_SECONDS * 1000
+    {
+        match device.capture_frame() {
+            Ok(frame) => {
+                let frame48 = resample_pcm_i16(&frame, rate_in, 48_000, channels_in);
+                // Opus wants exactly 20 ms per channel (960 samples
+                // at 48 kHz); a resampled frame can be a sample or
+                // two short, so pad with silence rather than
+                // dropping the frame.
+                let want = 960 * usize::from(channels_in);
+                let mut padded = frame48;
+                padded.resize(want, 0);
+                padded.truncate(want);
+                match opus.encode_pcm(&padded) {
+                    Ok(packet) => packets.push(packet),
+                    Err(e) => {
+                        warn!("voice encode failed: {e}");
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                if !stop.load(Ordering::SeqCst) {
+                    warn!("voice capture stopped: {e}");
+                }
+                break;
+            }
+        }
+    }
+    let channels_out: u8 = if channels_in == 1 { 1 } else { 2 };
+    if packets.is_empty() {
+        finish_recording_ui(state, weak, "voice note was empty — nothing sent");
+        return;
+    }
+    let bytes = encode_voice_frames(&packets, channels_out);
+    let name = format!("voice-note-{}.opus", Uuid::now_v7());
+    let dir = state.data_dir.join("voice-notes");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(&name);
+    let stored_path = if std::fs::write(&path, &bytes).is_ok() {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    match send_media_bytes(state, &name, &bytes, "voice", stored_path) {
+        Ok(()) => {
+            if let Ok(mut guard) = state.voice_recording.lock() {
+                *guard = None;
+            }
+            let weak = weak.clone();
+            let state_clone = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                clear_busy(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_voice_recording(false);
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                }
+            });
+        }
+        Err(e) => finish_recording_ui(state, weak, &format!("could not send voice note: {e}")),
+    }
+}
+
+/// Clear the recording state and report a recording failure (or an
+/// empty note) on the UI thread.
+fn finish_recording_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>, message: &str) {
+    if let Ok(mut guard) = state.voice_recording.lock() {
+        *guard = None;
+    }
+    let weak = weak.clone();
+    let message = message.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        clear_busy(&weak);
+        if let Some(app) = weak.upgrade() {
+            app.set_voice_recording(false);
+        }
+        show_error(&weak, &message);
+    });
+}
+
+/// Play a voice-note message (tap again to stop). Recorded notes
+/// are decoded Opus packet by packet; picked WAV files are played
+/// from their PCM. Anything else is reported honestly — the file
+/// is still saved on disk and can be opened externally.
+pub fn toggle_voice_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, message_id: &str) {
+    let already_playing = state
+        .voice_playing
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()))
+        == Some(message_id.to_string());
+    if already_playing {
+        if let Ok(guard) = state.voice_playing.lock() {
+            if let Some(playing) = guard.as_ref() {
+                playing.stop.store(true, Ordering::SeqCst);
+            }
+        }
+        return;
+    }
+    let Ok(Some(message)) = state.store.get_message(message_id) else {
+        show_error(weak, "voice note not found");
+        return;
+    };
+    let Some(media_id) = message.media_id.clone() else {
+        show_error(weak, "voice note has no audio attached");
+        return;
+    };
+    let Ok(Some(media)) = state.store.get_media(&media_id) else {
+        show_error(weak, "voice note audio is missing from the store");
+        return;
+    };
+    let Some(path) = media.local_path.clone() else {
+        show_error(weak, "voice note audio is not saved on this device yet");
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            show_error(weak, &format!("could not read voice note audio: {e}"));
+            return;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.voice_playing.lock() {
+        *guard = Some(VoicePlayback {
+            stop: Arc::clone(&stop),
+            message_id: message_id.to_string(),
+        });
+    }
+    if let Some(app) = weak.upgrade() {
+        app.set_voice_playing_id(SharedString::from(message_id));
+        refresh_messages(&app, state);
+    }
+    let state_clone = state.clone();
+    let weak_clone = weak.clone();
+    let message_id = message_id.to_string();
+    std::thread::spawn(move || {
+        play_voice_bytes(&state_clone, &weak_clone, &message_id, &bytes, stop);
+    });
+}
+
+/// Playback thread: decode the bytes and queue PCM in real time.
+//
+// The stop flag is moved into the spawned thread, so passing the
+// `Arc` by value is the point, not a needless copy.
+#[allow(clippy::needless_pass_by_value)]
+fn play_voice_bytes(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    message_id: &str,
+    bytes: &[u8],
+    stop: Arc<AtomicBool>,
+) {
+    let result = (|| -> anyhow::Result<()> {
+        let device = AudioDevice::new()?;
+        if !device.has_output() {
+            anyhow::bail!("no audio output device for playback");
+        }
+        if bytes.starts_with(VOICE_MAGIC) {
+            let (channels, packets) = decode_voice_frames(bytes)?;
+            let mut opus = OpusAudio::with_channels(if channels == 1 {
+                opus::Channels::Mono
+            } else {
+                opus::Channels::Stereo
+            })?;
+            for packet in &packets {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let pcm = opus.decode_frame(packet)?;
+                let per_channel = pcm.len() / usize::from(channels);
+                device.play_pcm(&pcm)?;
+                std::thread::sleep(Duration::from_millis(
+                    u64::try_from(per_channel).unwrap_or(20) * 1000 / 48_000,
+                ));
+            }
+            Ok(())
+        } else if bytes.starts_with(b"RIFF") {
+            let (samples, rate, channels) = parse_wav_pcm16(bytes)?;
+            let samples48 = resample_pcm_i16(&samples, rate, 48_000, channels);
+            let frame = 960 * usize::from(channels);
+            for chunk in samples48.chunks(frame.max(1)) {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                device.play_pcm(chunk)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "this audio format cannot be played in-app (only recorded voice notes and WAV) — open the saved file externally instead"
+            )
+        }
+    })();
+    if let Ok(mut guard) = state.voice_playing.lock() {
+        *guard = None;
+    }
+    let weak = weak.clone();
+    let state_clone = state.clone();
+    let message_id = message_id.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_voice_playing_id(SharedString::from(""));
+            refresh_messages(&app, &state_clone);
+        }
+        if let Err(e) = result {
+            show_error(&weak, &e.to_string());
+        }
+        let _ = message_id;
+    });
+}
+
+/// Open the file attached to a message with the system default app
+/// (desktop) or report its saved path (Android).
+///
+/// # Errors
+///
+/// Returns an error when the message does not exist, has no
+/// attachment, or the file cannot be opened.
+pub fn open_message_file(state: &AppState, message_id: &str) -> anyhow::Result<String> {
+    let Some(message) = state.store.get_message(message_id)? else {
+        anyhow::bail!("message not found");
+    };
+    let Some(media_id) = message.media_id else {
+        anyhow::bail!("this message has no file attached");
+    };
+    let Some(media) = state.store.get_media(&media_id)? else {
+        anyhow::bail!("file record is missing from the store");
+    };
+    let Some(path) = media.local_path else {
+        anyhow::bail!("file is not saved on this device yet");
+    };
+    open_file_with_system(Path::new(&path))?;
+    Ok(path)
+}
+
+// `wire_calls` is flat callback wiring (one closure per call
+// button); splitting it would scatter the call UI across helpers.
+#[allow(clippy::too_many_lines)]
 fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_start_call(move |peer| {
         let peer = peer.to_string();
-        start_call(&state_clone, &peer);
-        clear_error(&weak);
+        // A group call is honest about what it is: the backend is
+        // 1:1, so it calls the group's first member (the header
+        // strip says so in the UI, and `start_call` logs it).
+        if let Some(id) = state_clone
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+        {
+            if conversation_kind(&state_clone, id).as_deref() == Some("group") {
+                info!("group call: calling the first member (group calls are 1:1 for now)");
+            }
+        }
+        set_busy(&weak, "Setting up call…");
+        let started = start_call(&state_clone, &peer);
+        clear_busy(&weak);
+        if started {
+            clear_error(&weak);
+        } else {
+            show_error(
+                &weak,
+                "call could not start — check the log (missing permissions or WebRTC setup failed)",
+            );
+        }
         if let Some(app) = weak.upgrade() {
             app.set_call_peer(SharedString::from(peer));
             sync_call_ui(&app, &state_clone);
@@ -4079,7 +5962,65 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
 
     let weak = app.as_weak();
     let state_clone = state.clone();
+    app.on_start_audio_call(move |peer| {
+        let peer = peer.to_string();
+        set_busy(&weak, "Setting up call…");
+        let started = start_audio_call(&state_clone, &peer);
+        clear_busy(&weak);
+        if started {
+            clear_error(&weak);
+        } else {
+            show_error(
+                &weak,
+                "call could not start — check the log (missing permissions or WebRTC setup failed)",
+            );
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_call_peer(SharedString::from(peer));
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_accept_call(move || {
+        set_busy(&weak, "Answering call…");
+        let accepted = accept_pending_call(&state_clone);
+        clear_busy(&weak);
+        if accepted {
+            clear_error(&weak);
+            if let Some(app) = weak.upgrade() {
+                sync_call_ui(&app, &state_clone);
+            }
+        } else {
+            show_error(&weak, "no incoming call to accept");
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_decline_call(move || {
+        if decline_pending_call(&state_clone) {
+            clear_error(&weak);
+            if let Some(app) = weak.upgrade() {
+                app.set_incoming_call(false);
+                app.set_call_state(SharedString::from("Idle"));
+                app.set_current_page(SharedString::from("chats"));
+            }
+        } else {
+            show_error(&weak, "no incoming call to decline");
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_end_call(move || {
+        if let Ok(mut pending) = state_clone.pending_call_offer.lock() {
+            *pending = None;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_incoming_call(false);
+        }
         if let Ok(mut call) = state_clone.call.lock() {
             if let Some(call) = call.as_mut() {
                 if let Some(addr) = state_clone.peer_addr(&call.peer_id) {
@@ -4089,9 +6030,7 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             }
             *call = None;
         }
-        if let Ok(mut pc) = state_clone.peer_connection.lock() {
-            *pc = None;
-        }
+        end_call_cleanup(&state_clone);
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
         }
@@ -4101,9 +6040,23 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_toggle_mute(move || {
-        if let Ok(mut call) = state_clone.call.lock() {
+        let muted = if let Ok(mut call) = state_clone.call.lock() {
             if let Some(call) = call.as_mut() {
                 call.toggle_mute();
+                Some(call.muted)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // The pipeline mutes the real mic stream, not just the
+        // button state.
+        if let Some(muted) = muted {
+            if let Ok(pipeline) = state_clone.media_pipeline.lock() {
+                if let Some(pipeline) = pipeline.as_ref() {
+                    pipeline.set_muted(muted);
+                }
             }
         }
         if let Some(app) = weak.upgrade() {
@@ -4114,9 +6067,23 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_toggle_camera(move || {
-        if let Ok(mut call) = state_clone.call.lock() {
+        let camera_off = if let Ok(mut call) = state_clone.call.lock() {
             if let Some(call) = call.as_mut() {
                 call.toggle_camera();
+                Some(call.camera_off)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // The pipeline stops the real camera source when the
+        // camera is off (and restarts it when it comes back).
+        if let Some(camera_off) = camera_off {
+            if let Ok(pipeline) = state_clone.media_pipeline.lock() {
+                if let Some(pipeline) = pipeline.as_ref() {
+                    pipeline.set_camera_off(camera_off);
+                }
             }
         }
         if let Some(app) = weak.upgrade() {
@@ -4127,7 +6094,7 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_toggle_screen_share(move || {
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| -> anyhow::Result<bool> {
             let mut guard = state_clone
                 .call
                 .lock()
@@ -4137,10 +6104,18 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             };
             call.toggle_screen_share()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(())
+            Ok(call.screen_sharing)
         })();
         match result {
-            Ok(()) => {
+            Ok(sharing) => {
+                // The pipeline switches the video thread between
+                // the camera and the screen source (on Android the
+                // factory opens the MediaProjection bridge).
+                if let Ok(pipeline) = state_clone.media_pipeline.lock() {
+                    if let Some(pipeline) = pipeline.as_ref() {
+                        pipeline.set_screen_sharing(sharing);
+                    }
+                }
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     sync_call_ui(&app, &state_clone);
@@ -4151,31 +6126,65 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
-/// Start a video call: create a real `CallSession` and a real
-/// WebRTC peer connection with audio and video tracks, create an
-/// SDP offer and send it to the peer over P2P, and forward gathered
-/// ICE candidates to the peer as they arrive.
-fn start_call(state: &Arc<AppState>, peer_name: &str) {
+/// Start a video call with a peer. The "Video" button uses this;
+/// the "Call" button uses [`start_audio_call`].
+fn start_call(state: &Arc<AppState>, peer_name: &str) -> bool {
+    start_call_with_kind(state, peer_name, MediaKind::Video)
+}
+
+/// Start an audio-only call with a peer. For the UI fixer: declare
+/// `callback start-audio-call(string);` in `app.slint` (wired to
+/// the "Call" button) and call `app.on_start_audio_call(...)` with
+/// this function, mirroring the `start-call` wiring in
+/// `wire_calls`. The "Video" button keeps using `start-call`
+/// (video). Returns `false` when the call could not start, like
+/// [`start_call`].
+pub fn start_audio_call(state: &Arc<AppState>, peer_name: &str) -> bool {
+    start_call_with_kind(state, peer_name, MediaKind::Audio)
+}
+
+/// Start a call with a peer of the given kind. Returns `false`
+/// when the call could not start (no call permissions on Android,
+/// or WebRTC setup failed); the stored call is then Failed, so
+/// the UI shows an error instead of "Ringing" forever.
+fn start_call_with_kind(state: &Arc<AppState>, peer_name: &str, kind: MediaKind) -> bool {
     let peer_id = state
         .chat_peer
         .lock()
         .ok()
         .and_then(|guard| guard.get(peer_name).cloned())
         .unwrap_or_else(|| peer_name.to_string());
+    if peer_id != peer_name {
+        info!("calling {peer_name} (first member) at {peer_id}");
+    }
     let peer_addr = state.peer_addr(&peer_id);
-    let mut call = CallSession::outgoing(peer_id, MediaKind::Video);
+    let mut call = CallSession::outgoing(peer_id, kind);
+    // Calls need the camera and microphone on Android; refuse
+    // early with a clear error instead of starting a call that
+    // can never carry media. (Desktop has no runtime permission
+    // model, so there is nothing to check there.)
+    #[cfg(target_os = "android")]
+    {
+        let permissions_ok = crate::android::android_app()
+            .map(|app| crate::android::call_permissions_granted(&app))
+            .unwrap_or(false);
+        if !permissions_ok {
+            warn!(
+                "call refused: camera and microphone permissions are not granted — enable them in the system settings"
+            );
+            call.fail();
+            if let Ok(mut guard) = state.call.lock() {
+                *guard = Some(call);
+            }
+            return false;
+        }
+    }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
-    let setup = state.runtime.block_on(async {
-        let pc = Box::pin(create_peer_connection(Some(signalling_tx))).await?;
-        if let Err(e) = add_audio_track(&pc).await {
-            warn!("audio track setup failed: {e}");
-        }
-        if let Err(e) = add_video_track(&pc).await {
-            warn!("video track setup failed: {e}");
-        }
+    let setup = state.runtime.block_on(Box::pin(async {
+        let pc = setup_call_media(state, signalling_tx, kind).await?;
         let offer = create_offer(&pc).await?;
         Ok::<_, yzchat_media::MediaError>((pc, offer))
-    });
+    }));
     match setup {
         Ok((pc, offer)) => {
             info!("WebRTC offer created ({} SDP bytes)", offer.sdp.len());
@@ -4191,13 +6200,25 @@ fn start_call(state: &Arc<AppState>, peer_name: &str) {
             } else {
                 warn!("no peer address known: offer created but not sent");
             }
+            #[cfg(target_os = "android")]
+            {
+                let _ = crate::android::start_call_service();
+            }
         }
-        Err(e) => warn!("WebRTC peer connection failed: {e}; call stays Ringing"),
+        Err(e) => {
+            warn!("WebRTC peer connection failed: {e}; call fails instead of staying Ringing");
+            call.fail();
+            if let Ok(mut guard) = state.call.lock() {
+                *guard = Some(call);
+            }
+            return false;
+        }
     }
     if let Ok(mut guard) = state.call.lock() {
         *guard = Some(call);
     }
     info!("call started with {peer_name}");
+    true
 }
 
 /// Send one signalling message to a peer over P2P as JSON.
@@ -4252,7 +6273,11 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
               typing_indicators,
               max_quality,
               relay_url,
-              use_relay| {
+              use_relay,
+              turn_url,
+              turn_username,
+              turn_credential,
+              turn_relay_only| {
             let result = save_settings(
                 &state_clone,
                 &SettingsForm {
@@ -4263,6 +6288,10 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     max_quality: max_quality.as_str(),
                     relay_url: relay_url.as_str(),
                     use_relay,
+                    turn_url: turn_url.as_str(),
+                    turn_username: turn_username.as_str(),
+                    turn_credential: turn_credential.as_str(),
+                    turn_relay_only,
                 },
             );
             match result {
@@ -4272,6 +6301,8 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                         app.set_status_text(SharedString::from(
                             "Settings saved. Relay changes apply after a restart.",
                         ));
+                        let warning = relay_warning_for(relay_url.as_str(), use_relay, false);
+                        app.set_relay_warning(SharedString::from(warning.unwrap_or_default()));
                     }
                 }
                 Err(e) => show_error(&weak, &e.to_string()),
@@ -4365,6 +6396,12 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
     });
 
     let weak = app.as_weak();
+    app.on_restart_app(move || match restart_app_process() {
+        Ok(()) => {}
+        Err(e) => show_error(&weak, &e.to_string()),
+    });
+
+    let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_import_backup(move || {
         let Some(app) = weak.upgrade() else {
@@ -4375,6 +6412,7 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "enter the backup passphrase first");
             return;
         }
+        set_busy(&weak, "Importing backup…");
         let local = match pick_backup_file() {
             Ok(local) => local,
             Err(e) => {
@@ -4398,7 +6436,15 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
                 match saved {
                     Ok(()) => {
                         clear_error(&weak);
+                        clear_busy(&weak);
                         if let Some(app) = weak.upgrade() {
+                            // The restored identity only takes effect
+                            // after a restart: the in-memory session
+                            // still runs the old identity. The
+                            // settings page now offers a real
+                            // Restart button instead of a bare
+                            // instruction.
+                            app.set_backup_restart_needed(true);
                             app.set_status_text(SharedString::from(format!(
                                 "Backup imported: {} contacts, {} conversations, {} messages. Restart to use the restored identity.",
                                 summary.contacts, summary.conversations, summary.messages
@@ -4407,10 +6453,16 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
                             refresh_messages(&app, &state_clone);
                         }
                     }
-                    Err(e) => show_error(&weak, &e.to_string()),
+                    Err(e) => {
+                        clear_busy(&weak);
+                        show_error(&weak, &e.to_string());
+                    }
                 }
             }
-            Err(e) => show_error(&weak, &e.to_string()),
+            Err(e) => {
+                clear_busy(&weak);
+                show_error(&weak, &e.to_string());
+            }
         }
     });
 }
@@ -4420,12 +6472,22 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_copy_invite(move || {
-        let _ = &state_clone;
-        if let Some(app) = weak.upgrade() {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let text = app.get_invite_text().to_string();
+        if text.is_empty() {
+            show_error(&weak, "no invite text to copy yet");
+            return;
+        }
+        if copy_text_to_clipboard(&text) {
+            app.set_status_text(SharedString::from("Invite copied to clipboard."));
+        } else {
             app.set_status_text(SharedString::from(
-                "Invite text is shown in the field above — select and copy it to share.",
+                "Copy failed — select the invite text above and copy it manually.",
             ));
         }
+        let _ = &state_clone;
     });
 
     let weak = app.as_weak();
@@ -4461,9 +6523,31 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
                     })
             });
         let text = match stored {
-            Some(number) => format!(
-                "Safety number with {peer}: {number} — compare it out of band with the peer."
-            ),
+            Some(number) => {
+                // Verification persists: the contact is marked
+                // verified (and the number stored, when it was only
+                // computed from the expected fingerprint), so the
+                // UI's verified field shows it on later visits.
+                let mut verified = false;
+                if let Ok(mut contacts) = state_clone.store.list_contacts() {
+                    if let Some(contact) =
+                        contacts.iter_mut().find(|contact| contact.peer_id == peer)
+                    {
+                        contact.verified = true;
+                        contact.safety_number = Some(number.clone());
+                        verified = state_clone.store.put_contact(contact).is_ok();
+                    }
+                }
+                if verified {
+                    format!(
+                        "Safety number with {peer}: {number} — verified. Compare it out of band with the peer."
+                    )
+                } else {
+                    format!(
+                        "Safety number with {peer}: {number} — compare it out of band with the peer. (Could not persist the verified flag; the contact could not be saved.)"
+                    )
+                }
+            }
             None => format!(
                 "No safety number stored for this peer yet: the invite carried only the peer's endpoint id, not its identity fingerprint, so the number cannot be computed until that fingerprint is exchanged. Our fingerprint is {}.",
                 state_clone.fingerprint
@@ -4471,6 +6555,7 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         };
         if let Some(app) = weak.upgrade() {
             app.set_my_safety_number(SharedString::from(text));
+            refresh_chats(&app, &state_clone);
         }
         info!("safety number shown for peer {peer}");
     });
@@ -4489,12 +6574,20 @@ pub struct SettingsForm<'a> {
     pub read_receipts: bool,
     /// Whether typing indicators are enabled.
     pub typing_indicators: bool,
-    /// Maximum video quality: "720p", "1080p" or "4k".
+    /// Maximum video quality: "720p", "1080p", "4k" or "4k60".
     pub max_quality: &'a str,
     /// Custom relay URL, if any.
     pub relay_url: &'a str,
     /// Whether the opt-in relay is enabled.
     pub use_relay: bool,
+    /// TURN server URL for calls across NAT, if any (uses the turn or turns scheme).
+    pub turn_url: &'a str,
+    /// TURN username, if a TURN server is configured.
+    pub turn_username: &'a str,
+    /// TURN credential, if a TURN server is configured.
+    pub turn_credential: &'a str,
+    /// Whether calls must relay through TURN only (no direct/STUN).
+    pub turn_relay_only: bool,
 }
 
 /// Persist settings from the settings screen.
@@ -4504,8 +6597,18 @@ pub struct SettingsForm<'a> {
 /// Returns an error when the video quality is unknown or the store
 /// or settings file cannot be written.
 fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()> {
-    if !matches!(form.max_quality, "720p" | "1080p" | "4k") {
+    if !matches!(form.max_quality, "720p" | "1080p" | "4k" | "4k60") {
         anyhow::bail!("unknown video quality: {}", form.max_quality);
+    }
+    // A bad custom relay URL used to fall back to n0 with only a
+    // log line; it is rejected here instead, before anything is
+    // saved, and the UI shows the reason inline.
+    validate_relay_url(form.relay_url)?;
+    // Same for TURN: a non-empty URL must be a turn:/turns: URL,
+    // otherwise the ICE stack would silently ignore it.
+    let turn_url = form.turn_url.trim();
+    if !(turn_url.is_empty() || turn_url.starts_with("turn:") || turn_url.starts_with("turns:")) {
+        anyhow::bail!("TURN URL must start with turn: or turns: (got {turn_url})");
     }
     let mut settings = state.store.settings()?;
     settings.display_name = form.display_name.to_string();
@@ -4513,6 +6616,10 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
     settings.typing_indicators = form.typing_indicators;
     settings.max_video_quality = form.max_quality.to_string();
     settings.use_n0_relay = form.use_relay;
+    settings.turn_url = turn_url.to_string();
+    settings.turn_username = form.turn_username.to_string();
+    settings.turn_credential = form.turn_credential.to_string();
+    settings.turn_relay_only = form.turn_relay_only;
     state.store.put_settings(&settings)?;
     let extra = ExtraSettings {
         notifications: form.notifications,
@@ -4572,8 +6679,14 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_my_safety_number(SharedString::from(
         "Add a peer to compare safety numbers out of band.",
     ));
-    app.set_status_text(SharedString::from(startup.status_text));
+    app.set_status_text(SharedString::from(startup.status_text.clone()));
+    let invite_qr = invite_qr_png(&startup.invite_text);
     app.set_invite_text(SharedString::from(startup.invite_text));
+    if let Some(png) = invite_qr {
+        app.set_invite_qr_image(
+            slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+        );
+    }
     app.set_display_name(SharedString::from(startup.settings.display_name.clone()));
     app.set_read_receipts(startup.settings.read_receipts);
     app.set_typing_indicators(startup.settings.typing_indicators);
@@ -4587,7 +6700,16 @@ fn init_app(app: &AppWindow, startup: Startup) {
         .ok()
         .map_or(ExtraSettings::default(), |guard| guard.clone());
     app.set_notifications(extra.notifications);
-    app.set_relay_url(SharedString::from(extra.relay_url));
+    app.set_relay_url(SharedString::from(extra.relay_url.clone()));
+    app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
+    app.set_turn_username(SharedString::from(startup.settings.turn_username.clone()));
+    app.set_turn_credential(SharedString::from(startup.settings.turn_credential.clone()));
+    app.set_turn_relay_only(startup.settings.turn_relay_only);
+    let fell_back = startup.status_text.contains("custom relay failed");
+    app.set_relay_warning(SharedString::from(
+        relay_warning_for(&extra.relay_url, startup.settings.use_n0_relay, fell_back)
+            .unwrap_or_default(),
+    ));
     app.set_sticker_names(ModelRc::new(VecModel::from(
         asset_names("stickers", "png")
             .into_iter()
@@ -4620,10 +6742,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
         // LAN peers learn a dialable address; read it before the
         // node moves into its background task below.
         let endpoint_addr = node.addr();
-        let (mdns_discovery, mdns_rx) = start_mdns(&state, &endpoint_addr);
-        // The discovery handle must outlive the app: dropping it
-        // unregisters the advertisement and stops browsing.
-        let _mdns_discovery = mdns_discovery;
+        let mdns_rx = start_mdns(&state, &endpoint_addr);
         let known: Vec<String> = state
             .known_peers
             .lock()
@@ -4808,6 +6927,7 @@ mod tests {
                 display_name: "Alice".into(),
                 safety_number: None,
                 verified: false,
+                blocked: false,
                 created_millis: 1,
             })
             .unwrap();
@@ -5338,6 +7458,16 @@ mod tests {
             group_draft_id: Mutex::new(None),
             extra_settings: Mutex::new(ExtraSettings::default()),
             reassemblers: Mutex::new(HashMap::new()),
+            voice_recording: Mutex::new(None),
+            voice_playing: Mutex::new(None),
+            pending_call_offer: Mutex::new(None),
+            media_pipeline: Mutex::new(None),
+            call_connected: Arc::new(AtomicBool::new(false)),
+            mdns_discovery: Mutex::new(None),
+            mdns_fullname: Mutex::new(None),
+            mdns_port: Mutex::new(0),
+            last_queue_flush_millis: Mutex::new(0),
+            last_mdns_check_millis: Mutex::new(0),
         })
     }
 
@@ -5425,7 +7555,7 @@ mod tests {
     }
 
     #[test]
-    fn incoming_call_offer_is_answered() {
+    fn incoming_call_offer_waits_for_accept_then_answers() {
         let dir = temp_dir();
         let state = test_state(dir.path());
         let peer_secret = iroh::SecretKey::generate();
@@ -5439,19 +7569,26 @@ mod tests {
                 create_offer(&pc).await
             })
             .unwrap();
-        // The incoming offer is answered for real: a peer connection
-        // is created, an answer is generated and sent (the test
-        // node channel is dropped, so the send is a no-op), and the
-        // call state moves to Connecting.
-        let answered = state.runtime.block_on(handle_call_signaling(
+        // An offer is NOT auto-answered any more: it waits as a
+        // pending offer and no peer connection exists yet.
+        let received = state.runtime.block_on(handle_call_signaling(
             &state,
             &peer,
             CallSignaling::Offer(offer),
         ));
-        assert!(answered);
+        assert!(received);
+        assert!(state.pending_call_offer.lock().unwrap().is_some());
+        assert!(state.peer_connection.lock().unwrap().is_none());
+        assert!(state.call.lock().unwrap().is_none());
+        // Accepting answers it for real: a peer connection is
+        // created, an answer is generated and sent (the test node
+        // channel is dropped, so the send is a no-op), and the call
+        // state moves to Connecting.
+        assert!(accept_pending_call(&state));
+        assert!(state.pending_call_offer.lock().unwrap().is_none());
         assert!(
             state.peer_connection.lock().unwrap().is_some(),
-            "answering an offer must store a peer connection"
+            "accepting an offer must store a peer connection"
         );
         let call = state.call.lock().unwrap().clone().unwrap();
         assert_eq!(call.peer_id, peer.to_string());
@@ -5464,5 +7601,341 @@ mod tests {
         )));
         assert!(state.call.lock().unwrap().is_none());
         assert!(state.peer_connection.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn incoming_call_offer_can_be_declined() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_secret = iroh::SecretKey::generate();
+        let peer = peer_secret.public();
+        let offer = state
+            .runtime
+            .block_on(async {
+                let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+                add_audio_track(&pc).await.unwrap();
+                create_offer(&pc).await
+            })
+            .unwrap();
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Offer(offer)
+        )));
+        assert!(state.pending_call_offer.lock().unwrap().is_some());
+        assert!(decline_pending_call(&state));
+        assert!(state.pending_call_offer.lock().unwrap().is_none());
+        assert!(state.peer_connection.lock().unwrap().is_none());
+        assert!(state.call.lock().unwrap().is_none());
+        // Nothing left to decline.
+        assert!(!decline_pending_call(&state));
+        assert!(!accept_pending_call(&state));
+    }
+
+    #[test]
+    fn relay_url_validation_and_warning() {
+        assert!(validate_relay_url("").is_ok());
+        assert!(validate_relay_url("https://relay.example.com").is_ok());
+        assert!(validate_relay_url("https://relay.example.com:3478/path").is_ok());
+        assert!(validate_relay_url("http://localhost:3478").is_ok());
+        assert!(validate_relay_url("relay.example.com").is_err());
+        assert!(validate_relay_url("https://").is_err());
+        assert!(validate_relay_url("https://relay example.com").is_err());
+        assert!(validate_relay_url("https://nodot").is_err());
+        // A URL with the relay off is saved but warned about, not
+        // silently ignored.
+        assert!(relay_warning_for("https://relay.example.com", false, false)
+            .unwrap()
+            .contains("ignored"));
+        assert!(relay_warning_for("https://relay.example.com", true, false).is_none());
+        assert!(relay_warning_for("", false, false).is_none());
+        assert!(relay_warning_for("", true, true)
+            .unwrap()
+            .contains("failed at startup"));
+        // Saving settings with a bad URL is rejected, not fallen back.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let form = SettingsForm {
+            display_name: "Test",
+            notifications: true,
+            read_receipts: true,
+            typing_indicators: true,
+            max_quality: "1080p",
+            relay_url: "not a url",
+            use_relay: true,
+            turn_url: "turn:turn.example.org:3478",
+            turn_username: "ada",
+            turn_credential: "secret",
+            turn_relay_only: false,
+        };
+        assert!(save_settings(&state, &form).is_err());
+        // A bad TURN URL is rejected too, even with a good relay URL.
+        let form = SettingsForm {
+            display_name: "Test",
+            notifications: true,
+            read_receipts: true,
+            typing_indicators: true,
+            max_quality: "1080p",
+            relay_url: "",
+            use_relay: false,
+            turn_url: "https://turn.example.org",
+            turn_username: "ada",
+            turn_credential: "secret",
+            turn_relay_only: false,
+        };
+        assert!(save_settings(&state, &form).is_err());
+    }
+
+    #[test]
+    fn settings_accept_4k60_and_drive_ice_and_video_config() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // "4k60" is accepted by save_settings and stored, and the
+        // video config then requests the 4k60 quality.
+        let form = SettingsForm {
+            display_name: "Test",
+            notifications: true,
+            read_receipts: true,
+            typing_indicators: true,
+            max_quality: "4k60",
+            relay_url: "",
+            use_relay: false,
+            turn_url: "",
+            turn_username: "",
+            turn_credential: "",
+            turn_relay_only: false,
+        };
+        assert!(save_settings(&state, &form).is_ok());
+        assert_eq!(
+            video_config_from_settings(&state).quality,
+            VideoQuality::P4k60
+        );
+        // Default ICE: the public STUN server, no TURN relay.
+        let ice = ice_config_from_settings(&state);
+        assert!(ice.stun_urls.contains(&DEFAULT_STUN_URL.to_string()));
+        assert!(!ice.turn.is_configured());
+        assert!(!ice.use_relay_only());
+        // A user-configured TURN server is picked up (and
+        // relay-only honoured) from the encrypted settings.
+        let mut settings = state.store.settings().unwrap();
+        settings.turn_url = "turn:turn.example.org:3478".to_string();
+        settings.turn_username = "ada".to_string();
+        settings.turn_credential = "secret".to_string();
+        settings.turn_relay_only = true;
+        state.store.put_settings(&settings).unwrap();
+        let ice = ice_config_from_settings(&state);
+        assert!(ice.turn.is_configured());
+        assert_eq!(ice.turn.url, "turn:turn.example.org:3478");
+        assert_eq!(ice.turn.username, "ada");
+        assert!(ice.use_relay_only());
+    }
+
+    #[test]
+    fn voice_frame_round_trip_and_opus_silence() {
+        let packets = vec![vec![1u8, 2, 3], vec![4u8; 100], Vec::new()];
+        let bytes = encode_voice_frames(&packets, 1);
+        let (channels, back) = decode_voice_frames(&bytes).unwrap();
+        assert_eq!(channels, 1);
+        assert_eq!(back, packets);
+        assert!(decode_voice_frames(b"not a voice note").is_err());
+        assert!(decode_voice_frames(&bytes[..bytes.len() - 2]).is_err());
+        // A real Opus encode/decode round trip through the framing:
+        // 20 ms of stereo silence at 48 kHz encodes to a packet
+        // that decodes back to 960 samples per channel.
+        let mut opus = OpusAudio::new().unwrap();
+        let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        assert_ne!(packet, [] as [u8; 0]);
+        let framed = encode_voice_frames(std::slice::from_ref(&packet), 2);
+        let (channels, packets) = decode_voice_frames(&framed).unwrap();
+        assert_eq!(channels, 2);
+        let decoded = opus.decode_frame(&packets[0]).unwrap();
+        assert_eq!(decoded.len(), 960 * 2);
+        assert!(decoded.iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn wav_pcm16_parser_and_resampler() {
+        // A minimal 16-bit mono WAV: 4 samples at 8000 Hz.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        for sample in [0i16, 1000, -1000, 0] {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        let (samples, rate, channels) = parse_wav_pcm16(&wav).unwrap();
+        assert_eq!(samples, vec![0, 1000, -1000, 0]);
+        assert_eq!(rate, 8000);
+        assert_eq!(channels, 1);
+        assert!(parse_wav_pcm16(b"not a wav").is_err());
+        // 8 kHz -> 48 kHz is 6x: 4 frames become 24.
+        let up = resample_pcm_i16(&samples, 8000, 48_000, 1);
+        assert_eq!(up.len(), 24);
+        assert_eq!(up[0], 0);
+        // Same rate is a no-op copy.
+        assert_eq!(resample_pcm_i16(&samples, 8000, 8000, 1), samples);
+    }
+
+    #[test]
+    fn unread_bump_and_clear() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let id = Uuid::now_v7();
+        state
+            .store
+            .put_conversation(&ConversationRecord {
+                id: id.to_string(),
+                kind: "direct".to_string(),
+                title: "Alice".to_string(),
+                members: vec!["local-peer".to_string(), "peer-a".to_string()],
+                last_message_millis: 0,
+                unread_count: 0,
+                muted: false,
+            })
+            .unwrap();
+        // Not the open chat: incoming messages bump the count.
+        bump_unread(&state, id);
+        bump_unread(&state, id);
+        let record = state
+            .store
+            .list_conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id.to_string())
+            .unwrap();
+        assert_eq!(record.unread_count, 2);
+        // Opening the chat clears it; further bumps while it is
+        // open do not count.
+        if let Ok(mut current) = state.current_conversation.lock() {
+            *current = Some(id);
+        }
+        clear_unread(&state, id);
+        bump_unread(&state, id);
+        let record = state
+            .store
+            .list_conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == id.to_string())
+            .unwrap();
+        assert_eq!(record.unread_count, 0);
+    }
+
+    #[test]
+    fn contact_rename_delete_block_and_reply_quote() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        state
+            .store
+            .put_contact(&ContactRecord {
+                peer_id: "peer-a".into(),
+                display_name: "Alice".into(),
+                safety_number: Some("1234 5678".into()),
+                verified: false,
+                blocked: false,
+                created_millis: 1,
+            })
+            .unwrap();
+        let conversation_id = Uuid::now_v7();
+        state
+            .store
+            .put_conversation(&ConversationRecord {
+                id: conversation_id.to_string(),
+                kind: "direct".to_string(),
+                title: "Alice".to_string(),
+                members: vec!["local-peer".to_string(), "peer-a".to_string()],
+                last_message_millis: 0,
+                unread_count: 0,
+                muted: false,
+            })
+            .unwrap();
+        let quoted_id = Uuid::now_v7();
+        state
+            .store
+            .put_message(&MessageRecord {
+                id: quoted_id.to_string(),
+                conversation_id: conversation_id.to_string(),
+                sender_id: "peer-a".to_string(),
+                kind: "text".to_string(),
+                body: "hello there, this is the quoted message".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "delivered".to_string(),
+            })
+            .unwrap();
+        // The quote shows the contact name and a snippet — never
+        // the reply UUID.
+        let quote = reply_quote_for(&state, &quoted_id.to_string());
+        assert!(quote.contains("Alice"), "{quote}");
+        assert!(quote.contains("hello there"), "{quote}");
+        assert!(!quote.contains(&quoted_id.to_string()), "{quote}");
+        assert_eq!(display_name_for(&state, "peer-a"), "Alice");
+        // Rename follows through to the chat title.
+        rename_contact(&state, "peer-a", "Alicia").unwrap();
+        assert_eq!(display_name_for(&state, "peer-a"), "Alicia");
+        let record = state
+            .store
+            .list_conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == conversation_id.to_string())
+            .unwrap();
+        assert_eq!(record.title, "Alicia");
+        assert!(rename_contact(&state, "peer-a", "  ").is_err());
+        // Block drops the peer; unblock restores it.
+        assert!(!is_blocked(&state, "peer-a"));
+        set_contact_blocked(&state, "peer-a", true).unwrap();
+        assert!(is_blocked(&state, "peer-a"));
+        set_contact_blocked(&state, "peer-a", false).unwrap();
+        assert!(!is_blocked(&state, "peer-a"));
+        // Opening the chat reuses the existing conversation.
+        assert_eq!(open_direct_chat(&state, "peer-a").unwrap(), conversation_id);
+        // Delete removes the contact and its chat.
+        delete_contact_and_chat(&state, "peer-a").unwrap();
+        assert!(state.store.get_contact("peer-a").unwrap().is_none());
+        assert!(state
+            .store
+            .list_conversations()
+            .unwrap()
+            .iter()
+            .all(|c| c.id != conversation_id.to_string()));
+    }
+
+    #[test]
+    fn media_labels_are_not_raw_kind_tags() {
+        assert_eq!(
+            display_text(&MessageRecord {
+                id: "m".into(),
+                conversation_id: "c".into(),
+                sender_id: "p".into(),
+                kind: "image".into(),
+                body: "photo.png (3 chunks)".into(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 0,
+                status: "sent".into(),
+            }),
+            "🖼 photo.png"
+        );
+        assert_eq!(
+            media_label("voice", "voice-note.opus", 12_345),
+            "🎙 voice-note.opus · 12.1 KiB"
+        );
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(2048), "2.0 KiB");
+        assert_eq!(format_file_size(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(truncate_snippet("hello world", 5), "hello…");
+        assert_eq!(truncate_snippet("hi", 5), "hi");
     }
 }
