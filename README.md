@@ -159,7 +159,7 @@ A peer-to-peer messenger where:
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p yzchat-app
+cargo run -p yzchat-desktop
 ```
 
 ### Data directory and passphrase
@@ -169,7 +169,7 @@ Data lives in the OS data directory by default
 Windows). Override with `YZCHAT_DATA_DIR`:
 
 ```bash
-YZCHAT_DATA_DIR=$HOME/.yzchat cargo run -p yzchat-app
+YZCHAT_DATA_DIR=$HOME/.yzchat cargo run -p yzchat-desktop
 ```
 
 The store key is derived from your passphrase with Argon2id.
@@ -177,7 +177,7 @@ Set it with `YZCHAT_PASSPHRASE`, or enter it once on the first
 interactive run (it is kept only in memory afterwards):
 
 ```bash
-YZCHAT_DATA_DIR=$HOME/.yzchat YZCHAT_PASSPHRASE='correct horse battery staple' cargo run -p yzchat-app
+YZCHAT_DATA_DIR=$HOME/.yzchat YZCHAT_PASSPHRASE='correct horse battery staple' cargo run -p yzchat-desktop
 ```
 
 With no passphrase available on a non-interactive first run, a

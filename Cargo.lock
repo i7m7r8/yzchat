@@ -10228,6 +10228,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "yzchat-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "yzchat-app",
+]
+
+[[package]]
 name = "yzchat-media"
 version = "0.1.0"
 dependencies = [
