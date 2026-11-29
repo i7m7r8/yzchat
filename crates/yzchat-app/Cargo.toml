@@ -6,23 +6,25 @@ rust-version.workspace = true
 license.workspace = true
 description = "yzchat desktop app: Slint UI, pure Rust, no central server"
 
-# Desktop binary: a thin shim (`src/main.rs`) over the library's
-# `run_app()`. The binary and the library must be separate source
-# files — sharing one file between the `[[bin]]` and the cdylib
-# `[lib]` broke cargo-apk2's packaging step (run #119: "Bin is not
-# compatible with Cdylib").
-[[bin]]
-name = "yzchat"
-path = "src/main.rs"
+# This package contains ONLY the library target, on purpose. There
+# is no `[[bin]]` here: `cargo apk2 build` iterates *every* artifact
+# in the package and resolves each one as a cdylib, and
+# `cargo-subcommand` panics with "Bin is not compatible with Cdylib"
+# on a bin artifact (runs #119 and #125 — the first APK was even
+# signed before the second, bin-artifact pass panicked). The desktop
+# binary lives in the separate `crates/yzchat-desktop` package, which
+# depends on this library. (`cargo apk2 build --lib` would also scope
+# the iteration, but the separate package makes the layout correct
+# for every invocation.)
 
 # Library target for the Android APK: cargo-apk2 builds the cdylib
 # (`libyzchat.so`, matching `android.app.lib_name` in
 # `android/AndroidManifest.xml`) and `android_main` in
 # `src/android.rs` runs the same `run_app()` as the desktop binary.
-# `rlib` is listed too, and only so the desktop binary (and the
-# library's own unit tests) can link the library as an ordinary Rust
-# crate — a cdylib alone cannot be linked by the bin. cargo-apk2
-# still packages the cdylib; the rlib is never shipped.
+# `rlib` is listed too, and only so the separate desktop binary crate
+# (and the library's own unit tests) can link the library as an
+# ordinary Rust crate — a cdylib alone cannot be linked by the bin.
+# cargo-apk2 still packages the cdylib; the rlib is never shipped.
 [lib]
 name = "yzchat"
 path = "src/lib.rs"
