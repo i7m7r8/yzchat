@@ -108,6 +108,49 @@ so it stays out until someone verifies it.
 - The launcher icon (`@mipmap/ic_launcher`) generated from the
   shipped rocket sticker by `make_icon.py`; re-run that script after
   the source sticker changes.
+- `libc++_shared.so` (aarch64) — the NDK 27.2 C++ runtime, in
+  `lib/arm64-v8a/` next to `libyzchat.so`. See "C++ runtime" below;
+  without it the app dies at load.
+
+## C++ runtime (libc++_shared.so) — required, bundled
+
+The Slint Android renderer is Skia, which is C++. Any crate that
+compiles C++ for Android with the `cc` crate links `c++_shared` by
+default (`cc` 1.12, `get_cpp_link_stdlib`), so `libyzchat.so` has a
+dynamic dependency on `libc++_shared.so`. libc++ is **not** a system
+library: the copy the NDK links against is not the copy the OS ships,
+and the OS copy must never be relied on — on run #132's device
+(Android 16) the platform copy lacked
+`std::__ndk1::__hash_memory`, so the app crashed instantly at load:
+
+```
+java.lang.UnsatisfiedLinkError: dlopen failed: cannot locate symbol
+"_ZNSt6__ndk113__hash_memoryEPKvm" referenced by ".../lib/arm64/libyzchat.so"
+```
+
+The fix, all in the normal cargo-apk2 flow:
+
+- `[package.metadata.android]` sets `runtime_libs =
+  "android/runtime-libs"`: cargo-apk2 copies
+  `runtime_libs/<android-abi>/*.so` into `lib/<abi>/` of the APK.
+- The CI `android-apk` job stages the exact NDK 27.2 copy
+  (`$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/
+  usr/lib/aarch64-linux-android/libc++_shared.so`) into
+  `android/runtime-libs/arm64-v8a/` before packaging, and fails the
+  job if `llvm-readelf` does not find `__hash_memory` in it — that
+  check is what proves the staged copy can satisfy the library.
+- A second CI step lists the finished APK and fails the job if
+  `lib/arm64-v8a/libc++_shared.so` is not in it.
+
+`android/runtime-libs/` is populated by CI and intentionally not
+committed (a `.gitkeep` keeps the directory in the repo). Never
+commit a `libc++_shared.so` from another NDK by hand: the bundled
+copy must be the one from the NDK the library was linked against,
+or the loader can fail on a missing symbol at launch. (cargo-apk2
+1.5.0 also documents `include_cplusplus_shared = true` for the same
+job; it is not used here because its NDK lookup path could not be
+verified from its source, and the runner carries two NDKs — the
+explicit `runtime_libs` staging above names the exact file.)
 
 ## Permissions
 
@@ -129,9 +172,13 @@ camera or microphone, and calls check the runtime grants first.
 
 ## Honest limits
 
-- **Not yet proven end to end.** No APK has been built or run yet:
-  this sandbox has no NDK, and the CI `android-apk` job is the first
-  real build. The first install on a device is still untested.
+- **Launch crash, run #132 — fixed by bundling libc++.** The first
+  green APK (run #132) built, installed, and crashed instantly at
+  load: `libyzchat.so` needs `libc++_shared.so`, the APK did not
+  contain it, and the device's platform copy lacked
+  `__hash_memory`. The fix (see "C++ runtime" above) stages the NDK
+  27.2 `libc++_shared.so` into the APK and verifies it in CI; it is
+  only proven by a device run of the next green APK.
 - **Store key on Android.** keyring 4.2 declares an Android Keystore
   backend, but it has never been exercised by this app on a device.
   The guaranteed path is the encrypted-file fallback the app already
