@@ -1,0 +1,456 @@
+//! Platform media capture: camera and screen.
+//!
+//! Real backends behind the `VideoCapture` / `ScreenCapture` traits:
+//!
+//! - Camera: `NokhwaCamera` via the `nokhwa` crate (V4L2 on Linux,
+//!   `AVFoundation` on macOS, `MediaFoundation` on Windows). Frames are
+//!   decoded from the camera's native format to RGBA8888, and the
+//!   returned `VideoFrame` records `format = "RGBA"`.
+//! - Screen: `XcapScreen` via the `xcap` crate. Frames are the
+//!   monitor image's RGBA bytes, with width/height taken from the
+//!   image, and `format = "RGBA"`.
+//!
+//! When no camera or monitor exists, construction / start return
+//! `CaptureError::Unavailable` carrying the underlying library's
+//! error text — the caller can surface that honestly instead of
+//! receiving a fake frame.
+
+use std::fmt::Debug;
+
+use nokhwa::pixel_format::{FormatDecoder, RgbAFormat};
+use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, RequestedFormat, RequestedFormatType};
+use nokhwa::{query, Camera};
+
+use crate::video::VideoFrame;
+
+/// Capture errors.
+#[derive(Debug, thiserror::Error)]
+pub enum CaptureError {
+    /// No capture device is available, or it could not be opened.
+    /// The message is the underlying library's error text.
+    #[error("capture unavailable: {0}")]
+    Unavailable(String),
+    /// The capture device reported an error while running.
+    #[error("capture device error: {0}")]
+    Device(String),
+}
+
+/// Camera capture.
+pub trait VideoCapture: Send {
+    /// Start capturing at the requested size/fps.
+    /// Returns an error if the device cannot do it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    fn start(&mut self, width: u32, height: u32, fps: u32) -> Result<(), CaptureError>;
+    /// Grab the next frame, if one is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError>;
+    /// Stop capturing.
+    fn stop(&mut self);
+}
+
+/// Screen capture (for screen sharing).
+pub trait ScreenCapture: Send {
+    /// Start capturing the primary display at the requested fps.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    fn start(&mut self, fps: u32) -> Result<(), CaptureError>;
+    /// Grab the next screen frame, if one is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError>;
+    /// Stop capturing.
+    fn stop(&mut self);
+}
+
+/// Pick the supported camera format closest to the requested one.
+///
+/// Scores by resolution distance first (weighted), then frame-rate
+/// distance, so a camera that cannot do the exact request negotiates
+/// down to the nearest size it reports instead of failing.
+fn closest_format(
+    formats: &[CameraFormat],
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Option<CameraFormat> {
+    let mut best: Option<(u64, CameraFormat)> = None;
+    for format in formats {
+        if !RgbAFormat::FORMATS.contains(&format.format()) {
+            continue;
+        }
+        let res = format.resolution();
+        let dw = u64::from(res.x().abs_diff(width));
+        let dh = u64::from(res.y().abs_diff(height));
+        let dfps = u64::from(format.frame_rate().abs_diff(fps));
+        let score = (dw + dh) * 1000 + dfps;
+        let replace = best
+            .as_ref()
+            .map_or(true, |(best_score, _)| score < *best_score);
+        if replace {
+            best = Some((score, *format));
+        }
+    }
+    best.map(|(_, format)| format)
+}
+
+/// Real camera capture via `nokhwa`.
+///
+/// Frames are RGBA8888 bytes decoded from whatever native format
+/// the camera delivers (MJPEG, YUYV, NV12, raw RGB/BGR); the frame
+/// records `format = "RGBA"` and the negotiated width/height.
+pub struct NokhwaCamera {
+    index: u32,
+    camera: Option<Camera>,
+    started: bool,
+    width: u32,
+    height: u32,
+}
+
+impl Debug for NokhwaCamera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NokhwaCamera")
+            .field("index", &self.index)
+            .field("started", &self.started)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NokhwaCamera {
+    /// Open the camera at `index`.
+    ///
+    /// This opens the device handle but does not start streaming;
+    /// call `start` to negotiate a format and begin.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CaptureError::Unavailable` with the underlying
+    /// error text when no camera exists at that index.
+    pub fn new(index: u32) -> Result<Self, CaptureError> {
+        let requested = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::None);
+        let camera = Camera::new(CameraIndex::Index(index), requested)
+            .map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+        Ok(Self {
+            index,
+            camera: Some(camera),
+            started: false,
+            width: 0,
+            height: 0,
+        })
+    }
+
+    /// The camera index this instance was opened with.
+    #[must_use]
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// Whether the stream is currently running.
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    /// Negotiated capture size, if `start` has succeeded.
+    #[must_use]
+    pub fn negotiated_size(&self) -> Option<(u32, u32)> {
+        if self.width == 0 || self.height == 0 {
+            None
+        } else {
+            Some((self.width, self.height))
+        }
+    }
+}
+
+impl VideoCapture for NokhwaCamera {
+    fn start(&mut self, width: u32, height: u32, fps: u32) -> Result<(), CaptureError> {
+        let camera = self
+            .camera
+            .as_mut()
+            .ok_or_else(|| CaptureError::Unavailable("camera was closed".to_string()))?;
+        if camera.is_stream_open() {
+            let _ = camera.stop_stream();
+        }
+        let formats = camera
+            .compatible_camera_formats()
+            .map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+        if formats.is_empty() {
+            return Err(CaptureError::Unavailable(
+                "camera reports no compatible formats".to_string(),
+            ));
+        }
+        let chosen = closest_format(&formats, width, height, fps).ok_or_else(|| {
+            CaptureError::Unavailable("camera reports no format decodable to RGBA".to_string())
+        })?;
+        let wanted = [chosen.format()];
+        let request = RequestedFormat::with_formats(RequestedFormatType::Exact(chosen), &wanted);
+        let negotiated = camera
+            .set_camera_requset(request)
+            .map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+        camera
+            .open_stream()
+            .map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+        let res = negotiated.resolution();
+        self.width = res.x();
+        self.height = res.y();
+        self.started = true;
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError> {
+        if !self.started {
+            return Ok(None);
+        }
+        let camera = self
+            .camera
+            .as_mut()
+            .ok_or_else(|| CaptureError::Device("camera was closed".to_string()))?;
+        let buffer = camera
+            .frame()
+            .map_err(|e| CaptureError::Device(e.to_string()))?;
+        let resolution = buffer.resolution();
+        let image = buffer
+            .decode_image::<RgbAFormat>()
+            .map_err(|e| CaptureError::Device(e.to_string()))?;
+        Ok(Some(VideoFrame {
+            width: resolution.x(),
+            height: resolution.y(),
+            format: "RGBA".to_string(),
+            data: image.into_raw(),
+        }))
+    }
+
+    fn stop(&mut self) {
+        self.started = false;
+        if let Some(camera) = self.camera.as_mut() {
+            if camera.is_stream_open() {
+                let _ = camera.stop_stream();
+            }
+        }
+    }
+}
+
+/// Real screen capture via `xcap`.
+///
+/// `start` selects the primary monitor (falling back to the first
+/// monitor listed). Each frame is a fresh `capture_image()` call,
+/// so the returned frame is the screen as it is right now; the
+/// frame records `format = "RGBA"` with the image's width/height.
+pub struct XcapScreen {
+    monitor: Option<xcap::Monitor>,
+    fps: u32,
+    stopped: bool,
+}
+
+impl Debug for XcapScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XcapScreen")
+            .field("fps", &self.fps)
+            .field("stopped", &self.stopped)
+            .field("has_monitor", &self.monitor.is_some())
+            .finish()
+    }
+}
+
+/// Select the primary monitor, falling back to the first listed.
+fn select_primary_monitor() -> Result<xcap::Monitor, CaptureError> {
+    let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Unavailable(e.to_string()))?;
+    for monitor in &monitors {
+        if monitor.is_primary().unwrap_or(false) {
+            return Ok(monitor.clone());
+        }
+    }
+    monitors
+        .into_iter()
+        .next()
+        .ok_or_else(|| CaptureError::Unavailable("no monitors found".to_string()))
+}
+
+impl XcapScreen {
+    /// Create a screen capturer bound to the primary monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CaptureError::Unavailable` with the underlying
+    /// error text when no monitor is available.
+    pub fn new() -> Result<Self, CaptureError> {
+        Ok(Self {
+            monitor: Some(select_primary_monitor()?),
+            fps: 0,
+            stopped: false,
+        })
+    }
+
+    /// Whether `stop` has been called since the last `start`.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+}
+
+impl ScreenCapture for XcapScreen {
+    fn start(&mut self, fps: u32) -> Result<(), CaptureError> {
+        self.monitor =
+            Some(select_primary_monitor().or_else(|err| self.monitor.take().ok_or(err))?);
+        self.fps = fps;
+        self.stopped = false;
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError> {
+        if self.stopped {
+            return Ok(None);
+        }
+        let Some(monitor) = self.monitor.as_ref() else {
+            return Ok(None);
+        };
+        let image = monitor
+            .capture_image()
+            .map_err(|e| CaptureError::Device(e.to_string()))?;
+        Ok(Some(VideoFrame {
+            width: image.width(),
+            height: image.height(),
+            format: "RGBA".to_string(),
+            data: image.into_raw(),
+        }))
+    }
+
+    fn stop(&mut self) {
+        // `capture_image()` is stateless, so there is no stream to
+        // tear down; stopping only records that frames must stop.
+        self.stopped = true;
+    }
+}
+
+/// Open the camera at `index` as a boxed `VideoCapture`.
+///
+/// # Errors
+///
+/// Returns `CaptureError::Unavailable` when no camera exists at
+/// that index.
+pub fn create_camera(index: u32) -> Result<Box<dyn VideoCapture>, CaptureError> {
+    Ok(Box::new(NokhwaCamera::new(index)?))
+}
+
+/// Open the primary monitor as a boxed `ScreenCapture`.
+///
+/// # Errors
+///
+/// Returns `CaptureError::Unavailable` when no monitor is
+/// available.
+pub fn create_screen_capture() -> Result<Box<dyn ScreenCapture>, CaptureError> {
+    Ok(Box::new(XcapScreen::new()?))
+}
+
+/// Names of the cameras the system reports, in index order.
+/// Empty when there are none; enumeration never fails.
+#[must_use]
+pub fn list_cameras() -> Vec<String> {
+    let Ok(devices) = query(ApiBackend::Auto) else {
+        return Vec::new();
+    };
+    devices
+        .iter()
+        .map(|info| match info.index().as_index() {
+            Ok(index) => format!("{index}: {}", info.human_name()),
+            Err(_) => info.human_name(),
+        })
+        .collect()
+}
+
+/// Names of the monitors the system reports. Empty when there are
+/// none; enumeration never fails.
+#[must_use]
+pub fn list_screens() -> Vec<String> {
+    let Ok(monitors) = xcap::Monitor::all() else {
+        return Vec::new();
+    };
+    monitors
+        .iter()
+        .map(|monitor| {
+            monitor
+                .friendly_name()
+                .or_else(|_| monitor.name())
+                .unwrap_or_else(|_| "monitor".to_string())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nokhwa::utils::{FrameFormat, Resolution};
+
+    #[test]
+    fn list_cameras_never_fails() {
+        let cameras = list_cameras();
+        assert!(cameras.iter().all(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn list_screens_never_fails() {
+        let screens = list_screens();
+        assert!(screens.iter().all(|name| !name.is_empty()));
+    }
+
+    #[test]
+    fn missing_camera_reports_unavailable() {
+        let result = NokhwaCamera::new(u32::MAX);
+        match result {
+            Ok(_) => {
+                // A machine with a camera at this index would be
+                // extraordinary; the open succeeding is not a failure.
+            }
+            Err(err) => {
+                assert!(matches!(err, CaptureError::Unavailable(_)));
+                assert_ne!(err.to_string(), "");
+            }
+        }
+        assert!(matches!(
+            create_camera(u32::MAX),
+            Ok(_) | Err(CaptureError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn screen_capture_reports_state_honestly() {
+        // Headless machines have no monitor; desktops do. Either
+        // outcome must be reported, never faked.
+        match XcapScreen::new() {
+            Ok(mut screen) => {
+                assert!(screen.start(30).is_ok());
+                assert!(!screen.is_stopped());
+                screen.stop();
+                assert!(screen.is_stopped());
+                assert!(screen.next_frame().unwrap().is_none());
+            }
+            Err(err) => {
+                assert!(matches!(err, CaptureError::Unavailable(_)));
+                assert_ne!(err.to_string(), "");
+            }
+        }
+    }
+
+    #[test]
+    fn closest_format_prefers_nearest_resolution() {
+        let formats = vec![
+            CameraFormat::new(Resolution::new(1920, 1080), FrameFormat::YUYV, 30),
+            CameraFormat::new(Resolution::new(640, 480), FrameFormat::YUYV, 30),
+            CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 15),
+        ];
+        let chosen = closest_format(&formats, 1280, 720, 30).unwrap();
+        assert_eq!(chosen.resolution(), Resolution::new(1280, 720));
+        assert_eq!(chosen.format(), FrameFormat::MJPEG);
+    }
+}
