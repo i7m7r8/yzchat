@@ -1,292 +1,88 @@
-name: CI/CD Pipeline
+name: CI
 
 on:
   push:
-    branches: [main, develop]
-    tags: ['v*']
+    branches: [main, rewrite/pure-rust-slint]
   pull_request:
-    branches: [main, develop]
+    branches: [main, rewrite/pure-rust-slint]
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-  JAVA_VERSION: '17'
-  ANDROID_SDK_VERSION: '34'
-  NDK_VERSION: '27.0.12077973'
 
 jobs:
-  # ============================================
-  # Rust Checks
-  # ============================================
-  rust-check:
-    name: Rust Check
+  fmt:
+    name: Format
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          submodules: recursive
+          components: rustfmt
+      - run: cargo fmt --all -- --check
 
-      - name: Install system dependencies
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies (Slint / audio / screen capture)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config \
-            libglib2.0-dev \
-            libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev \
-            libopus-dev \
-            nasm \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-xfixes0-dev
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
+      - run: cargo test --workspace --all-targets
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: aarch64-linux-android, x86_64-linux-android
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Format code
-        run: cargo fmt --all
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: Build workspace
-        run: cargo build --workspace --all-targets --all-features
-
-      - name: Run tests
-        run: cargo test --workspace --all-targets --all-features
-
-  # ============================================
-  # Android Build
-  # ============================================
-  android-build:
-    name: Android Build
-    runs-on: ubuntu-latest
-    needs: rust-check
-    timeout-minutes: 60
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Install system dependencies
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies (Slint / audio / screen capture)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config \
-            libglib2.0-dev \
-            libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev \
-            libopus-dev \
-            nasm \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-xfixes0-dev
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
+      - run: cargo build --workspace --release
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-          targets: aarch64-linux-android, x86_64-linux-android
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: ${{ env.JAVA_VERSION }}
-          cache: 'gradle'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          cmdline-tools-version: 'latest'
-          accept-android-sdk-licenses: true
-          packages: platforms;android-${{ env.ANDROID_SDK_VERSION }} ndk;${{ env.NDK_VERSION }}
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Build Rust for Android
-        run: |
-          cd crates/yzchat-ffi
-          cargo ndk \
-            --target aarch64-linux-android \
-            --target x86_64-linux-android \
-            --platform 24 \
-            -- build --release --features android
-
-      - name: Copy JNI libs
-        run: |
-          mkdir -p yzchat-android/app/src/main/jniLibs/arm64-v8a
-          mkdir -p yzchat-android/app/src/main/jniLibs/x86_64
-          cp target/aarch64-linux-android/release/libyzchat_ffi.so yzchat-android/app/src/main/jniLibs/arm64-v8a/
-          cp target/x86_64-linux-android/release/libyzchat_ffi.so yzchat-android/app/src/main/jniLibs/x86_64/
-
-      - name: Build Android App (Debug)
-        run: |
-          cd yzchat-android
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon -x lint
-
-      - name: Build Android App (Release)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          cd yzchat-android
-          ./gradlew assembleRelease --no-daemon -x lint
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-
-      - name: Upload Debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: yzchat-debug-apk
-          path: yzchat-android/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 30
-
-      - name: Upload Release APK
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: actions/upload-artifact@v4
-        with:
-          name: yzchat-release-apk
-          path: yzchat-android/app/build/outputs/apk/release/app-release.apk
-          retention-days: 90
-
-  # ============================================
-  # Release
-  # ============================================
-  release:
-    name: Create Release
+  android-check:
+    name: Android cross-check (no Gradle / Kotlin)
     runs-on: ubuntu-latest
-    needs: [android-build]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download Release APK
-        uses: actions/download-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: yzchat-release-apk
-          path: release/
-
-      - name: Generate Changelog
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK
         run: |
-          cat > CHANGELOG.md << 'EOF'
-          # yzchat ${{ github.ref_name }}
-
-          ## Changes
-          - See commit history for details
-
-          ## Downloads
-          - [APK (arm64)](./yzchat-${{ github.ref_name }}-arm64.apk)
-          - [APK (x86_64)](./yzchat-${{ github.ref_name }}-x86_64.apk)
-
-          ## Verification
-          EOF
-          sha256sum release/*.apk >> CHANGELOG.md
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: |
-            release/*.apk
-            CHANGELOG.md
-          generate_release_notes: true
-          draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  # ============================================
-  # Nightly Build
-  # ============================================
-  nightly:
-    name: Nightly Build
-    runs-on: ubuntu-latest
-    if: github.event_name == 'schedule'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rustfmt, clippy
-          targets: aarch64-linux-android, x86_64-linux-android
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: ${{ env.JAVA_VERSION }}
-          cache: 'gradle'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          api-level: ${{ env.ANDROID_SDK_VERSION }}
-          ndk-version: ${{ env.NDK_VERSION }}
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Build Rust for Android (Nightly)
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "ndk;27.2.12479018"
+      - name: Point cc-rs at the NDK toolchain
         run: |
-          cd crates/yzchat-ffi
-          cargo ndk \
-            --target aarch64-linux-android \
-            --target x86_64-linux-android \
-            --platform 24 \
-            -- build --release --features android
-
-      - name: Copy JNI libs
-        run: |
-          mkdir -p yzchat-android/app/src/main/jniLibs/arm64-v8a
-          mkdir -p yzchat-android/app/src/main/jniLibs/x86_64
-          cp target/aarch64-linux-android/release/libyzchat_ffi.so yzchat-android/app/src/main/jniLibs/arm64-v8a/
-          cp target/x86_64-linux-android/release/libyzchat_ffi.so yzchat-android/app/src/main/jniLibs/x86_64/
-
-      - name: Generate UniFFI bindings
-        run: |
-          cd crates/yzchat-ffi
-          cargo install uniffi_bindgen --version 0.28.3
-          uniffi-bindgen generate --library ../../target/aarch64-linux-android/release/libyzchat_ffi.so --language kotlin --out-dir ../../yzchat-android/app/src/main/java
-
-      - name: Build Android App (Nightly)
-        run: |
-          cd yzchat-android
-          chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon -x lint
-
-      - name: Upload Nightly APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: yzchat-nightly-apk
-          path: yzchat-android/app/build/outputs/apk/debug/app-debug.apk
-          retention-days: 7
+          NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+      - run: cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -p yzchat-media --target aarch64-linux-android
