@@ -1,0 +1,3145 @@
+//! yzchat app entry point: Slint UI + pure-Rust layers.
+//!
+//! Startup order:
+//! 1. Resolve the data directory and open the encrypted store. The
+//!    store key is derived with Argon2id from a passphrase, or a
+//!    random key kept in the OS keychain with a local 0600 file as a
+//!    clearly-logged fallback.
+//! 2. Load or create the local identity and persist the full
+//!    identity (secrets included) in an encrypted `identity.bin`
+//!    using `Identity::to_bytes` / `from_bytes`. The fingerprint is
+//!    stable across launches because the same secrets are restored.
+//!    A version-1 file (public keys only) is replaced with a full
+//!    identity on first load, and the fingerprint changes once.
+//! 3. Bind the P2P node (local-only by default, no server), using a
+//!    node secret derived from the store key so the endpoint id is
+//!    stable across launches in local mode.
+//! 4. Create the messaging session and wire Slint callbacks to it.
+//! 5. Run the Slint event loop.
+//!
+//! The app never invents peer data: chats, messages and contacts
+//! shown in the UI come from the encrypted store, and the sticker /
+//! GIF pickers list real files shipped under `assets/`.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
+use slint::{ModelRc, SharedString, VecModel, Weak};
+use tracing::{error, info, warn};
+use uuid::Uuid;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
+use yzchat_crypto::{safety_number, Identity};
+use yzchat_media::webrtc::{
+    add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
+    handle_answer, handle_ice_candidate,
+};
+use yzchat_media::{CallSession, CallSignaling, CallState, MediaKind, PeerConnection};
+use yzchat_messaging::{
+    Chunk, DeliveryStatus, FileTransfer, MessagingSession, Reassembler, Receipt,
+};
+use yzchat_p2p::{IncomingFrame, KnownPeerCache, Node};
+use yzchat_store::records::{
+    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, SettingsRecord,
+};
+use yzchat_store::Store;
+
+slint::include_modules!();
+
+/// Maximum text message size: 64 KiB.
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum attached file size: 100 MiB.
+pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// File transfer chunk size: 64 KiB per frame.
+pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
+/// Backup file format version.
+pub const BACKUP_VERSION: u32 = 1;
+/// Identity file format version.
+const IDENTITY_FILE_VERSION: u32 = 2;
+
+/// Encode bytes as lowercase hex.
+#[must_use]
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Decode lowercase (or uppercase) hex.
+///
+/// # Errors
+///
+/// Returns an error if the input is not valid hex.
+pub fn hex_decode(text: &str) -> anyhow::Result<Vec<u8>> {
+    let text = text.trim();
+    if (text.len() & 1) != 0 {
+        anyhow::bail!("hex string has odd length");
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let high = hex_nibble(bytes[index])?;
+        let low = hex_nibble(bytes[index + 1])?;
+        out.push((high << 4) | low);
+        index += 2;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> anyhow::Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => anyhow::bail!("invalid hex character"),
+    }
+}
+
+/// Current Unix time in milliseconds.
+#[must_use]
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Format Unix millis as `HH:MM` (UTC).
+#[must_use]
+pub fn format_time(millis: u64) -> String {
+    let secs = millis / 1000;
+    let hours = (secs / 3600) % 24;
+    let minutes = (secs / 60) % 60;
+    format!("{hours:02}:{minutes:02}")
+}
+
+// ---------------------------------------------------------------------------
+// Identity persistence
+// ---------------------------------------------------------------------------
+
+/// The persisted form of the local identity.
+///
+/// The full identity bytes (secrets included, as produced by
+/// `Identity::to_bytes`) are stored encrypted on disk, so the
+/// restored identity can sign and decapsulate exactly like the
+/// original. The fingerprint is cached at construction so display
+/// code never needs to parse secrets.
+#[derive(Clone, Debug)]
+pub struct PersistedIdentity {
+    /// Full identity bytes (`Identity::to_bytes` format).
+    identity_bytes: Vec<u8>,
+    /// Fingerprint of the identity's public keys.
+    fingerprint: String,
+}
+
+impl PersistedIdentity {
+    /// Build from a freshly generated identity.
+    #[must_use]
+    pub fn from_identity(identity: &Identity) -> Self {
+        Self {
+            fingerprint: identity.fingerprint(),
+            identity_bytes: identity.to_bytes(),
+        }
+    }
+
+    /// Restore the full identity, with secrets intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored bytes are corrupt.
+    pub fn identity(&self) -> anyhow::Result<Identity> {
+        Identity::from_bytes(&self.identity_bytes)
+            .map_err(|e| anyhow::anyhow!("stored identity is corrupt: {e}"))
+    }
+
+    /// Full identity bytes as hex (for backups).
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex_encode(&self.identity_bytes)
+    }
+
+    /// Build from hex-encoded full identity bytes (for backups).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the hex or the identity bytes are invalid.
+    pub fn from_hex(text: &str) -> anyhow::Result<Self> {
+        let bytes = hex_decode(text)?;
+        let identity = Identity::from_bytes(&bytes)
+            .map_err(|e| anyhow::anyhow!("stored identity is corrupt: {e}"))?;
+        Ok(Self::from_identity(&identity))
+    }
+
+    /// Fingerprint of the stored public keys.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        self.fingerprint.clone()
+    }
+
+    /// Safety number against a remote fingerprint.
+    #[must_use]
+    pub fn safety_number_against(&self, remote_fingerprint: &str) -> String {
+        safety_number(&self.fingerprint, remote_fingerprint)
+    }
+}
+
+/// On-disk identity file payload (hex-encoded full identity bytes,
+/// versioned). Version 1 stored public keys only and is replaced
+/// with a full identity on load.
+#[derive(Serialize, Deserialize)]
+struct IdentityFile {
+    version: u32,
+    identity: String,
+}
+
+fn identity_key(store_key: &[u8; 32]) -> [u8; 32] {
+    derive_key(store_key, b"yzchat identity", b"yzchat identity key v1")
+}
+
+/// Save the identity, AEAD-encrypted with a key derived from the
+/// store key, to `identity.bin` in the data directory.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+pub fn save_identity(
+    data_dir: &Path,
+    store_key: &[u8; 32],
+    identity: &PersistedIdentity,
+) -> anyhow::Result<()> {
+    let payload = IdentityFile {
+        version: IDENTITY_FILE_VERSION,
+        identity: hex_encode(&identity.identity_bytes),
+    };
+    let json = serde_json::to_vec(&payload)?;
+    let key = identity_key(store_key);
+    let ciphertext = encrypt(&key, &json, b"yzchat identity v1")
+        .map_err(|e| anyhow::anyhow!("identity encryption failed: {e}"))?;
+    std::fs::write(data_dir.join("identity.bin"), ciphertext)?;
+    Ok(())
+}
+
+/// Load the identity from `identity.bin`, or `None` on first run.
+/// A version-1 file (public keys only, no secrets) is treated as
+/// absent: the caller creates a full identity and overwrites it,
+/// because the secrets it never stored cannot be recovered.
+///
+/// # Errors
+///
+/// Returns an error if a present version-2 identity file cannot be
+/// decrypted or parsed, or has an unsupported version.
+pub fn load_identity(
+    data_dir: &Path,
+    store_key: &[u8; 32],
+) -> anyhow::Result<Option<PersistedIdentity>> {
+    let path = data_dir.join("identity.bin");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let ciphertext = std::fs::read(&path)?;
+    let key = identity_key(store_key);
+    let json = decrypt(&key, &ciphertext, b"yzchat identity v1")
+        .map_err(|e| anyhow::anyhow!("identity decryption failed: {e}"))?;
+    let payload: IdentityFile = serde_json::from_slice(&json)?;
+    if payload.version == 1 {
+        warn!(
+            "legacy public-only identity file found; replacing it with a full persisted identity"
+        );
+        return Ok(None);
+    }
+    if payload.version != IDENTITY_FILE_VERSION {
+        anyhow::bail!("unsupported identity file version {}", payload.version);
+    }
+    let identity_bytes = hex_decode(&payload.identity)?;
+    let identity = Identity::from_bytes(&identity_bytes)
+        .map_err(|e| anyhow::anyhow!("stored identity is corrupt: {e}"))?;
+    Ok(Some(PersistedIdentity::from_identity(&identity)))
+}
+
+// ---------------------------------------------------------------------------
+// Data directory, passphrase, store key
+// ---------------------------------------------------------------------------
+
+/// Resolve the data directory: `$YZCHAT_DATA_DIR`, else the OS data
+/// directory (`dirs::data_dir()/yzchat`), else `~/.yzchat`.
+#[must_use]
+pub fn resolve_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("YZCHAT_DATA_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Some(dir) = dirs::data_dir() {
+        return dir.join("yzchat");
+    }
+    if let Some(home) = dirs::home_dir() {
+        return home.join(".yzchat");
+    }
+    PathBuf::from(".yzchat-data")
+}
+
+/// Derive a 32-byte store key from a passphrase with Argon2id.
+///
+/// # Errors
+///
+/// Returns an error if the Argon2 parameters or hashing fail.
+pub fn derive_store_key(passphrase: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
+    let params = Params::new(19_456, 2, 1, Some(32))
+        .map_err(|e| anyhow::anyhow!("argon2 parameters rejected: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+        .map_err(|e| anyhow::anyhow!("argon2 hashing failed: {e}"))?;
+    Ok(out)
+}
+
+/// Read a passphrase from stdin once (interactive runs only).
+/// Returns `None` when stdin is not a terminal or the line is empty.
+fn prompt_passphrase() -> anyhow::Result<Option<String>> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    eprint!("yzchat passphrase (leave empty to use a generated local key): ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let trimmed = line.trim().to_string();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
+/// Passphrase source: environment variable first, then one stdin prompt.
+fn passphrase_source() -> anyhow::Result<Option<String>> {
+    if let Ok(passphrase) = std::env::var("YZCHAT_PASSPHRASE") {
+        if !passphrase.is_empty() {
+            return Ok(Some(passphrase));
+        }
+    }
+    prompt_passphrase()
+}
+
+/// Write bytes to a file readable only by the owner (0600 on Unix).
+fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+/// Try to load a previously generated random key from the OS keychain.
+fn keychain_load() -> Option<[u8; 32]> {
+    let entry = keyring::Entry::new("yzchat", "store-key").ok()?;
+    let hex = entry.get_password().ok()?;
+    let bytes = hex_decode(&hex).ok()?;
+    <[u8; 32]>::try_from(bytes).ok()
+}
+
+/// Try to store a generated random key in the OS keychain.
+fn keychain_store(key: &[u8; 32]) -> bool {
+    match keyring::Entry::new("yzchat", "store-key") {
+        Ok(entry) => entry.set_password(&hex_encode(key)).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Obtain the 32-byte store key.
+///
+/// Order: a local 0600 key file, the OS keychain, a passphrase-derived
+/// key (Argon2id over a persisted salt), or — on first run with no
+/// passphrase available — a fresh random key kept in the keychain, or
+/// in a 0600 file with a clear warning when the keychain is absent.
+///
+/// # Errors
+///
+/// Returns an error when an existing passphrase-protected store
+/// cannot be unlocked because no passphrase was supplied.
+pub fn obtain_store_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
+    let key_file = data_dir.join("store-key.bin");
+    if key_file.exists() {
+        let bytes = std::fs::read(&key_file)?;
+        return <[u8; 32]>::try_from(bytes)
+            .map_err(|_| anyhow::anyhow!("store-key.bin is not 32 bytes"));
+    }
+    if let Some(key) = keychain_load() {
+        info!("store key loaded from the OS keychain");
+        return Ok(key);
+    }
+    let salt_file = data_dir.join("key-salt.bin");
+    if salt_file.exists() {
+        let salt = std::fs::read(&salt_file)?;
+        let Some(passphrase) = passphrase_source()? else {
+            anyhow::bail!(
+                "store is locked: set YZCHAT_PASSPHRASE or run interactively to enter it"
+            );
+        };
+        return derive_store_key(&passphrase, &salt);
+    }
+    // First run.
+    if let Some(passphrase) = passphrase_source()? {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        std::fs::write(&salt_file, salt)?;
+        info!("store key derived from passphrase with Argon2id");
+        return derive_store_key(&passphrase, &salt);
+    }
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    if keychain_store(&key) {
+        info!("generated store key saved in the OS keychain");
+    } else {
+        write_private_file(&key_file, &key)?;
+        warn!(
+            "OS keychain unavailable: generated store key saved to {} with owner-only permissions. \
+             This is a local-only fallback; anyone with read access to this file can open the store.",
+            key_file.display()
+        );
+    }
+    Ok(key)
+}
+
+// ---------------------------------------------------------------------------
+// Extra settings (fields the store record does not carry yet)
+// ---------------------------------------------------------------------------
+
+/// Settings kept in `app-settings.json` in the data directory:
+/// notifications and the custom relay URL. The other settings live
+/// in the store `SettingsRecord`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtraSettings {
+    /// Whether notifications are enabled.
+    pub notifications: bool,
+    /// Custom user-run relay URL (empty means none configured).
+    pub relay_url: String,
+}
+
+impl Default for ExtraSettings {
+    fn default() -> Self {
+        Self {
+            notifications: true,
+            relay_url: String::new(),
+        }
+    }
+}
+
+/// Load extra settings, or the defaults when none were saved.
+///
+/// # Errors
+///
+/// Returns an error if a saved settings file cannot be parsed.
+pub fn load_extra_settings(data_dir: &Path) -> anyhow::Result<ExtraSettings> {
+    let path = data_dir.join("app-settings.json");
+    if !path.exists() {
+        return Ok(ExtraSettings::default());
+    }
+    let json = std::fs::read(&path)?;
+    Ok(serde_json::from_slice(&json)?)
+}
+
+/// Save extra settings to `app-settings.json`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written.
+pub fn save_extra_settings(data_dir: &Path, settings: &ExtraSettings) -> anyhow::Result<()> {
+    let json = serde_json::to_vec_pretty(settings)?;
+    std::fs::write(data_dir.join("app-settings.json"), json)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Known peers (invite addresses, persisted)
+// ---------------------------------------------------------------------------
+
+/// Load peer id -> invite text mappings from `known-peers.json`.
+fn load_known_peers(data_dir: &Path) -> HashMap<String, String> {
+    let path = data_dir.join("known-peers.json");
+    let Ok(json) = std::fs::read(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&json).unwrap_or_default()
+}
+
+/// Save peer id -> invite text mappings to `known-peers.json`.
+fn save_known_peers(data_dir: &Path, peers: &HashMap<String, String>) -> anyhow::Result<()> {
+    let json = serde_json::to_vec_pretty(peers)?;
+    std::fs::write(data_dir.join("known-peers.json"), json)?;
+    Ok(())
+}
+
+/// Build the invite text for a node address: endpoint id, plus
+/// direct addresses after `@`, in the format
+/// `KnownPeerCache::parse_invite` accepts.
+#[must_use]
+pub fn invite_text_for(addr: &iroh::EndpointAddr) -> String {
+    let id = addr.id.to_string();
+    let direct: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+    if direct.is_empty() {
+        id
+    } else {
+        format!("{id}@{}", direct.join(","))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Limits and chunking
+// ---------------------------------------------------------------------------
+
+/// Reject text messages over 64 KiB.
+///
+/// # Errors
+///
+/// Returns an error when the text is too large.
+pub fn validate_text_message(text: &str) -> anyhow::Result<()> {
+    if text.len() > MAX_TEXT_BYTES {
+        anyhow::bail!("message is {} bytes, over the 64 KiB limit", text.len());
+    }
+    Ok(())
+}
+
+/// Reject files over 100 MiB.
+///
+/// # Errors
+///
+/// Returns an error when the file is too large.
+pub fn validate_file_size(size: u64) -> anyhow::Result<()> {
+    if size > MAX_FILE_BYTES {
+        anyhow::bail!("file is {size} bytes, over the 100 MiB limit");
+    }
+    Ok(())
+}
+
+/// Number of 64 KiB chunks needed for `total` bytes.
+#[must_use]
+pub fn chunk_count(total: usize, chunk_size: usize) -> usize {
+    if chunk_size == 0 || total == 0 {
+        return 0;
+    }
+    total.div_ceil(chunk_size)
+}
+
+/// Split bytes into 64 KiB chunks.
+#[must_use]
+pub fn split_chunks(data: &[u8], chunk_size: usize) -> Vec<&[u8]> {
+    if chunk_size == 0 {
+        return Vec::new();
+    }
+    data.chunks(chunk_size).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Backup export / import
+// ---------------------------------------------------------------------------
+
+/// Versioned backup payload: identity, settings and all records.
+/// The identity is stored as hex-encoded full identity bytes
+/// (secrets included), so a restored backup can sign and
+/// decapsulate exactly like the original.
+#[derive(Serialize, Deserialize)]
+struct BackupPayload {
+    version: u32,
+    identity: String,
+    settings: SettingsRecord,
+    extra: ExtraSettings,
+    contacts: Vec<ContactRecord>,
+    conversations: Vec<ConversationRecord>,
+    messages: Vec<MessageRecord>,
+}
+
+/// What an import restored.
+#[derive(Clone, Debug)]
+pub struct BackupSummary {
+    /// Identity restored from the backup.
+    pub identity: PersistedIdentity,
+    /// Contacts restored.
+    pub contacts: usize,
+    /// Conversations restored.
+    pub conversations: usize,
+    /// Messages restored.
+    pub messages: usize,
+}
+
+/// Export identity + settings + all records to an encrypted file.
+/// The file is `salt (16 bytes) || ChaCha20-Poly1305 ciphertext`,
+/// with the key derived from the passphrase with Argon2id.
+///
+/// # Errors
+///
+/// Returns an error if the store cannot be read or the file cannot
+/// be written.
+pub fn export_backup(
+    store: &Store,
+    identity: &PersistedIdentity,
+    extra: &ExtraSettings,
+    path: &Path,
+    passphrase: &str,
+) -> anyhow::Result<()> {
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        identity: identity.to_hex(),
+        settings: store.settings()?,
+        extra: extra.clone(),
+        contacts: store.list_contacts()?,
+        conversations: store.list_conversations()?,
+        messages: store.list_messages()?,
+    };
+    let json = serde_json::to_vec(&payload)?;
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let key = derive_store_key(passphrase, &salt)?;
+    let ciphertext = encrypt(&key, &json, b"yzchat backup v1")
+        .map_err(|e| anyhow::anyhow!("backup encryption failed: {e}"))?;
+    let mut out = salt.to_vec();
+    out.extend_from_slice(&ciphertext);
+    std::fs::write(path, out)?;
+    info!(
+        "backup exported: {} contacts, {} conversations, {} messages",
+        payload.contacts.len(),
+        payload.conversations.len(),
+        payload.messages.len()
+    );
+    Ok(())
+}
+
+/// Import a backup file: validates the version, decrypts with the
+/// passphrase-derived key, and restores every record into the store.
+/// The caller must save the returned identity with `save_identity`.
+///
+/// # Errors
+///
+/// Returns an error if the file is missing, malformed, has an
+/// unsupported version, or the passphrase is wrong.
+pub fn import_backup(
+    store: &Store,
+    path: &Path,
+    passphrase: &str,
+) -> anyhow::Result<BackupSummary> {
+    let data = std::fs::read(path)?;
+    if data.len() < 16 + 28 {
+        anyhow::bail!("backup file is too short to be valid");
+    }
+    let (salt, ciphertext) = data.split_at(16);
+    let key = derive_store_key(passphrase, salt)?;
+    let json = decrypt(&key, ciphertext, b"yzchat backup v1").map_err(|_| {
+        anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
+    })?;
+    let payload: BackupPayload = serde_json::from_slice(&json)?;
+    if payload.version != BACKUP_VERSION {
+        anyhow::bail!("unsupported backup version {}", payload.version);
+    }
+    for contact in &payload.contacts {
+        store.put_contact(contact)?;
+    }
+    for conversation in &payload.conversations {
+        store.put_conversation(conversation)?;
+    }
+    for message in &payload.messages {
+        store.put_message(message)?;
+    }
+    store.put_settings(&payload.settings)?;
+    Ok(BackupSummary {
+        identity: PersistedIdentity::from_hex(&payload.identity)?,
+        contacts: payload.contacts.len(),
+        conversations: payload.conversations.len(),
+        messages: payload.messages.len(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+/// A request to the background node task, which owns the P2P node.
+enum NodeRequest {
+    /// Send one raw frame to a peer; the reply reports success.
+    Send {
+        addr: iroh::EndpointAddr,
+        payload: Vec<u8>,
+        done: tokio::sync::oneshot::Sender<bool>,
+    },
+    /// Send a text message through the messaging session (ratchet
+    /// encryption, node send, Sent marking); the reply is `None` on
+    /// success or the error text. When sending fails after the
+    /// message was persisted, it stays Queued in the store.
+    SendText {
+        addr: iroh::EndpointAddr,
+        conversation_id: Uuid,
+        text: String,
+        done: tokio::sync::oneshot::Sender<Option<String>>,
+    },
+}
+
+/// Header frame sent before the chunks of a file transfer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FileHeader {
+    /// Always `"file-header"`.
+    kind: String,
+    /// Transfer id shared with every chunk.
+    transfer_id: Uuid,
+    /// Original file name.
+    file_name: String,
+    /// Media kind: `"file"`, `"image"`, `"video"`, `"voice"`,
+    /// `"gif"` or `"sticker"`.
+    media_kind: String,
+    /// Conversation the file belongs to (shared conversation id).
+    conversation_id: String,
+    /// Total byte size.
+    size_bytes: u64,
+    /// Total number of chunks that follow.
+    total_chunks: u32,
+    /// BLAKE3 hash of the file bytes, hex.
+    blake3_hex: String,
+}
+
+/// Shared state behind the Slint callbacks.
+pub struct AppState {
+    store: Arc<Store>,
+    session: Arc<MessagingSession>,
+    node_tx: tokio::sync::mpsc::Sender<NodeRequest>,
+    runtime: tokio::runtime::Runtime,
+    data_dir: PathBuf,
+    store_key: [u8; 32],
+    identity: PersistedIdentity,
+    /// Identity fingerprint (for display and safety numbers).
+    fingerprint: String,
+    /// Local peer id for messaging: the P2P endpoint id. The
+    /// messaging layer keys ratchets and senders by endpoint id, so
+    /// the session is built on this, not on the fingerprint.
+    local_peer_id: String,
+    current_conversation: Mutex<Option<Uuid>>,
+    chat_peer: Mutex<HashMap<String, String>>,
+    chat_id: Mutex<HashMap<String, Uuid>>,
+    reply_to: Mutex<Option<Uuid>>,
+    reply_context: Mutex<String>,
+    call: Mutex<Option<CallSession>>,
+    peer_connection: Mutex<Option<std::sync::Arc<dyn PeerConnection>>>,
+    known_peers: Mutex<HashMap<String, iroh::EndpointAddr>>,
+    extra_settings: Mutex<ExtraSettings>,
+    /// In-progress incoming file transfers: transfer id ->
+    /// (reassembler, header if it has arrived yet). Chunks can
+    /// arrive before the header (separate streams), so the header
+    /// is optional until it shows up.
+    reassemblers: Mutex<HashMap<Uuid, (Reassembler, Option<FileHeader>)>>,
+}
+
+impl AppState {
+    /// Dialable address for a peer, if one was learned from an invite.
+    fn peer_addr(&self, peer_id: &str) -> Option<iroh::EndpointAddr> {
+        self.known_peers.lock().ok()?.get(peer_id).cloned()
+    }
+
+    /// Send one frame over P2P from a synchronous context (the
+    /// Slint UI thread). Returns `true` on success.
+    fn send_envelope(&self, addr: &iroh::EndpointAddr, payload: &[u8]) -> bool {
+        self.runtime
+            .block_on(self.send_envelope_async(addr, payload))
+    }
+
+    /// Send one frame over P2P from an async context, via the node
+    /// task. Returns `true` on success.
+    async fn send_envelope_async(&self, addr: &iroh::EndpointAddr, payload: &[u8]) -> bool {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let request = NodeRequest::Send {
+            addr: addr.clone(),
+            payload: payload.to_vec(),
+            done: done_tx,
+        };
+        if self.node_tx.send(request).await.is_err() {
+            return false;
+        }
+        done_rx.await.unwrap_or(false)
+    }
+
+    /// Send a text message through the node task (ratchet
+    /// encryption, node send, Sent marking). Returns `None` when the
+    /// message was sent, or the error text. A transport failure
+    /// after persistence leaves the message Queued in the store.
+    fn send_text_via_node(
+        &self,
+        addr: &iroh::EndpointAddr,
+        conversation_id: Uuid,
+        text: &str,
+    ) -> Option<String> {
+        self.runtime.block_on(async {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let request = NodeRequest::SendText {
+                addr: addr.clone(),
+                conversation_id,
+                text: text.to_string(),
+                done: done_tx,
+            };
+            if self.node_tx.send(request).await.is_err() {
+                return Some("P2P node task is not running".to_string());
+            }
+            done_rx
+                .await
+                .unwrap_or(Some("P2P node task stopped while sending".to_string()))
+        })
+    }
+}
+
+/// Our long-term X25519 secret, derived from the node secret (which
+/// is itself derived from the store key) via the Ed25519 -> X25519
+/// conversion: SHA-512 of the seed, first 32 bytes, clamped.
+fn our_x25519_secret(store_key: &[u8; 32]) -> StaticSecret {
+    let node_secret = derive_key(store_key, b"yzchat node", b"yzchat node secret v1");
+    let mut hasher = Sha512::new();
+    hasher.update(node_secret);
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&digest[..32]);
+    bytes[0] &= 0b1111_1000;
+    bytes[31] &= 0b0111_1111;
+    bytes[31] |= 0b0100_0000;
+    StaticSecret::from(bytes)
+}
+
+/// A peer endpoint id (an Ed25519 public key) as a Montgomery
+/// (X25519) public key.
+///
+/// # Errors
+///
+/// Returns an error when the id is not a valid Ed25519 public key.
+pub fn peer_montgomery(peer_endpoint_id: &str) -> anyhow::Result<[u8; 32]> {
+    let bytes = hex_decode(peer_endpoint_id)?;
+    let raw =
+        <[u8; 32]>::try_from(bytes).map_err(|_| anyhow::anyhow!("endpoint id is not 32 bytes"))?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&raw)
+        .map_err(|e| anyhow::anyhow!("invalid endpoint id: {e}"))?;
+    Ok(key.to_montgomery().to_bytes())
+}
+
+/// Parameters for a ratchet session with a peer: shared secret, our
+/// DH secret, the peer's DH public key, and our initiator role. The
+/// role is decided by comparing endpoint ids, so both sides always
+/// agree on opposite roles.
+///
+/// # Errors
+///
+/// Returns an error when the peer id is not a valid endpoint id.
+pub fn peer_session_params(
+    store_key: &[u8; 32],
+    our_node_id: &str,
+    peer_endpoint_id: &str,
+) -> anyhow::Result<([u8; 32], StaticSecret, [u8; 32], bool)> {
+    let remote_pub = peer_montgomery(peer_endpoint_id)?;
+    let our_secret = our_x25519_secret(store_key);
+    let their_public = X25519PublicKey::from(remote_pub);
+    let shared = *our_secret.diffie_hellman(&their_public).as_bytes();
+    let initiator = our_node_id < peer_endpoint_id;
+    Ok((shared, our_secret, remote_pub, initiator))
+}
+
+/// Establish the Double Ratchet session for a peer if none exists.
+///
+/// The session is established from a static Diffie-Hellman exchange
+/// over the peers' endpoint keys: both sides derive the same shared
+/// secret and opposite initiator roles without any handshake
+/// message. That is an adapter, not a full handshake: it gives
+/// ratchet-encrypted messages now, and a real KEM + Noise handshake
+/// exchanging fresh DH keys is the step that replaces it.
+///
+/// # Errors
+///
+/// Returns an error when the peer id is invalid or the session
+/// cannot be established.
+pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyhow::Result<()> {
+    if state.session.has_session(peer_endpoint_id) {
+        return Ok(());
+    }
+    let (shared, our_secret, remote_pub, initiator) =
+        peer_session_params(&state.store_key, &state.local_peer_id, peer_endpoint_id)?;
+    state.session.establish_session(
+        peer_endpoint_id,
+        &shared,
+        our_secret,
+        remote_pub,
+        initiator,
+    )?;
+    info!("ratchet session established for peer {peer_endpoint_id} (initiator={initiator})");
+    Ok(())
+}
+
+/// Show an error in the UI and in the log.
+fn show_error(weak: &Weak<AppWindow>, message: &str) {
+    error!("{message}");
+    if let Some(app) = weak.upgrade() {
+        app.set_error_text(SharedString::from(message));
+    }
+}
+
+/// Clear the error line in the UI.
+fn clear_error(weak: &Weak<AppWindow>) {
+    if let Some(app) = weak.upgrade() {
+        app.set_error_text(SharedString::from(""));
+    }
+}
+
+/// Display text for a stored message record.
+fn display_text(record: &MessageRecord) -> String {
+    match record.kind.as_str() {
+        "text" => record.body.clone(),
+        kind => format!("[{kind}: {}]", record.body),
+    }
+}
+
+/// Refresh the chat list from the store.
+fn refresh_chats(app: &AppWindow, state: &AppState) {
+    let search = app.get_search_text().to_string();
+    let search_lower = search.to_lowercase();
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    // Conversations whose messages match the search text, via the
+    // store's word index.
+    let mut matching_conversations: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if !search.trim().is_empty() {
+        if let Ok(matches) = state.session.search(&search) {
+            for message in matches {
+                matching_conversations.insert(message.conversation_id);
+            }
+        }
+    }
+    let mut items: Vec<ChatItem> = Vec::new();
+    let mut chat_id = state
+        .chat_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut chat_peer = state
+        .chat_peer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for conversation in conversations {
+        if !search_lower.is_empty()
+            && !conversation.title.to_lowercase().contains(&search_lower)
+            && !matching_conversations.contains(&conversation.id)
+        {
+            continue;
+        }
+        let last = state
+            .store
+            .list_messages_for(&conversation.id)
+            .ok()
+            .and_then(|messages| messages.into_iter().last());
+        let (last_text, time) = match &last {
+            Some(message) => (display_text(message), format_time(message.sent_millis)),
+            None => (String::new(), String::new()),
+        };
+        let Ok(id) = Uuid::parse_str(&conversation.id) else {
+            continue;
+        };
+        chat_id.insert(conversation.title.clone(), id);
+        if let Some(peer) = conversation
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+        {
+            chat_peer.insert(conversation.title.clone(), peer.clone());
+        }
+        items.push(ChatItem {
+            name: SharedString::from(conversation.title),
+            last_message: SharedString::from(last_text),
+            time: SharedString::from(time),
+            unread: i32::try_from(conversation.unread_count).unwrap_or(0),
+        });
+    }
+    drop(chat_id);
+    drop(chat_peer);
+    app.set_chats(ModelRc::new(VecModel::from(items)));
+    let Ok(contacts) = state.store.list_contacts() else {
+        return;
+    };
+    let contact_items: Vec<ContactItem> = contacts
+        .into_iter()
+        .map(|contact| ContactItem {
+            name: SharedString::from(contact.display_name),
+            peer_id: SharedString::from(contact.peer_id),
+        })
+        .collect();
+    app.set_contacts(ModelRc::new(VecModel::from(contact_items)));
+}
+
+/// Refresh the message list for the current conversation.
+fn refresh_messages(app: &AppWindow, state: &AppState) {
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+        return;
+    };
+    let Ok(records) = state.session.history(conversation_id) else {
+        return;
+    };
+    let items: Vec<MessageItem> = records
+        .into_iter()
+        .map(|record| {
+            let mut text = display_text(&record);
+            if let Some(reply_to) = &record.reply_to {
+                text = format!("Reply to {reply_to}: {text}");
+            }
+            if let Ok(message_id) = Uuid::parse_str(&record.id) {
+                if let Ok(reactions) = state.session.list_reactions_for(message_id) {
+                    if !reactions.is_empty() {
+                        let emojis: Vec<&str> =
+                            reactions.iter().map(|r| r.emoji.as_str()).collect();
+                        text = format!("{text} [{}]", emojis.join(" "));
+                    }
+                }
+            }
+            let is_mine = record.sender_id == state.local_peer_id;
+            MessageItem {
+                id: SharedString::from(record.id),
+                sender: SharedString::from(if is_mine {
+                    "Me".to_string()
+                } else {
+                    record.sender_id.chars().take(12).collect()
+                }),
+                text: SharedString::from(text),
+                is_mine,
+                time: SharedString::from(format_time(record.sent_millis)),
+                status: SharedString::from(record.status),
+            }
+        })
+        .collect();
+    app.set_messages(ModelRc::new(VecModel::from(items)));
+}
+
+/// Update the call screen from the live call session.
+fn sync_call_ui(app: &AppWindow, state: &AppState) {
+    let Some(call) = state.call.lock().ok().and_then(|guard| guard.clone()) else {
+        app.set_call_state(SharedString::from("Idle"));
+        return;
+    };
+    let state_text = match call.state {
+        CallState::Idle => "Idle",
+        CallState::Ringing => "Ringing",
+        CallState::Connecting => "Connecting",
+        CallState::Connected => "Connected",
+        CallState::Ended => "Ended",
+        CallState::Failed => "Failed",
+    };
+    app.set_call_state(SharedString::from(state_text));
+    app.set_call_muted(call.muted);
+    app.set_call_camera_off(call.camera_off);
+    app.set_call_sharing(call.screen_sharing);
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+/// Find the latest own message in a conversation whose body matches.
+fn latest_own_message(
+    state: &AppState,
+    conversation_id: Uuid,
+    body: &str,
+) -> Option<MessageRecord> {
+    let records = state.session.history(conversation_id).ok()?;
+    records
+        .into_iter()
+        .filter(|record| record.sender_id == state.local_peer_id && record.body == body)
+        .max_by_key(|record| record.sent_millis)
+}
+
+/// Mark a stored message record with a new status.
+fn set_message_status(state: &AppState, record: &MessageRecord, status: &str) {
+    let mut updated = record.clone();
+    updated.status = status.to_string();
+    if let Err(e) = state.store.put_message(&updated) {
+        warn!("could not update message status: {e}");
+    }
+}
+
+/// Update a conversation's last-message timestamp.
+fn touch_conversation(state: &AppState, conversation_id: Uuid) {
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    for mut conversation in conversations {
+        if conversation.id == conversation_id.to_string() {
+            conversation.last_message_millis = now_millis();
+            if let Err(e) = state.store.put_conversation(&conversation) {
+                warn!("could not update conversation: {e}");
+            }
+        }
+    }
+}
+
+/// Send a text message in the current conversation: validate the
+/// size, establish the ratchet session for the peer when needed,
+/// and send it through the node task (ratchet encryption, node send,
+/// Sent marking). When no peer address or node is available, the
+/// message is persisted and queued through the session instead.
+///
+/// # Errors
+///
+/// Returns an error when there is no current conversation, the
+/// message is too large, the peer is unknown, or persistence fails.
+pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
+    validate_text_message(text)?;
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        anyhow::bail!("add a contact first, then send a message");
+    };
+    let Some(peer_id) = current_peer_id(state) else {
+        anyhow::bail!("no peer for this conversation");
+    };
+    establish_peer_session(state, &peer_id)?;
+    touch_conversation(state, conversation_id);
+    if let Some(addr) = state.peer_addr(&peer_id) {
+        let outcome = state.send_text_via_node(&addr, conversation_id, text);
+        // The message is persisted by the send (Queued, then
+        // Sent on success), so the reply reference can be
+        // attached to it now.
+        attach_reply(state, conversation_id, text);
+        let sent = outcome.is_none();
+        if let Some(error) = outcome {
+            info!("message queued, send failed: {error}");
+        } else {
+            info!("message sent over P2P");
+        }
+        if let Some(record) = latest_own_message(state, conversation_id, text) {
+            set_message_status(state, &record, if sent { "sent" } else { "queued" });
+        }
+    } else {
+        // No dialable address: persist and queue locally. The
+        // session key argument is ignored by the messaging layer.
+        let _envelope = state.session.send_text(conversation_id, text, &[0u8; 32])?;
+        attach_reply(state, conversation_id, text);
+        info!("message queued ({} in queue)", state.session.queued_count());
+    }
+    Ok(())
+}
+
+/// Attach the pending reply reference to the message just sent.
+fn attach_reply(state: &AppState, conversation_id: Uuid, text: &str) {
+    let Some(reply_to) = state
+        .reply_to
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    else {
+        return;
+    };
+    let Some(record) = latest_own_message(state, conversation_id, text) else {
+        return;
+    };
+    let mut updated = record;
+    updated.reply_to = Some(reply_to.to_string());
+    if let Err(e) = state.store.put_message(&updated) {
+        warn!("could not attach reply reference: {e}");
+    }
+    if let Ok(mut context) = state.reply_context.lock() {
+        context.clear();
+    }
+}
+
+/// Peer id of the current chat, resolved through the current
+/// conversation id -> chat title -> peer mapping.
+fn current_peer_id(state: &AppState) -> Option<String> {
+    let conversation_id = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)?;
+    let title = state.chat_id.lock().ok().and_then(|guard| {
+        guard
+            .iter()
+            .find(|(_, id)| **id == conversation_id)
+            .map(|(title, _)| title.clone())
+    })?;
+    state
+        .chat_peer
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&title).cloned())
+}
+
+/// Media kind for a file extension.
+fn kind_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_lowercase()
+        .as_str()
+    {
+        "png" | "jpg" | "jpeg" | "webp" => "image",
+        "mp4" | "mov" | "webm" | "mkv" => "video",
+        "opus" | "ogg" | "wav" | "mp3" | "flac" | "m4a" => "voice",
+        "gif" => "gif",
+        _ => "file",
+    }
+}
+
+/// Send a file, sticker or GIF: validate the size, store the media
+/// record and message, then transfer the bytes in 64 KiB chunks
+/// over P2P when the peer is reachable (each chunk is sent as a
+/// framed `file-chunk` payload on its own stream).
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, is too large, or
+/// persistence fails.
+pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::Result<()> {
+    let bytes = std::fs::read(path)?;
+    validate_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        anyhow::bail!("add a contact first, then send media");
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let hash = yzchat_crypto::blake3_hex(&bytes);
+    let media_id = Uuid::now_v7().to_string();
+    state.store.put_media(&MediaRecord {
+        id: media_id.clone(),
+        kind: kind.to_string(),
+        file_name: Some(file_name.clone()),
+        mime_type: None,
+        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        blake3_hex: hash.clone(),
+        local_path: Some(path.to_string_lossy().into_owned()),
+    })?;
+    let total_chunks = chunk_count(bytes.len(), FILE_CHUNK_BYTES);
+    let record = MessageRecord {
+        id: Uuid::now_v7().to_string(),
+        conversation_id: conversation_id.to_string(),
+        sender_id: state.local_peer_id.clone(),
+        kind: kind.to_string(),
+        body: format!("{file_name} ({total_chunks} chunks)"),
+        reply_to: None,
+        media_id: Some(media_id),
+        sent_millis: now_millis(),
+        status: "queued".to_string(),
+    };
+    state.store.put_message(&record)?;
+    touch_conversation(state, conversation_id);
+    let sent = send_chunks(state, conversation_id, &bytes, &file_name, kind, &hash);
+    set_message_status(state, &record, if sent { "sent" } else { "queued" });
+    info!(
+        "media {file_name} ({kind}) stored, {} chunks, sent={sent}",
+        total_chunks
+    );
+    Ok(())
+}
+
+/// Send file bytes in 64 KiB chunks over P2P, using the messaging
+/// layer's `FileTransfer` chunking. A JSON header frame goes first,
+/// then one `Chunk` JSON frame per chunk. Returns `true` only when
+/// every frame was accepted by the transport.
+///
+/// Media frames travel in clear over the QUIC transport (QUIC TLS):
+/// unlike text, they are not ratchet-encrypted, because the
+/// messaging layer has no media envelope type yet.
+fn send_chunks(
+    state: &AppState,
+    conversation_id: Uuid,
+    bytes: &[u8],
+    file_name: &str,
+    kind: &str,
+    hash: &str,
+) -> bool {
+    let Some(peer) = current_peer_id(state) else {
+        return false;
+    };
+    let Some(addr) = state.peer_addr(&peer) else {
+        return false;
+    };
+    let chunks = FileTransfer::chunk(bytes);
+    let transfer_id = chunks
+        .first()
+        .map_or_else(Uuid::now_v7, |chunk| chunk.transfer_id);
+    let header = FileHeader {
+        kind: "file-header".to_string(),
+        transfer_id,
+        file_name: file_name.to_string(),
+        media_kind: kind.to_string(),
+        conversation_id: conversation_id.to_string(),
+        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        total_chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
+        blake3_hex: hash.to_string(),
+    };
+    let Ok(header_frame) = serde_json::to_vec(&header) else {
+        return false;
+    };
+    if !state.send_envelope(&addr, &header_frame) {
+        return false;
+    }
+    for chunk in chunks {
+        let Ok(frame) = serde_json::to_vec(&chunk) else {
+            return false;
+        };
+        if !state.send_envelope(&addr, &frame) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve an asset file under `assets/<subdir>/<name>`, rejecting
+/// names that try to escape the directory.
+///
+/// # Errors
+///
+/// Returns an error when the name is unsafe or the file is missing.
+pub fn asset_path(subdir: &str, name: &str) -> anyhow::Result<PathBuf> {
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        anyhow::bail!("unsafe asset name: {name}");
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let path = manifest_dir.join("assets").join(subdir).join(name);
+    if path.exists() {
+        return Ok(path);
+    }
+    let exe_dir = std::env::current_exe()?
+        .parent()
+        .map_or(PathBuf::new(), Path::to_path_buf);
+    let fallback = exe_dir.join("assets").join(subdir).join(name);
+    if fallback.exists() {
+        return Ok(fallback);
+    }
+    anyhow::bail!("asset not found: {subdir}/{name}")
+}
+
+/// List real asset file names under `assets/<subdir>` with the
+/// given extension, sorted.
+fn asset_names(subdir: &str, extension: &str) -> Vec<String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = manifest_dir.join("assets").join(subdir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+                entry.file_name().to_str().map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
+
+/// Everything `main` needs after the store, identity and node are up.
+struct Startup {
+    state: Arc<AppState>,
+    status_text: String,
+    invite_text: String,
+    settings: SettingsRecord,
+    /// The bound P2P node, handed to the node task in `main`.
+    node: Option<Node>,
+    /// Node-task request channel receiver, handed to the node task.
+    node_rx: tokio::sync::mpsc::Receiver<NodeRequest>,
+}
+
+fn init_logging() {
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let subscriber =
+        tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_filter(filter));
+    let _ = tracing::subscriber::set_global_default(subscriber);
+}
+
+/// Bind the P2P node. When the relay is enabled and a custom relay
+/// URL is set, the node binds through that relay (same endpoint id
+/// as local mode, because the node secret is derived from the store
+/// key); with the relay enabled and no custom URL it uses the opt-in
+/// n0 relay; otherwise it binds local-only with no relay at all.
+fn bind_node(
+    runtime: &tokio::runtime::Runtime,
+    settings: &SettingsRecord,
+    relay_url: &str,
+    store_key: &[u8; 32],
+) -> (Option<Node>, String) {
+    let node_secret = derive_key(store_key, b"yzchat node", b"yzchat node secret v1");
+    let secret = iroh::SecretKey::from_bytes(&node_secret);
+    if settings.use_n0_relay && !relay_url.trim().is_empty() {
+        let relay_url = relay_url.trim().to_string();
+        match runtime.block_on(async { Node::bind_with_relay_and_key(&relay_url, secret).await }) {
+            Ok(node) => (
+                Some(node),
+                format!("Online — direct P2P via custom relay {relay_url}"),
+            ),
+            Err(e) => {
+                warn!("custom relay {relay_url} failed ({e}); falling back to the opt-in n0 relay");
+                match runtime.block_on(async { Node::bind_with_n0().await }) {
+                    Ok(node) => (
+                        Some(node),
+                        "Online — direct P2P via opt-in relay (custom relay failed)".to_string(),
+                    ),
+                    Err(e) => {
+                        warn!("P2P node failed to bind ({e}); running offline");
+                        (
+                            None,
+                            "Offline — P2P bind failed, messages will queue".to_string(),
+                        )
+                    }
+                }
+            }
+        }
+    } else if settings.use_n0_relay {
+        match runtime.block_on(async { Node::bind_with_n0().await }) {
+            Ok(node) => (
+                Some(node),
+                "Online — direct P2P via opt-in relay".to_string(),
+            ),
+            Err(e) => {
+                warn!("P2P node failed to bind ({e}); running offline");
+                (
+                    None,
+                    "Offline — P2P bind failed, messages will queue".to_string(),
+                )
+            }
+        }
+    } else {
+        match runtime.block_on(async { Node::bind_local_with_key(secret).await }) {
+            Ok(node) => (Some(node), "Online — direct P2P, no server".to_string()),
+            Err(e) => {
+                warn!("P2P node failed to bind ({e}); running offline");
+                (
+                    None,
+                    "Offline — P2P bind failed, messages will queue".to_string(),
+                )
+            }
+        }
+    }
+}
+
+fn load_or_create_identity(
+    data_dir: &Path,
+    store_key: &[u8; 32],
+) -> anyhow::Result<PersistedIdentity> {
+    if let Some(identity) = load_identity(data_dir, store_key)? {
+        info!("identity loaded, fingerprint {}", identity.fingerprint());
+        return Ok(identity);
+    }
+    let identity = PersistedIdentity::from_identity(&Identity::generate());
+    save_identity(data_dir, store_key, &identity)?;
+    info!(
+        "new identity created, fingerprint {}",
+        identity.fingerprint()
+    );
+    Ok(identity)
+}
+
+/// Open the store, identity, node and session; build shared state.
+/// The node is bound before the session is created, because the
+/// session's local peer id is the node endpoint id (the messaging
+/// layer keys ratchets and senders by endpoint id).
+///
+/// # Errors
+///
+/// Returns an error when the data directory, store, identity or
+/// runtime cannot be set up.
+fn startup() -> anyhow::Result<Startup> {
+    let data_dir = resolve_data_dir();
+    std::fs::create_dir_all(&data_dir)?;
+    if let Some(config_dir) = dirs::config_dir() {
+        info!("config dir: {}", config_dir.display());
+    }
+    info!("data dir: {}", data_dir.display());
+    let store_key = obtain_store_key(&data_dir)?;
+    let db_path = data_dir.join("yzchat.redb");
+    let store = Arc::new(Store::open(&db_path, store_key)?);
+    let settings = store.settings()?;
+    let identity = load_or_create_identity(&data_dir, &store_key)?;
+    let fingerprint = identity.fingerprint();
+    let extra = load_extra_settings(&data_dir)?;
+    let known_peers_text = load_known_peers(&data_dir);
+    let mut known_peers = HashMap::new();
+    for (peer_id, invite) in known_peers_text {
+        if let Ok(addr) = KnownPeerCache::parse_invite(&invite) {
+            known_peers.insert(peer_id, addr);
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (node, status_text) = bind_node(&runtime, &settings, &extra.relay_url, &store_key);
+    let invite_text = node
+        .as_ref()
+        .map_or_else(String::new, |node| invite_text_for(&node.addr()));
+    // The session's local peer id is the node endpoint id. When the
+    // node failed to bind, fall back to the fingerprint so messages
+    // still queue locally.
+    let local_peer_id = node
+        .as_ref()
+        .map_or_else(|| fingerprint.clone(), |node| node.addr().id.to_string());
+    let session = Arc::new(MessagingSession::new(local_peer_id.clone(), store.clone()));
+    let (node_tx, node_rx) = tokio::sync::mpsc::channel(64);
+    let state = Arc::new(AppState {
+        store,
+        session,
+        node_tx,
+        runtime,
+        data_dir,
+        store_key,
+        identity,
+        fingerprint,
+        local_peer_id,
+        current_conversation: Mutex::new(None),
+        chat_peer: Mutex::new(HashMap::new()),
+        chat_id: Mutex::new(HashMap::new()),
+        reply_to: Mutex::new(None),
+        reply_context: Mutex::new(String::new()),
+        call: Mutex::new(None),
+        peer_connection: Mutex::new(None),
+        known_peers: Mutex::new(known_peers),
+        extra_settings: Mutex::new(extra),
+        reassemblers: Mutex::new(HashMap::new()),
+    });
+    Ok(Startup {
+        state,
+        status_text,
+        invite_text,
+        settings,
+        node,
+        node_rx,
+    })
+}
+
+/// Ensure a local conversation record exists for a conversation id
+/// (a receiver must create one, because conversation ids are
+/// created by the initiator and shared in the envelope header).
+fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    if conversations
+        .iter()
+        .any(|conversation| conversation.id == conversation_id)
+    {
+        return;
+    }
+    let title = state
+        .store
+        .list_contacts()
+        .ok()
+        .and_then(|contacts| {
+            contacts
+                .into_iter()
+                .find(|contact| contact.peer_id == peer_id)
+                .map(|contact| contact.display_name)
+        })
+        .unwrap_or_else(|| peer_id.chars().take(12).collect());
+    let _ = state.store.put_conversation(&ConversationRecord {
+        id: conversation_id.to_string(),
+        kind: "direct".to_string(),
+        title,
+        members: vec![state.local_peer_id.clone(), peer_id.to_string()],
+        last_message_millis: now_millis(),
+        unread_count: 0,
+        muted: false,
+    });
+}
+
+/// Answer an incoming call offer: create a peer connection with
+/// audio and video tracks, generate an SDP answer, send it back
+/// over P2P, and forward gathered ICE candidates the same way.
+/// Returns `true` when the call is now Connecting.
+async fn answer_call_offer(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    addr: &iroh::EndpointAddr,
+    offer: &yzchat_media::SdpOffer,
+) -> bool {
+    info!("incoming call offer from {peer_id}");
+    let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
+    let setup = async {
+        let pc = Box::pin(create_peer_connection(Some(signalling_tx))).await?;
+        if let Err(e) = add_audio_track(&pc).await {
+            warn!("audio track setup failed: {e}");
+        }
+        if let Err(e) = add_video_track(&pc).await {
+            warn!("video track setup failed: {e}");
+        }
+        let answer = create_answer(&pc, offer).await?;
+        Ok::<_, yzchat_media::MediaError>((pc, answer))
+    }
+    .await;
+    let Ok((pc, answer)) = setup else {
+        warn!("could not answer incoming call");
+        return false;
+    };
+    if let Ok(mut stored) = state.peer_connection.lock() {
+        *stored = Some(pc);
+    }
+    let mut call = CallSession::incoming(peer_id.to_string(), MediaKind::Video);
+    if let Err(e) = call.connect() {
+        warn!("incoming call could not move to Connecting: {e}");
+    }
+    if let Ok(mut guard) = state.call.lock() {
+        *guard = Some(call);
+    }
+    send_signaling_async(state, addr, &CallSignaling::Answer(answer)).await;
+    spawn_ice_forwarder(state, signalling_rx, addr.clone());
+    true
+}
+
+/// Apply an incoming SDP answer to the stored peer connection.
+async fn apply_call_answer(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    answer: &yzchat_media::SdpOffer,
+) -> bool {
+    let Some(pc) = state
+        .peer_connection
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        warn!("call answer received with no peer connection");
+        return false;
+    };
+    match handle_answer(&pc, answer).await {
+        Ok(()) => {
+            if let Ok(mut guard) = state.call.lock() {
+                if let Some(call) = guard.as_mut() {
+                    let _ = call.connect();
+                }
+            }
+            info!("call answer applied for {peer_id}");
+            true
+        }
+        Err(e) => {
+            warn!("could not apply call answer: {e}");
+            false
+        }
+    }
+}
+
+/// Apply one incoming ICE candidate to the stored peer connection.
+async fn apply_ice_candidate(state: &Arc<AppState>, json: &str) -> bool {
+    let Some(pc) = state
+        .peer_connection
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        warn!("ICE candidate received with no peer connection");
+        return false;
+    };
+    match handle_ice_candidate(&pc, json).await {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("could not apply ICE candidate: {e}");
+            false
+        }
+    }
+}
+
+/// End the call when the peer hangs up.
+fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
+    if let Ok(mut guard) = state.call.lock() {
+        if let Some(call) = guard.as_mut() {
+            call.end();
+        }
+        *guard = None;
+    }
+    if let Ok(mut pc) = state.peer_connection.lock() {
+        *pc = None;
+    }
+    info!("peer {peer_id} hung up");
+    true
+}
+
+/// Handle one incoming call-signalling message (offer / answer /
+/// ICE candidate / hangup). Returns `true` when the UI should
+/// refresh.
+async fn handle_call_signaling(
+    state: &Arc<AppState>,
+    peer: &iroh::EndpointId,
+    signal: CallSignaling,
+) -> bool {
+    let peer_id = peer.to_string();
+    let addr = state
+        .peer_addr(&peer_id)
+        .unwrap_or_else(|| iroh::EndpointAddr::new(*peer));
+    match signal {
+        CallSignaling::Offer(offer) => answer_call_offer(state, &peer_id, &addr, &offer).await,
+        CallSignaling::Answer(answer) => apply_call_answer(state, &peer_id, &answer).await,
+        CallSignaling::IceCandidate(json) => apply_ice_candidate(state, &json).await,
+        CallSignaling::Hangup => end_call_from_peer(state, &peer_id),
+    }
+}
+
+/// Handle one incoming P2P frame: try a media chunk first, then a
+/// messaging envelope. Returns `true` when the UI should refresh.
+async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: IncomingFrame) -> bool {
+    // Call-signalling frames are JSON `CallSignaling` objects.
+    if let Ok(signal) = serde_json::from_slice::<CallSignaling>(&frame.payload) {
+        return handle_call_signaling(state, &frame.peer, signal).await;
+    }
+    // Media chunk frames are JSON `Chunk` objects.
+    if let Ok(chunk) = serde_json::from_slice::<Chunk>(&frame.payload) {
+        return handle_chunk_frame(state, &frame.peer, chunk);
+    }
+    // Media header frames are JSON `FileHeader` objects.
+    if let Ok(header) = serde_json::from_slice::<FileHeader>(&frame.payload) {
+        if header.kind == "file-header" {
+            let transfer_id = header.transfer_id;
+            if let Ok(mut guard) = state.reassemblers.lock() {
+                let entry = guard
+                    .entry(transfer_id)
+                    .or_insert_with(|| (Reassembler::new(transfer_id, header.total_chunks), None));
+                entry.1 = Some(header);
+            }
+            return try_finalize_transfer(state, &frame.peer, transfer_id);
+        }
+    }
+    // A missing ratchet session is established on first contact from
+    // the static-DH adapter, then the frame is retried once.
+    let peer_id = frame.peer.to_string();
+    if !state.session.has_session(&peer_id) && establish_peer_session(state, &peer_id).is_err() {
+        return false;
+    }
+    match state.session.handle_frame(frame) {
+        Ok(Some(message)) => {
+            let peer = message.sender_id.clone();
+            let conversation_id = message.conversation_id;
+            ensure_conversation(state, &conversation_id.to_string(), &peer);
+            touch_conversation(state, conversation_id);
+            if state
+                .store
+                .settings()
+                .is_ok_and(|settings| settings.read_receipts)
+            {
+                if let Some(addr) = state.peer_addr(&peer) {
+                    let receipt = Receipt {
+                        message_id: message.id,
+                        peer_id: peer.clone(),
+                        status: DeliveryStatus::Read,
+                        created_millis: now_millis(),
+                    };
+                    if let Err(e) = state
+                        .session
+                        .send_receipt_via_node(node, addr, conversation_id, receipt)
+                        .await
+                    {
+                        warn!("could not send read receipt: {e}");
+                    }
+                }
+            }
+            true
+        }
+        Ok(None) => true,
+        Err(e) => {
+            warn!("incoming frame rejected: {e}");
+            false
+        }
+    }
+}
+
+/// Handle one incoming media chunk frame. Chunks that arrive
+/// before their header are buffered; finalization waits for both.
+fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -> bool {
+    let transfer_id = chunk.transfer_id;
+    let total = chunk.total;
+    {
+        let Ok(mut guard) = state.reassemblers.lock() else {
+            return false;
+        };
+        let (reassembler, _) = guard
+            .entry(transfer_id)
+            .or_insert_with(|| (Reassembler::new(transfer_id, total), None));
+        if reassembler.accept(chunk).is_err() {
+            return false;
+        }
+    }
+    try_finalize_transfer(state, peer, transfer_id)
+}
+
+/// Finalize an incoming transfer when all chunks and the header
+/// have arrived: verify the hash, save the file, persist the media
+/// and message records. Returns `true` when the UI should refresh.
+fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id: Uuid) -> bool {
+    let (bytes, header) = {
+        let Ok(mut guard) = state.reassemblers.lock() else {
+            return false;
+        };
+        let Some((reassembler, header)) = guard.get_mut(&transfer_id) else {
+            return false;
+        };
+        if !reassembler.is_complete() {
+            return false;
+        }
+        let Some(header) = header.clone() else {
+            // All chunks are in but the header has not arrived yet.
+            return false;
+        };
+        let Ok(bytes) = reassembler.reassemble() else {
+            guard.remove(&transfer_id);
+            return false;
+        };
+        guard.remove(&transfer_id);
+        (bytes, header)
+    };
+    if yzchat_crypto::blake3_hex(&bytes) != header.blake3_hex {
+        warn!("file transfer {} failed hash check", header.transfer_id);
+        return false;
+    }
+    let Ok(conversation_id) = Uuid::parse_str(&header.conversation_id) else {
+        return false;
+    };
+    ensure_conversation(state, &header.conversation_id, &peer.to_string());
+    let downloads = state.data_dir.join("downloads");
+    if std::fs::create_dir_all(&downloads).is_err() {
+        return false;
+    }
+    let local_path = downloads.join(&header.file_name);
+    if std::fs::write(&local_path, &bytes).is_err() {
+        return false;
+    }
+    let media_id = Uuid::now_v7().to_string();
+    if state
+        .store
+        .put_media(&MediaRecord {
+            id: media_id.clone(),
+            kind: header.media_kind.clone(),
+            file_name: Some(header.file_name.clone()),
+            mime_type: None,
+            size_bytes: header.size_bytes,
+            blake3_hex: header.blake3_hex.clone(),
+            local_path: Some(local_path.to_string_lossy().into_owned()),
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let record = MessageRecord {
+        id: Uuid::now_v7().to_string(),
+        conversation_id: conversation_id.to_string(),
+        sender_id: peer.to_string(),
+        kind: header.media_kind.clone(),
+        body: header.file_name.clone(),
+        reply_to: None,
+        media_id: Some(media_id),
+        sent_millis: now_millis(),
+        status: "delivered".to_string(),
+    };
+    if state.store.put_message(&record).is_err() {
+        return false;
+    }
+    touch_conversation(state, conversation_id);
+    info!("received file {} from {}", header.file_name, peer);
+    true
+}
+
+/// The node task: owns the P2P node, polls for incoming frames and
+/// serves send requests from the UI. The poll loop uses a short
+/// timeout so send requests are served promptly without borrowing
+/// the node twice at once.
+async fn node_task(
+    state: Arc<AppState>,
+    mut node: Node,
+    mut rx: tokio::sync::mpsc::Receiver<NodeRequest>,
+    weak: Weak<AppWindow>,
+) {
+    loop {
+        // Drain pending send requests first.
+        while let Ok(request) = rx.try_recv() {
+            match request {
+                NodeRequest::Send {
+                    addr,
+                    payload,
+                    done,
+                } => {
+                    let ok = node.send_to(addr, &payload).await.is_ok();
+                    let _ = done.send(ok);
+                }
+                NodeRequest::SendText {
+                    addr,
+                    conversation_id,
+                    text,
+                    done,
+                } => {
+                    let outcome = state
+                        .session
+                        .send_via_node(&node, addr, conversation_id, &text)
+                        .await
+                        .map_err(|e| e.to_string())
+                        .err();
+                    let _ = done.send(outcome);
+                }
+            }
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(50), node.next_frame()).await {
+            Ok(Some(frame)) => {
+                if handle_incoming_frame(&state, &node, frame).await {
+                    let weak = weak.clone();
+                    let state_clone = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            refresh_chats(&app, &state_clone);
+                            refresh_messages(&app, &state_clone);
+                            sync_call_ui(&app, &state_clone);
+                        }
+                    });
+                }
+            }
+            Ok(None) => {
+                info!("P2P node closed; node task ending");
+                return;
+            }
+            Err(_) => {
+                // Timeout: loop back and drain requests again.
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI wiring
+// ---------------------------------------------------------------------------
+
+fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_send_message(move |text| {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match send_text_message(&state_clone, &text) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                    app.set_message_input(SharedString::from(""));
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_select_chat(move |name| {
+        let name = name.to_string();
+        let id = state_clone
+            .chat_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&name).copied());
+        if let Ok(mut current) = state_clone.current_conversation.lock() {
+            *current = id;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_current_chat(SharedString::from(name));
+            refresh_messages(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_add_contact(move |invite, name| {
+        let invite = invite.trim().to_string();
+        let name = name.trim().to_string();
+        match add_contact(&state_clone, &invite, &name) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                    app.set_invite_input(SharedString::from(""));
+                    app.set_contact_name_input(SharedString::from(""));
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    wire_message_actions(app, state);
+    wire_media_pick(app, state);
+}
+
+/// Toggle a reaction on a message: remove it when this peer
+/// already reacted with that emoji, otherwise add it.
+///
+/// # Errors
+///
+/// Returns an error when the message id is invalid or the store fails.
+pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyhow::Result<()> {
+    let reactions = state.session.list_reactions_for(message_id)?;
+    if reactions
+        .iter()
+        .any(|reaction| reaction.peer_id == state.local_peer_id && reaction.emoji == emoji)
+    {
+        state.session.remove_reaction(message_id, emoji)?;
+    } else {
+        state.session.add_reaction(message_id, emoji)?;
+    }
+    Ok(())
+}
+
+/// Wire reaction and reply callbacks.
+fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_react_to_message(move |id, emoji| {
+        let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid message id for reaction");
+            return;
+        };
+        match toggle_reaction(&state_clone, message_id, emoji.as_str()) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_reply(move |id| {
+        let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid message id for reply");
+            return;
+        };
+        if let Ok(mut reply_to) = state_clone.reply_to.lock() {
+            *reply_to = Some(message_id);
+        }
+        let context = format!("Replying to message {message_id}");
+        if let Ok(mut stored) = state_clone.reply_context.lock() {
+            stored.clone_from(&context);
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_reply_context(SharedString::from(context));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_clear_reply(move || {
+        if let Ok(mut reply_to) = state_clone.reply_to.lock() {
+            *reply_to = None;
+        }
+        if let Ok(mut context) = state_clone.reply_context.lock() {
+            context.clear();
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_reply_context(SharedString::from(""));
+        }
+    });
+}
+
+/// Wire media picking and sticker / GIF sending callbacks.
+fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_media(move || {
+        pick_and_send(&weak, &state_clone, None);
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_voice(move || {
+        pick_and_send(&weak, &state_clone, Some("voice"));
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_send_sticker(move |name| {
+        send_asset(&weak, &state_clone, "stickers", name.as_str(), "sticker");
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_send_gif(move |name| {
+        send_asset(&weak, &state_clone, "gifs", name.as_str(), "gif");
+    });
+}
+
+/// Add a contact from an invite string and open a conversation.
+/// The ratchet session for the peer is established up front, so
+/// the first message needs no setup round-trip.
+///
+/// # Errors
+///
+/// Returns an error when the invite is malformed or the store fails.
+fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()> {
+    let addr =
+        KnownPeerCache::parse_invite(invite).map_err(|e| anyhow::anyhow!("invalid invite: {e}"))?;
+    let peer_id = addr.id.to_string();
+    establish_peer_session(state, &peer_id)?;
+    let display_name = if name.is_empty() {
+        peer_id.chars().take(12).collect()
+    } else {
+        name.to_string()
+    };
+    state.store.put_contact(&ContactRecord {
+        peer_id: peer_id.clone(),
+        display_name: display_name.clone(),
+        safety_number: None,
+        verified: false,
+        created_millis: now_millis(),
+    })?;
+    let conversation = state
+        .session
+        .create_direct_conversation(&peer_id, &display_name)?;
+    if let Ok(mut current) = state.current_conversation.lock() {
+        *current = Some(conversation.id);
+    }
+    if let Ok(mut peers) = state.known_peers.lock() {
+        peers.insert(peer_id.clone(), addr);
+        let text: HashMap<String, String> = peers
+            .iter()
+            .map(|(id, addr)| (id.clone(), invite_text_for(addr)))
+            .collect();
+        if let Err(e) = save_known_peers(&state.data_dir, &text) {
+            warn!("could not persist known peers: {e}");
+        }
+    }
+    info!("contact added: {display_name} ({peer_id})");
+    Ok(())
+}
+
+/// Open a file dialog and send the chosen file as a media message.
+fn pick_and_send(weak: &Weak<AppWindow>, state: &AppState, force_kind: Option<&str>) {
+    let mut dialog = rfd::FileDialog::new();
+    if force_kind == Some("voice") {
+        dialog = dialog.add_filter("Audio", &["opus", "ogg", "wav", "mp3", "flac", "m4a"]);
+    }
+    let Some(path) = dialog.pick_file() else {
+        return;
+    };
+    let kind = force_kind.unwrap_or_else(|| kind_for_path(&path));
+    match send_media_message(state, &path, kind) {
+        Ok(()) => {
+            clear_error(weak);
+            if let Some(app) = weak.upgrade() {
+                refresh_chats(&app, state);
+                refresh_messages(&app, state);
+            }
+        }
+        Err(e) => show_error(weak, &e.to_string()),
+    }
+}
+
+/// Send a shipped sticker or GIF asset as a media message.
+fn send_asset(weak: &Weak<AppWindow>, state: &AppState, subdir: &str, name: &str, kind: &str) {
+    match asset_path(subdir, name).and_then(|path| send_media_message(state, &path, kind)) {
+        Ok(()) => {
+            clear_error(weak);
+            if let Some(app) = weak.upgrade() {
+                refresh_chats(&app, state);
+                refresh_messages(&app, state);
+            }
+        }
+        Err(e) => show_error(weak, &e.to_string()),
+    }
+}
+
+fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_start_call(move |peer| {
+        let peer = peer.to_string();
+        start_call(&state_clone, &peer);
+        clear_error(&weak);
+        if let Some(app) = weak.upgrade() {
+            app.set_call_peer(SharedString::from(peer));
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_end_call(move || {
+        if let Ok(mut call) = state_clone.call.lock() {
+            if let Some(call) = call.as_mut() {
+                if let Some(addr) = state_clone.peer_addr(&call.peer_id) {
+                    send_signaling(&state_clone, &addr, &CallSignaling::Hangup);
+                }
+                call.end();
+            }
+            *call = None;
+        }
+        if let Ok(mut pc) = state_clone.peer_connection.lock() {
+            *pc = None;
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+        info!("call ended");
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_mute(move || {
+        if let Ok(mut call) = state_clone.call.lock() {
+            if let Some(call) = call.as_mut() {
+                call.toggle_mute();
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_camera(move || {
+        if let Ok(mut call) = state_clone.call.lock() {
+            if let Some(call) = call.as_mut() {
+                call.toggle_camera();
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_screen_share(move || {
+        let result = (|| -> anyhow::Result<()> {
+            let mut guard = state_clone
+                .call
+                .lock()
+                .map_err(|e| anyhow::anyhow!("call lock poisoned: {e}"))?;
+            let Some(call) = guard.as_mut() else {
+                anyhow::bail!("no call in progress");
+            };
+            call.toggle_screen_share()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    sync_call_ui(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+/// Start a video call: create a real `CallSession` and a real
+/// WebRTC peer connection with audio and video tracks, create an
+/// SDP offer and send it to the peer over P2P, and forward gathered
+/// ICE candidates to the peer as they arrive.
+fn start_call(state: &Arc<AppState>, peer_name: &str) {
+    let peer_id = state
+        .chat_peer
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(peer_name).cloned())
+        .unwrap_or_else(|| peer_name.to_string());
+    let peer_addr = state.peer_addr(&peer_id);
+    let mut call = CallSession::outgoing(peer_id, MediaKind::Video);
+    let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
+    let setup = state.runtime.block_on(async {
+        let pc = Box::pin(create_peer_connection(Some(signalling_tx))).await?;
+        if let Err(e) = add_audio_track(&pc).await {
+            warn!("audio track setup failed: {e}");
+        }
+        if let Err(e) = add_video_track(&pc).await {
+            warn!("video track setup failed: {e}");
+        }
+        let offer = create_offer(&pc).await?;
+        Ok::<_, yzchat_media::MediaError>((pc, offer))
+    });
+    match setup {
+        Ok((pc, offer)) => {
+            info!("WebRTC offer created ({} SDP bytes)", offer.sdp.len());
+            if let Ok(mut stored) = state.peer_connection.lock() {
+                *stored = Some(pc);
+            }
+            if let Err(e) = call.connect() {
+                warn!("call could not move to Connecting: {e}");
+            }
+            if let Some(addr) = &peer_addr {
+                send_signaling(state, addr, &CallSignaling::Offer(offer));
+                spawn_ice_forwarder(state, signalling_rx, addr.clone());
+            } else {
+                warn!("no peer address known: offer created but not sent");
+            }
+        }
+        Err(e) => warn!("WebRTC peer connection failed: {e}; call stays Ringing"),
+    }
+    if let Ok(mut guard) = state.call.lock() {
+        *guard = Some(call);
+    }
+    info!("call started with {peer_name}");
+}
+
+/// Send one signalling message to a peer over P2P as JSON.
+fn send_signaling(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
+    match serde_json::to_vec(signal) {
+        Ok(bytes) => {
+            state.send_envelope(addr, &bytes);
+        }
+        Err(e) => warn!("could not serialise signalling message: {e}"),
+    }
+}
+
+/// Async version of `send_signaling`, for callers already running
+/// on the runtime (the node task). The sync version would
+/// `block_on` the runtime from inside itself and panic.
+async fn send_signaling_async(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
+    match serde_json::to_vec(signal) {
+        Ok(bytes) => {
+            state.send_envelope_async(addr, &bytes).await;
+        }
+        Err(e) => warn!("could not serialise signalling message: {e}"),
+    }
+}
+
+/// Forward gathered ICE candidates to the peer until the channel
+/// closes (call end drops the sender).
+fn spawn_ice_forwarder(
+    state: &Arc<AppState>,
+    mut receiver: tokio::sync::mpsc::Receiver<CallSignaling>,
+    addr: iroh::EndpointAddr,
+) {
+    let state = state.clone();
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
+        while let Some(signal) = receiver.recv().await {
+            let Ok(bytes) = serde_json::to_vec(&signal) else {
+                continue;
+            };
+            state.send_envelope_async(&addr, &bytes).await;
+        }
+    });
+}
+
+fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_save_settings(
+        move |display_name,
+              notifications,
+              read_receipts,
+              typing_indicators,
+              max_quality,
+              relay_url,
+              use_relay| {
+            let result = save_settings(
+                &state_clone,
+                &SettingsForm {
+                    display_name: display_name.as_str(),
+                    notifications,
+                    read_receipts,
+                    typing_indicators,
+                    max_quality: max_quality.as_str(),
+                    relay_url: relay_url.as_str(),
+                    use_relay,
+                },
+            );
+            match result {
+                Ok(()) => {
+                    clear_error(&weak);
+                    if let Some(app) = weak.upgrade() {
+                        app.set_status_text(SharedString::from(
+                            "Settings saved. Relay changes apply after a restart.",
+                        ));
+                    }
+                }
+                Err(e) => show_error(&weak, &e.to_string()),
+            }
+        },
+    );
+
+    wire_backup(app, state);
+    wire_identity_actions(app, state);
+
+    app.on_open_settings(|| {
+        info!("settings opened");
+    });
+    app.on_back_to_chats(|| {
+        info!("back to chats");
+    });
+}
+
+/// Wire backup export / import callbacks.
+fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_export_backup(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let passphrase = app.get_backup_passphrase().to_string();
+        if passphrase.is_empty() {
+            show_error(&weak, "enter a backup passphrase first");
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("yzchat-backup.yzbak")
+            .save_file()
+        else {
+            return;
+        };
+        let extra = state_clone
+            .extra_settings
+            .lock()
+            .ok()
+            .map_or(ExtraSettings::default(), |guard| guard.clone());
+        match export_backup(
+            &state_clone.store,
+            &state_clone.identity,
+            &extra,
+            &path,
+            &passphrase,
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_status_text(SharedString::from("Backup exported."));
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_import_backup(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let passphrase = app.get_backup_passphrase().to_string();
+        if passphrase.is_empty() {
+            show_error(&weak, "enter the backup passphrase first");
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        match import_backup(&state_clone.store, &path, &passphrase) {
+            Ok(summary) => {
+                let saved = save_identity(
+                    &state_clone.data_dir,
+                    &state_clone.store_key,
+                    &summary.identity,
+                );
+                match saved {
+                    Ok(()) => {
+                        clear_error(&weak);
+                        if let Some(app) = weak.upgrade() {
+                            app.set_status_text(SharedString::from(format!(
+                                "Backup imported: {} contacts, {} conversations, {} messages. Restart to use the restored identity.",
+                                summary.contacts, summary.conversations, summary.messages
+                            )));
+                            refresh_chats(&app, &state_clone);
+                            refresh_messages(&app, &state_clone);
+                        }
+                    }
+                    Err(e) => show_error(&weak, &e.to_string()),
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+/// Wire copy-invite and safety-number callbacks.
+fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_copy_invite(move || {
+        let _ = &state_clone;
+        if let Some(app) = weak.upgrade() {
+            app.set_status_text(SharedString::from(
+                "Invite text is shown in the field above — select and copy it to share.",
+            ));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_verify_safety(move || {
+        let Some(peer) = current_peer_id(&state_clone) else {
+            show_error(&weak, "select a chat first to verify its safety number");
+            return;
+        };
+        // A safety number is computed from two identity
+        // fingerprints, but an invite carries only the peer's
+        // endpoint id, not its identity fingerprint — so it cannot
+        // be computed from the invite alone. Show the stored number
+        // when one was exchanged, and say so honestly otherwise.
+        let stored = state_clone
+            .store
+            .list_contacts()
+            .ok()
+            .and_then(|contacts| {
+                contacts
+                    .into_iter()
+                    .find(|contact| contact.peer_id == peer)
+                    .and_then(|contact| contact.safety_number)
+            });
+        let text = match stored {
+            Some(number) => format!(
+                "Safety number with {peer}: {number} — compare it out of band with the peer."
+            ),
+            None => format!(
+                "No safety number stored for this peer yet: the invite carries only the peer's endpoint id, not its identity fingerprint, so the number cannot be computed until that fingerprint is exchanged. Our fingerprint is {}.",
+                state_clone.fingerprint
+            ),
+        };
+        if let Some(app) = weak.upgrade() {
+            app.set_my_safety_number(SharedString::from(text));
+        }
+        info!("safety number shown for peer {peer}");
+    });
+}
+
+/// Form values from the settings screen.
+#[allow(clippy::struct_excessive_bools)]
+// The four booleans are independent user settings, not a state
+// machine; an enum per toggle would be noise.
+pub struct SettingsForm<'a> {
+    /// Display name for this identity.
+    pub display_name: &'a str,
+    /// Whether notifications are enabled.
+    pub notifications: bool,
+    /// Whether read receipts are enabled.
+    pub read_receipts: bool,
+    /// Whether typing indicators are enabled.
+    pub typing_indicators: bool,
+    /// Maximum video quality: "720p", "1080p" or "4k".
+    pub max_quality: &'a str,
+    /// Custom relay URL, if any.
+    pub relay_url: &'a str,
+    /// Whether the opt-in relay is enabled.
+    pub use_relay: bool,
+}
+
+/// Persist settings from the settings screen.
+///
+/// # Errors
+///
+/// Returns an error when the video quality is unknown or the store
+/// or settings file cannot be written.
+fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()> {
+    if !matches!(form.max_quality, "720p" | "1080p" | "4k") {
+        anyhow::bail!("unknown video quality: {}", form.max_quality);
+    }
+    let mut settings = state.store.settings()?;
+    settings.display_name = form.display_name.to_string();
+    settings.read_receipts = form.read_receipts;
+    settings.typing_indicators = form.typing_indicators;
+    settings.max_video_quality = form.max_quality.to_string();
+    settings.use_n0_relay = form.use_relay;
+    state.store.put_settings(&settings)?;
+    let extra = ExtraSettings {
+        notifications: form.notifications,
+        relay_url: form.relay_url.to_string(),
+    };
+    save_extra_settings(&state.data_dir, &extra)?;
+    if let Ok(mut guard) = state.extra_settings.lock() {
+        *guard = extra;
+    }
+    if !form.relay_url.is_empty() && form.use_relay {
+        info!("custom relay URL saved; it takes effect on the next launch");
+    }
+    info!("settings saved");
+    Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    init_logging();
+    let startup = startup()?;
+    let state = startup.state;
+    let app = AppWindow::new()?;
+    app.set_my_fingerprint(SharedString::from(state.fingerprint.clone()));
+    app.set_my_safety_number(SharedString::from(
+        "Add a peer to compare safety numbers out of band.",
+    ));
+    app.set_status_text(SharedString::from(startup.status_text));
+    app.set_invite_text(SharedString::from(startup.invite_text));
+    app.set_display_name(SharedString::from(startup.settings.display_name.clone()));
+    app.set_read_receipts(startup.settings.read_receipts);
+    app.set_typing_indicators(startup.settings.typing_indicators);
+    app.set_max_video_quality(SharedString::from(
+        startup.settings.max_video_quality.clone(),
+    ));
+    app.set_use_relay(startup.settings.use_n0_relay);
+    let extra = state
+        .extra_settings
+        .lock()
+        .ok()
+        .map_or(ExtraSettings::default(), |guard| guard.clone());
+    app.set_notifications(extra.notifications);
+    app.set_relay_url(SharedString::from(extra.relay_url));
+    app.set_sticker_names(ModelRc::new(VecModel::from(
+        asset_names("stickers", "png")
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    )));
+    app.set_gif_names(ModelRc::new(VecModel::from(
+        asset_names("gifs", "gif")
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    )));
+    refresh_chats(&app, &state);
+    refresh_messages(&app, &state);
+    wire_chat(&app, &state);
+    wire_calls(&app, &state);
+    wire_settings(&app, &state);
+    // Hand the node to its background task: it owns the node,
+    // polls for incoming frames, and serves send requests from
+    // the UI. Sessions for already-known peers are established
+    // eagerly so the first message needs no setup round-trip.
+    if let Some(node) = startup.node {
+        let known: Vec<String> = state
+            .known_peers
+            .lock()
+            .ok()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        for peer_id in known {
+            if let Err(e) = establish_peer_session(&state, &peer_id) {
+                warn!("could not establish session for {peer_id}: {e}");
+            }
+        }
+        let state_clone = state.clone();
+        let weak = app.as_weak();
+        state
+            .runtime
+            .spawn(node_task(state_clone, node, startup.node_rx, weak));
+    }
+    app.run()?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yzchat_store::records::{ConversationRecord, MessageRecord};
+
+    fn temp_dir() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn test_store(dir: &Path, name: &str) -> Arc<Store> {
+        Arc::new(Store::open(dir.join(name), [7u8; 32]).unwrap())
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let bytes = [0u8, 1, 127, 255, 171];
+        assert_eq!(hex_decode(&hex_encode(&bytes)).unwrap(), bytes);
+        assert!(hex_decode("zz").is_err());
+        assert!(hex_decode("abc").is_err());
+    }
+
+    #[test]
+    fn argon2_key_is_deterministic_and_salt_sensitive() {
+        let key_a = derive_store_key("correct horse", b"salt-one-1234567").unwrap();
+        let key_b = derive_store_key("correct horse", b"salt-one-1234567").unwrap();
+        let key_c = derive_store_key("correct horse", b"salt-two-1234567").unwrap();
+        let key_d = derive_store_key("other passphrase", b"salt-one-1234567").unwrap();
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_c);
+        assert_ne!(key_a, key_d);
+        assert_eq!(key_a.len(), 32);
+    }
+
+    #[test]
+    fn text_and_file_limits() {
+        assert!(validate_text_message("hello").is_ok());
+        assert!(validate_text_message(&"x".repeat(MAX_TEXT_BYTES)).is_ok());
+        assert!(validate_text_message(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+        assert!(validate_file_size(100).is_ok());
+        assert!(validate_file_size(MAX_FILE_BYTES).is_ok());
+        assert!(validate_file_size(MAX_FILE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn chunking_counts_and_sizes() {
+        assert_eq!(chunk_count(0, FILE_CHUNK_BYTES), 0);
+        assert_eq!(chunk_count(1, FILE_CHUNK_BYTES), 1);
+        assert_eq!(chunk_count(FILE_CHUNK_BYTES, FILE_CHUNK_BYTES), 1);
+        assert_eq!(chunk_count(FILE_CHUNK_BYTES + 1, FILE_CHUNK_BYTES), 2);
+        let data: Vec<u8> = (0..FILE_CHUNK_BYTES + 10)
+            .map(|i| u8::try_from(i % 251).unwrap_or(u8::MAX))
+            .collect();
+        let chunks = split_chunks(&data, FILE_CHUNK_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), FILE_CHUNK_BYTES);
+        assert_eq!(chunks[1].len(), 10);
+        assert_eq!(split_chunks(&data, 0).len(), 0);
+    }
+
+    #[test]
+    fn identity_persists_with_stable_fingerprint() {
+        let dir = temp_dir();
+        let key = [9u8; 32];
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
+        let fingerprint = identity.fingerprint();
+        save_identity(dir.path(), &key, &identity).unwrap();
+        let loaded = load_identity(dir.path(), &key).unwrap().unwrap();
+        assert_eq!(loaded.fingerprint(), fingerprint);
+        // The secrets survive the round trip, not just the fingerprint:
+        // the restored identity signs and decapsulates like the original.
+        let original = identity.identity().unwrap();
+        let restored = loaded.identity().unwrap();
+        assert_eq!(restored.fingerprint(), fingerprint);
+        let signature = restored.sign(b"persisted identity check");
+        assert!(yzchat_crypto::sig::HybridSigningKeypair::verify(
+            &original.signing_public(),
+            b"persisted identity check",
+            &signature
+        )
+        .is_ok());
+        let (secret, ciphertext) = Identity::encapsulate_to(&restored.kem_public()).unwrap();
+        assert_eq!(original.decapsulate(&ciphertext).unwrap(), secret);
+        assert_eq!(restored.decapsulate(&ciphertext).unwrap(), secret);
+        assert!(load_identity(dir.path(), &[8u8; 32]).is_err());
+        let missing = temp_dir();
+        assert!(load_identity(missing.path(), &key).unwrap().is_none());
+    }
+
+    #[test]
+    fn extra_settings_round_trip() {
+        let dir = temp_dir();
+        let settings = ExtraSettings {
+            notifications: false,
+            relay_url: "https://relay.example.invalid".to_string(),
+        };
+        save_extra_settings(dir.path(), &settings).unwrap();
+        assert_eq!(load_extra_settings(dir.path()).unwrap(), settings);
+        assert_eq!(
+            load_extra_settings(temp_dir().path()).unwrap(),
+            ExtraSettings::default()
+        );
+    }
+
+    #[test]
+    fn backup_round_trip_and_wrong_passphrase() {
+        let dir = temp_dir();
+        let store = test_store(dir.path(), "a.redb");
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
+        let fingerprint = identity.fingerprint();
+        store
+            .put_contact(&ContactRecord {
+                peer_id: "peer-1".into(),
+                display_name: "Alice".into(),
+                safety_number: None,
+                verified: false,
+                created_millis: 1,
+            })
+            .unwrap();
+        store
+            .put_conversation(&ConversationRecord {
+                id: "conv-1".into(),
+                kind: "direct".into(),
+                title: "Alice".into(),
+                members: vec!["peer-1".into()],
+                last_message_millis: 2,
+                unread_count: 0,
+                muted: false,
+            })
+            .unwrap();
+        store
+            .put_message(&MessageRecord {
+                id: "msg-1".into(),
+                conversation_id: "conv-1".into(),
+                sender_id: "peer-1".into(),
+                kind: "text".into(),
+                body: "hello".into(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 3,
+                status: "delivered".into(),
+            })
+            .unwrap();
+        let path = dir.path().join("backup.yzbak");
+        export_backup(
+            &store,
+            &identity,
+            &ExtraSettings::default(),
+            &path,
+            "backup-pass",
+        )
+        .unwrap();
+        assert!(path.exists());
+        let store_b = test_store(dir.path(), "b.redb");
+        let summary = import_backup(&store_b, &path, "backup-pass").unwrap();
+        assert_eq!(summary.identity.fingerprint(), fingerprint);
+        assert_eq!(summary.contacts, 1);
+        assert_eq!(summary.conversations, 1);
+        assert_eq!(summary.messages, 1);
+        assert_eq!(store_b.list_contacts().unwrap().len(), 1);
+        assert_eq!(store_b.list_messages_for("conv-1").unwrap().len(), 1);
+        assert!(import_backup(&store_b, &path, "wrong-pass").is_err());
+        let mut tampered = std::fs::read(&path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let bad_path = dir.path().join("bad.yzbak");
+        std::fs::write(&bad_path, tampered).unwrap();
+        assert!(import_backup(&store_b, &bad_path, "backup-pass").is_err());
+    }
+
+    #[test]
+    fn invite_round_trip() {
+        let invite = format!("{}@127.0.0.1:12345", "00".repeat(32));
+        let addr = KnownPeerCache::parse_invite(&invite).unwrap();
+        assert_eq!(invite_text_for(&addr), invite);
+        assert!(KnownPeerCache::parse_invite("not an invite").is_err());
+    }
+
+    #[test]
+    fn data_dir_env_override() {
+        std::env::set_var("YZCHAT_DATA_DIR", "/tmp/yzchat-test-data-dir");
+        assert_eq!(
+            resolve_data_dir(),
+            PathBuf::from("/tmp/yzchat-test-data-dir")
+        );
+        std::env::remove_var("YZCHAT_DATA_DIR");
+    }
+
+    #[test]
+    fn sticker_and_gif_assets_are_real_files() {
+        let stickers = asset_names("stickers", "png");
+        assert!(
+            stickers.len() >= 8,
+            "expected 8 stickers, got {}",
+            stickers.len()
+        );
+        for name in &stickers {
+            let path = asset_path("stickers", name).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{name} is not a PNG");
+            assert!(bytes.len() > 100, "{name} is suspiciously small");
+        }
+        let gifs = asset_names("gifs", "gif");
+        assert!(gifs.len() >= 2, "expected 2 GIFs, got {}", gifs.len());
+        for name in &gifs {
+            let path = asset_path("gifs", name).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"),
+                "{name} is not a GIF"
+            );
+        }
+        assert!(asset_path("stickers", "../secret").is_err());
+    }
+
+    #[test]
+    fn format_time_looks_right() {
+        assert_eq!(format_time(0), "00:00");
+        assert_eq!(format_time(3_661_000), "01:01");
+    }
+
+    /// Endpoint id hex for a store key: the node secret derived
+    /// from the key, as an Ed25519 public key.
+    fn node_id_hex(store_key: &[u8; 32]) -> String {
+        let node_secret = derive_key(store_key, b"yzchat node", b"yzchat node secret v1");
+        let secret = iroh::SecretKey::from_bytes(&node_secret);
+        hex_encode(secret.public().as_bytes())
+    }
+
+    #[test]
+    fn static_dh_session_params_are_symmetric() {
+        // Each side's endpoint id must correspond to its own store
+        // key, exactly as in production (the node secret is derived
+        // from the store key), or the DH exchange cannot agree.
+        let key_a = [11u8; 32];
+        let key_b = [22u8; 32];
+        let id_a = node_id_hex(&key_a);
+        let id_b = node_id_hex(&key_b);
+        assert_ne!(id_a, id_b);
+        let (shared_a, _, _, initiator_a) = peer_session_params(&key_a, &id_a, &id_b).unwrap();
+        let (shared_b, _, _, initiator_b) = peer_session_params(&key_b, &id_b, &id_a).unwrap();
+        assert_eq!(shared_a, shared_b);
+        assert_ne!(initiator_a, initiator_b);
+        assert!(peer_session_params(&key_a, &id_a, "not-hex").is_err());
+    }
+
+    #[test]
+    fn file_transfer_round_trip_out_of_order() {
+        let data: Vec<u8> = (0..200_000)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let hash = yzchat_crypto::blake3_hex(&data);
+        let chunks = FileTransfer::chunk(&data);
+        assert_eq!(chunks.len(), 4);
+        let transfer_id = chunks[0].transfer_id;
+        let total = chunks[0].total;
+        let mut reassembler = Reassembler::new(transfer_id, total);
+        // Accept in reverse order; duplicates are ignored.
+        for chunk in chunks.iter().rev().cloned() {
+            reassembler.accept(chunk).unwrap();
+        }
+        assert!(reassembler.is_complete());
+        assert_eq!(reassembler.received_count(), 4);
+        assert_eq!(reassembler.reassemble().unwrap(), data);
+        assert_eq!(
+            yzchat_crypto::blake3_hex(&reassembler.reassemble().unwrap()),
+            hash
+        );
+        // A chunk for another transfer is rejected.
+        let mut other = FileTransfer::chunk(b"other");
+        other[0].index = 0;
+        assert!(reassembler.accept(other.remove(0)).is_err());
+    }
+
+    #[test]
+    fn message_search_finds_matching_bodies() {
+        let dir = temp_dir();
+        let store = test_store(dir.path(), "search.redb");
+        let session = MessagingSession::new("local-peer".to_string(), store.clone());
+        let conversation_id = Uuid::now_v7();
+        store
+            .put_conversation(&ConversationRecord {
+                id: conversation_id.to_string(),
+                kind: "direct".to_string(),
+                title: "chat".to_string(),
+                members: vec!["local-peer".to_string(), "peer-b".to_string()],
+                last_message_millis: 0,
+                unread_count: 0,
+                muted: false,
+            })
+            .unwrap();
+        for (body, sender) in [
+            ("hello world", "local-peer"),
+            ("unrelated note", "peer-b"),
+            ("say hello again", "peer-b"),
+        ] {
+            store
+                .put_message(&MessageRecord {
+                    id: Uuid::now_v7().to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    sender_id: sender.to_string(),
+                    kind: "text".to_string(),
+                    body: body.to_string(),
+                    reply_to: None,
+                    media_id: None,
+                    sent_millis: now_millis(),
+                    status: "sent".to_string(),
+                })
+                .unwrap();
+        }
+        let found = session.search("hello").unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(session.search("zzz-no-match").unwrap().len(), 0);
+    }
+
+    fn test_state(dir: &Path) -> Arc<AppState> {
+        let store = test_store(dir, "state.redb");
+        let session = Arc::new(MessagingSession::new(
+            "local-peer".to_string(),
+            store.clone(),
+        ));
+        let (node_tx, _node_rx) = tokio::sync::mpsc::channel(8);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        Arc::new(AppState {
+            store,
+            session,
+            node_tx,
+            runtime,
+            data_dir: dir.to_path_buf(),
+            store_key: [3u8; 32],
+            identity: PersistedIdentity::from_identity(&Identity::generate()),
+            fingerprint: "fingerprint".to_string(),
+            local_peer_id: "local-peer".to_string(),
+            current_conversation: Mutex::new(None),
+            chat_peer: Mutex::new(HashMap::new()),
+            chat_id: Mutex::new(HashMap::new()),
+            reply_to: Mutex::new(None),
+            reply_context: Mutex::new(String::new()),
+            call: Mutex::new(None),
+            peer_connection: Mutex::new(None),
+            known_peers: Mutex::new(HashMap::new()),
+            extra_settings: Mutex::new(ExtraSettings::default()),
+            reassemblers: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[test]
+    fn reaction_toggle_adds_then_removes() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let message_id = Uuid::now_v7();
+        state
+            .store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: Uuid::now_v7().to_string(),
+                sender_id: "local-peer".to_string(),
+                kind: "text".to_string(),
+                body: "hi".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "sent".to_string(),
+            })
+            .unwrap();
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        let reactions = state.session.list_reactions_for(message_id).unwrap();
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0].emoji, "♥");
+        assert_eq!(reactions[0].peer_id, "local-peer");
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        assert_eq!(
+            state.session.list_reactions_for(message_id).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn chunked_media_receive_finalizes() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let data: Vec<u8> = (0..150_000)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let hash = yzchat_crypto::blake3_hex(&data);
+        let chunks = FileTransfer::chunk(&data);
+        let transfer_id = chunks[0].transfer_id;
+        let total = chunks[0].total;
+        let conversation_id = Uuid::now_v7();
+        let peer_secret = iroh::SecretKey::generate();
+        let peer = peer_secret.public();
+        // Chunks arrive out of order, before the header.
+        for chunk in chunks.into_iter().rev() {
+            assert!(!handle_chunk_frame(&state, &peer, chunk));
+        }
+        // Header arrives last: attach it to the buffered transfer.
+        {
+            let mut guard = state.reassemblers.lock().unwrap();
+            let entry = guard.get_mut(&transfer_id).unwrap();
+            entry.1 = Some(FileHeader {
+                kind: "file-header".to_string(),
+                transfer_id,
+                file_name: "test.bin".to_string(),
+                media_kind: "file".to_string(),
+                conversation_id: conversation_id.to_string(),
+                size_bytes: u64::try_from(data.len()).unwrap(),
+                total_chunks: total,
+                blake3_hex: hash.clone(),
+            });
+        }
+        assert!(try_finalize_transfer(&state, &peer, transfer_id));
+        let saved = std::fs::read(dir.path().join("downloads").join("test.bin")).unwrap();
+        assert_eq!(saved, data);
+        let messages = state
+            .store
+            .list_messages_for(&conversation_id.to_string())
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, "file");
+        assert_eq!(messages[0].sender_id, peer.to_string());
+        assert!(messages[0].media_id.is_some());
+        let media = state
+            .store
+            .list_media_for(&conversation_id.to_string())
+            .unwrap();
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].blake3_hex, hash);
+    }
+
+    #[test]
+    fn incoming_call_offer_is_answered() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_secret = iroh::SecretKey::generate();
+        let peer = peer_secret.public();
+        // Build a real offer from a separate initiator peer connection.
+        let offer = state
+            .runtime
+            .block_on(async {
+                let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+                add_audio_track(&pc).await.unwrap();
+                create_offer(&pc).await
+            })
+            .unwrap();
+        // The incoming offer is answered for real: a peer connection
+        // is created, an answer is generated and sent (the test
+        // node channel is dropped, so the send is a no-op), and the
+        // call state moves to Connecting.
+        let answered = state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Offer(offer),
+        ));
+        assert!(answered);
+        assert!(
+            state.peer_connection.lock().unwrap().is_some(),
+            "answering an offer must store a peer connection"
+        );
+        let call = state.call.lock().unwrap().clone().unwrap();
+        assert_eq!(call.peer_id, peer.to_string());
+        assert_eq!(call.state, CallState::Connecting);
+        // Hangup clears both the call and the peer connection.
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Hangup
+        )));
+        assert!(state.call.lock().unwrap().is_none());
+        assert!(state.peer_connection.lock().unwrap().is_none());
+    }
+}
