@@ -46,6 +46,21 @@ impl OfflineQueue {
         self.pending.pop_front()
     }
 
+    /// Remove a queued message by id (used after a store-based
+    /// flush re-sent it, so the in-memory queue does not send it
+    /// twice). Returns `true` when a message was removed.
+    pub fn remove(&mut self, message_id: Uuid) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|message| message.id != message_id);
+        self.pending.len() != before
+    }
+
+    /// All pending messages, in send order, without removing them.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<Message> {
+        self.pending.iter().cloned().collect()
+    }
+
     /// Re-queue a message that failed to send (at the front, so it is
     /// retried first).
     pub fn requeue_front(&mut self, message: Message) {

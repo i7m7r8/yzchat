@@ -48,6 +48,18 @@ pub fn envelope_aad(conversation_id: Uuid, sender: &str) -> Vec<u8> {
     aad
 }
 
+/// A reaction to a message, sent to the peer so reactions are
+/// shared, not local-only. Carried in [`Envelope::reaction`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReactionFrame {
+    /// Id of the message being reacted to.
+    pub message_id: Uuid,
+    /// The emoji reaction.
+    pub emoji: String,
+    /// `true` = add the reaction, `false` = remove it.
+    pub added: bool,
+}
+
 /// A wire envelope (before encryption).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope {
@@ -63,6 +75,10 @@ pub struct Envelope {
     pub receipt: Option<Receipt>,
     /// Typing indicator, if this envelope carries one.
     pub typing: Option<TypingIndicator>,
+    /// Reaction, if this envelope carries one. `#[serde(default)]`
+    /// so envelopes written before reactions existed still parse.
+    #[serde(default)]
+    pub reaction: Option<ReactionFrame>,
 }
 
 impl Envelope {
@@ -76,6 +92,7 @@ impl Envelope {
             message: Some(message),
             receipt: None,
             typing: None,
+            reaction: None,
         }
     }
 
@@ -89,6 +106,21 @@ impl Envelope {
             message: None,
             receipt: Some(receipt),
             typing: None,
+            reaction: None,
+        }
+    }
+
+    /// Create an envelope carrying a reaction to a message.
+    #[must_use]
+    pub fn for_reaction(sender: String, conversation_id: Uuid, reaction: ReactionFrame) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: Some(reaction),
         }
     }
 }
@@ -235,5 +267,40 @@ mod tests {
             envelope_aad(conv, "peer-b"),
             "different senders must give different AAD"
         );
+    }
+
+    #[test]
+    fn reaction_envelope_round_trip_and_old_envelopes_parse() {
+        let key = [9u8; 32];
+        let conversation_id = ConversationId::now_v7();
+        let message_id = Uuid::now_v7();
+        let envelope = Envelope::for_reaction(
+            "peer-a".into(),
+            conversation_id,
+            ReactionFrame {
+                message_id,
+                emoji: "❤️".to_string(),
+                added: true,
+            },
+        );
+        let ct = encrypt_envelope(&key, &envelope).unwrap();
+        let back = decrypt_envelope(&key, &ct).unwrap();
+        let reaction = back.reaction.unwrap();
+        assert_eq!(reaction.message_id, message_id);
+        assert_eq!(reaction.emoji, "❤️");
+        assert!(reaction.added);
+        assert!(back.message.is_none());
+        // Envelopes written before reactions existed (no
+        // `reaction` field) still parse, with `None`.
+        let old = serde_json::json!({
+            "version": 1,
+            "sender": "peer-a",
+            "conversation_id": conversation_id,
+            "message": null,
+            "receipt": null,
+            "typing": null,
+        });
+        let parsed: Envelope = serde_json::from_value(old).unwrap();
+        assert!(parsed.reaction.is_none());
     }
 }

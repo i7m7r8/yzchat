@@ -32,7 +32,7 @@ pub mod session;
 pub mod transfer;
 pub mod types;
 
-pub use envelope::{decrypt_envelope, encrypt_envelope, envelope_aad, Envelope};
+pub use envelope::{decrypt_envelope, encrypt_envelope, envelope_aad, Envelope, ReactionFrame};
 pub use group::GroupSession;
 pub use media::{
     decrypt_media_frame, derive_group_media_key, derive_media_key, encrypt_media_frame,

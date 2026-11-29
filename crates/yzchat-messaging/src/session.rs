@@ -40,7 +40,7 @@ use yzchat_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
 use yzchat_store::records::{ConversationRecord, MessageRecord, ReactionRecord};
 use yzchat_store::Store;
 
-use crate::envelope::{decrypt_envelope, Envelope};
+use crate::envelope::{decrypt_envelope, Envelope, ReactionFrame};
 use crate::group::GroupSession;
 use crate::queue::OfflineQueue;
 use crate::types::{Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt};
@@ -823,6 +823,44 @@ impl MessagingSession {
         Ok(())
     }
 
+    /// Re-send a message that was already persisted and queued
+    /// (same id, same body) over a live node, and mark it Sent.
+    /// This is the offline-queue flush path: the message is NOT
+    /// re-persisted as a new message, so no duplicate appears in
+    /// history. The caller drops the message from the in-memory
+    /// queue (see [`MessagingSession::drop_queued`]) on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails. The message stays Queued
+    /// in the store on failure, for the next flush.
+    pub async fn send_existing_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        message: &Message,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        self.mark_status(&message.id, DeliveryStatus::Sent)?;
+        Ok(())
+    }
+
+    /// Remote peer id of a conversation (the member that is not
+    /// the local peer). Public form of `remote_peer_of`, for the
+    /// app's queue flush, which resolves peers per conversation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the conversation is unknown or has
+    /// no remote peer.
+    pub fn peer_of_conversation(&self, conversation_id: Uuid) -> Result<String> {
+        self.remote_peer_of(conversation_id)
+    }
+
     /// Send a delivery/read receipt over a live node, encrypted
     /// under the peer's ratchet.
     ///
@@ -926,6 +964,15 @@ impl MessagingSession {
         }
         if let Some(receipt) = envelope.receipt {
             self.mark_status(&receipt.message_id, receipt.status)?;
+            return Ok(None);
+        }
+        if let Some(reaction) = envelope.reaction {
+            self.apply_remote_reaction(
+                &peer_id,
+                reaction.message_id,
+                &reaction.emoji,
+                reaction.added,
+            )?;
             return Ok(None);
         }
         let Some(message) = envelope.message else {
@@ -1050,6 +1097,76 @@ impl MessagingSession {
         Ok(())
     }
 
+    /// Apply a reaction that arrived from a peer: store it under
+    /// the peer's id (add) or remove the peer's reaction (remove).
+    /// This is what makes reactions shared instead of local-only:
+    /// the sender's `toggle_reaction` sends a `ReactionFrame`
+    /// (see [`MessagingSession::send_reaction_via_node`]) and the
+    /// receiver applies it here, from `handle_frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message is unknown or the store
+    /// fails.
+    pub fn apply_remote_reaction(
+        &self,
+        peer_id: &str,
+        message_id: Uuid,
+        emoji: &str,
+        added: bool,
+    ) -> Result<()> {
+        if self.store.get_message(&message_id.to_string())?.is_none() {
+            return Err(crate::MessagingError::Invalid(format!(
+                "unknown message {message_id}"
+            )));
+        }
+        if added {
+            self.store.put_reaction(&ReactionRecord {
+                message_id: message_id.to_string(),
+                peer_id: peer_id.to_string(),
+                emoji: emoji.to_string(),
+                created_millis: now_millis(),
+            })?;
+        } else {
+            self.store
+                .remove_reaction(&message_id.to_string(), peer_id, emoji)?;
+        }
+        Ok(())
+    }
+
+    /// Send a reaction to a peer over a live node, encrypted under
+    /// the peer's ratchet. The local store is updated by the
+    /// caller (`add_reaction` / `remove_reaction`); this only
+    /// carries the frame to the peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_reaction_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        message_id: Uuid,
+        emoji: &str,
+        added: bool,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope = Envelope::for_reaction(
+            self.local_peer_id.clone(),
+            conversation_id,
+            ReactionFrame {
+                message_id,
+                emoji: emoji.to_string(),
+                added,
+            },
+        );
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
     /// All reactions on a message, oldest first.
     ///
     /// # Errors
@@ -1062,6 +1179,23 @@ impl MessagingSession {
     /// Number of messages waiting in the offline queue.
     pub fn queued_count(&self) -> usize {
         self.queue.lock().map_or(0, |q| q.len())
+    }
+
+    /// Snapshot of the messages waiting in the offline queue, in
+    /// send order, without removing them. The app's flush sends
+    /// each one (see [`MessagingSession::send_existing_via_node`])
+    /// and drops it from the queue on success.
+    pub fn queued_messages(&self) -> Vec<Message> {
+        self.queue
+            .lock()
+            .map_or_else(|_| Vec::new(), |q| q.snapshot())
+    }
+
+    /// Drop one message from the in-memory offline queue by id
+    /// (after a store-based flush re-sent it). Returns `true`
+    /// when a message was removed.
+    pub fn drop_queued(&self, message_id: Uuid) -> bool {
+        self.queue.lock().is_ok_and(|mut q| q.remove(message_id))
     }
 
     /// List stored messages for a conversation.
@@ -1616,6 +1750,113 @@ mod tests {
         assert_eq!(reactions[0].emoji, "❤️");
         assert!(session.add_reaction(Uuid::now_v7(), "👍").is_err());
         cleanup(&path);
+    }
+
+    #[test]
+    fn remote_reaction_applies_under_peer_id() {
+        let (store, path) = temp_store("remote-reactions");
+        let session = MessagingSession::new("local-peer".into(), Arc::clone(&store));
+        let message_id = Uuid::now_v7();
+        store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: Uuid::now_v7().to_string(),
+                sender_id: "local-peer".into(),
+                kind: "text".into(),
+                body: "hello".into(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 1,
+                status: "sent".into(),
+            })
+            .unwrap();
+        // A reaction from a peer lands under the peer's id.
+        session
+            .apply_remote_reaction("remote-peer", message_id, "👍", true)
+            .unwrap();
+        let reactions = session.list_reactions_for(message_id).unwrap();
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0].peer_id, "remote-peer");
+        assert_eq!(reactions[0].emoji, "👍");
+        // Removal takes it back off.
+        session
+            .apply_remote_reaction("remote-peer", message_id, "👍", false)
+            .unwrap();
+        assert_eq!(session.list_reactions_for(message_id).unwrap().len(), 0);
+        // Unknown messages are rejected, never stored.
+        assert!(session
+            .apply_remote_reaction("remote-peer", Uuid::now_v7(), "👍", true)
+            .is_err());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn reaction_envelope_encrypts_under_ratchet() {
+        let (store_a, path_a) = temp_store("reaction-wire-a");
+        let (store_b, path_b) = temp_store("reaction-wire-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let message_id = Uuid::now_v7();
+        let envelope = Envelope::for_reaction(
+            "alice".to_string(),
+            conv.id,
+            ReactionFrame {
+                message_id,
+                emoji: "❤️".to_string(),
+                added: true,
+            },
+        );
+        let bytes = session_a
+            .encrypt_envelope_for_peer("bob", &envelope)
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+        let decoded: Envelope = serde_json::from_slice(&plain).unwrap();
+        let reaction = decoded.reaction.unwrap();
+        assert_eq!(reaction.message_id, message_id);
+        assert_eq!(reaction.emoji, "❤️");
+        assert!(reaction.added);
+        assert!(decoded.message.is_none());
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn queued_message_resends_with_the_same_id() {
+        let (store_a, path_a) = temp_store("flush-a");
+        let (store_b, path_b) = temp_store("flush-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let _bytes = session_a
+            .send_text(conv.id, "queued hello", &[0u8; 32])
+            .unwrap();
+        assert_eq!(session_a.queued_count(), 1);
+        // The flush takes the queued message as-is (same id) and
+        // re-encrypts it for the peer: no duplicate is created.
+        let queued = session_a.queued_messages();
+        assert_eq!(queued.len(), 1);
+        let message = queued.into_iter().next().unwrap();
+        assert_eq!(message.text_body(), Some("queued hello"));
+        let envelope = Envelope::for_message("alice".to_string(), message.clone());
+        let bytes = session_a
+            .encrypt_envelope_for_peer("bob", &envelope)
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+        let decoded: Envelope = serde_json::from_slice(&plain).unwrap();
+        let received = decoded.message.unwrap();
+        assert_eq!(received.id, message.id);
+        assert_eq!(received.text_body(), Some("queued hello"));
+        // Dropping it from the in-memory queue after the resend
+        // leaves the queue empty; dropping again is a no-op.
+        assert!(session_a.drop_queued(message.id));
+        assert_eq!(session_a.queued_count(), 0);
+        assert!(!session_a.drop_queued(message.id));
+        // The stored record is still Queued until the real
+        // transport marks it Sent (see `send_existing_via_node`).
+        assert_eq!(stored_status(&session_a, conv.id, message.id), "queued");
+        cleanup(&path_a);
+        cleanup(&path_b);
     }
 
     fn stored_status(session: &MessagingSession, conv: Uuid, id: Uuid) -> String {

@@ -127,6 +127,38 @@ impl Message {
             _ => None,
         }
     }
+
+    /// Rebuild a message from its stored record, for the
+    /// offline-queue flush: the message is re-sent with the same
+    /// id, so the peer sees one message, not a duplicate. Only
+    /// text messages rebuild exactly (media kinds carry metadata
+    /// the record does not store — mime type, duration — and media
+    /// sends go through the transfer path, not the queue), so
+    /// anything else returns `None` and the flush skips it.
+    #[must_use]
+    pub fn from_record(record: &yzchat_store::records::MessageRecord) -> Option<Self> {
+        if record.kind != "text" {
+            return None;
+        }
+        let id = Uuid::parse_str(&record.id).ok()?;
+        let conversation_id = Uuid::parse_str(&record.conversation_id).ok()?;
+        let reply_to = record
+            .reply_to
+            .as_ref()
+            .and_then(|reply| Uuid::parse_str(reply).ok());
+        Some(Self {
+            id,
+            conversation_id,
+            sender_id: record.sender_id.clone(),
+            kind: MessageKind::Text {
+                text: record.body.clone(),
+            },
+            reply_to,
+            reactions: Vec::new(),
+            sent_millis: record.sent_millis,
+            status: DeliveryStatus::Queued,
+        })
+    }
 }
 
 /// Kind of conversation.
@@ -193,4 +225,45 @@ pub struct TypingIndicator {
     pub peer_id: String,
     /// Whether the peer is currently typing.
     pub typing: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yzchat_store::records::MessageRecord;
+
+    fn text_record() -> MessageRecord {
+        MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            conversation_id: Uuid::now_v7().to_string(),
+            sender_id: "local-peer".to_string(),
+            kind: "text".to_string(),
+            body: "queued hello".to_string(),
+            reply_to: None,
+            media_id: None,
+            sent_millis: 1234,
+            status: "queued".to_string(),
+        }
+    }
+
+    #[test]
+    fn from_record_rebuilds_text_with_the_same_id() {
+        let record = text_record();
+        let message = Message::from_record(&record).unwrap();
+        assert_eq!(message.id.to_string(), record.id);
+        assert_eq!(message.conversation_id.to_string(), record.conversation_id);
+        assert_eq!(message.text_body(), Some("queued hello"));
+        assert_eq!(message.sent_millis, 1234);
+        assert_eq!(message.status, DeliveryStatus::Queued);
+    }
+
+    #[test]
+    fn from_record_rejects_non_text_and_bad_ids() {
+        let mut record = text_record();
+        record.kind = "image".to_string();
+        assert!(Message::from_record(&record).is_none());
+        let mut record = text_record();
+        record.id = "not-a-uuid".to_string();
+        assert!(Message::from_record(&record).is_none());
+    }
 }
