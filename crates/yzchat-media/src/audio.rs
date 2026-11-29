@@ -93,6 +93,95 @@ impl OpusAudio {
     }
 }
 
+/// Source of microphone PCM for a call: one 20 ms frame at a
+/// time. Implemented by [`AudioInput`] (cpal, desktop) and by the
+/// Android `AAudio` backend (`AndroidMic`, `android_audio.rs`).
+/// The call pipeline owns the source on its capture thread; it
+/// must be `Send` so it can move there.
+pub trait MicSource: Send {
+    /// Read one 20 ms frame of interleaved i16 PCM.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when there is no
+    /// input, the stream ends, or no samples arrive in time.
+    fn capture_frame(&mut self) -> Result<Vec<i16>>;
+    /// Samples in one `capture_frame` result.
+    fn frame_len(&self) -> usize;
+    /// Negotiated input sample rate in Hz.
+    fn input_sample_rate(&self) -> u32;
+    /// Negotiated input channel count.
+    fn input_channels(&self) -> u16;
+    /// Name of the input device, if any.
+    fn input_name(&self) -> Option<&str>;
+}
+
+/// Sink for speaker PCM for a call. Implemented by
+/// [`AudioOutput`] (cpal, desktop) and by the Android `AAudio`
+/// backend (`AndroidSpeaker`, `android_audio.rs`). `Send + Sync`
+/// so the pipeline can share it between the remote-audio task
+/// and the ringtone thread. Callers hand it 48 kHz stereo PCM
+/// unless they first read [`SpeakerSink::output_sample_rate`] /
+/// [`SpeakerSink::output_channels`] and resample to match.
+pub trait SpeakerSink: Send + Sync {
+    /// Queue interleaved i16 PCM for playback. Returns
+    /// immediately; the device drains the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when there is no
+    /// output stream.
+    fn play_pcm(&self, samples: &[i16]) -> Result<()>;
+    /// Name of the output device, if any.
+    fn output_name(&self) -> Option<&str>;
+    /// Negotiated output sample rate in Hz (48 kHz when the
+    /// backend does not negotiate one).
+    fn output_sample_rate(&self) -> u32 {
+        OPUS_SAMPLE_RATE
+    }
+    /// Negotiated output channel count (2 when the backend does
+    /// not negotiate one).
+    fn output_channels(&self) -> u16 {
+        2
+    }
+}
+
+/// Open the default microphone as a boxed [`MicSource`]: cpal on
+/// desktop, `AAudio` on Android.
+///
+/// # Errors
+///
+/// Returns `MediaError::AudioUnavailable` when no microphone
+/// exists or it cannot be opened.
+pub fn create_mic() -> Result<Box<dyn MicSource>> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(Box::new(crate::android_audio::AndroidMic::new()?))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Box::new(AudioInput::new()?))
+    }
+}
+
+/// Open the default speaker as a boxed [`SpeakerSink`]: cpal on
+/// desktop, `AAudio` on Android.
+///
+/// # Errors
+///
+/// Returns `MediaError::AudioUnavailable` when no speaker exists
+/// or it cannot be opened.
+pub fn create_speaker() -> Result<Box<dyn SpeakerSink>> {
+    #[cfg(target_os = "android")]
+    {
+        Ok(Box::new(crate::android_audio::AndroidSpeaker::new()?))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Box::new(AudioOutput::new()?))
+    }
+}
+
 /// Human-readable name of a cpal device, if the host reports one.
 fn device_name(device: &cpal::Device) -> Option<String> {
     device
@@ -291,25 +380,190 @@ fn open_output(
     Ok(stream)
 }
 
-/// Real audio device: default input + output streams via `cpal`.
+/// Microphone capture via `cpal`: the default input stream.
 ///
 /// The input callback pushes raw chunks into a channel;
 /// `capture_frame` assembles them into 20 ms frames at the
 /// negotiated sample rate (48 kHz when the device supports it).
-/// `play_pcm` queues decoded PCM for the output callback, which
-/// plays silence when the queue runs dry.
-///
-/// A device may have only an input or only an output: the missing
-/// side stays `None` and its methods return
-/// `MediaError::AudioUnavailable`. Construction fails only when
-/// neither default device exists or a present device cannot be
-/// opened.
-pub struct AudioDevice {
-    input_stream: Option<Stream>,
-    output_stream: Option<Stream>,
+pub struct AudioInput {
+    stream: Option<Stream>,
     capture_rx: mpsc::Receiver<Vec<i16>>,
     pending: VecDeque<i16>,
+    sample_rate: u32,
+    channels: u16,
+    name: Option<String>,
+}
+
+impl AudioInput {
+    /// Open the default input stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when no input
+    /// device exists or it cannot be opened, with the underlying
+    /// error text.
+    pub fn new() -> Result<Self> {
+        let host = cpal::default_host();
+        let Some(device) = host.default_input_device() else {
+            return Err(MediaError::AudioUnavailable(
+                "no default audio input device".to_string(),
+            ));
+        };
+        let name = device_name(&device);
+        let (capture_tx, capture_rx) = mpsc::channel();
+        let (stream, sample_rate, channels) = open_input(&device, capture_tx)?;
+        Ok(Self {
+            stream: Some(stream),
+            capture_rx,
+            pending: VecDeque::new(),
+            sample_rate,
+            channels,
+            name,
+        })
+    }
+
+    /// Whether an input stream is open.
+    #[must_use]
+    pub fn has_input(&self) -> bool {
+        self.stream.is_some()
+    }
+}
+
+impl MicSource for AudioInput {
+    fn capture_frame(&mut self) -> Result<Vec<i16>> {
+        if self.stream.is_none() {
+            return Err(MediaError::AudioUnavailable(
+                "no audio input device".to_string(),
+            ));
+        }
+        let want = self.frame_len();
+        while self.pending.len() < want {
+            match self.capture_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => self.pending.extend(chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(MediaError::AudioUnavailable(
+                        "timed out waiting for audio input".to_string(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(MediaError::AudioUnavailable(
+                        "audio input stream ended".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(self.pending.drain(..want).collect())
+    }
+
+    fn frame_len(&self) -> usize {
+        let per_channel = self.sample_rate / 1000 * AUDIO_FRAME_MILLIS;
+        usize::try_from(per_channel)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::from(self.channels))
+    }
+
+    fn input_sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn input_channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn input_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+/// Speaker playback via `cpal`: the default output stream.
+///
+/// `play_pcm` queues decoded PCM for the output callback, which
+/// plays silence when the queue runs dry.
+pub struct AudioOutput {
+    stream: Option<Stream>,
     playback: Arc<Mutex<VecDeque<i16>>>,
+    name: Option<String>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioOutput {
+    /// Open the default output stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MediaError::AudioUnavailable` when no output
+    /// device exists or it cannot be opened, with the underlying
+    /// error text.
+    pub fn new() -> Result<Self> {
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return Err(MediaError::AudioUnavailable(
+                "no default audio output device".to_string(),
+            ));
+        };
+        let name = device_name(&device);
+        let (config, _format) = pick_config(&device, false)?;
+        let playback = Arc::new(Mutex::new(VecDeque::new()));
+        let stream = open_output(&device, Arc::clone(&playback))?;
+        Ok(Self {
+            stream: Some(stream),
+            playback,
+            name,
+            sample_rate: config.sample_rate,
+            channels: config.channels,
+        })
+    }
+
+    /// Whether an output stream is open.
+    #[must_use]
+    pub fn has_output(&self) -> bool {
+        self.stream.is_some()
+    }
+}
+
+impl SpeakerSink for AudioOutput {
+    fn play_pcm(&self, samples: &[i16]) -> Result<()> {
+        if self.stream.is_none() {
+            return Err(MediaError::AudioUnavailable(
+                "no audio output device".to_string(),
+            ));
+        }
+        let mut queue = self.playback.lock().map_err(|_| {
+            MediaError::AudioUnavailable("playback queue lock poisoned".to_string())
+        })?;
+        queue.extend(samples.iter().copied());
+        Ok(())
+    }
+
+    fn output_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn output_sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn output_channels(&self) -> u16 {
+        self.channels
+    }
+}
+
+/// A split audio device: owned microphone half and speaker half,
+/// either of which may be absent.
+pub type SplitAudioDevice = (Option<Box<dyn MicSource>>, Option<Box<dyn SpeakerSink>>);
+
+/// Real audio device: default input + output streams.
+///
+/// On desktop this is `cpal` (`AudioInput` / `AudioOutput`); on
+/// Android it is `AAudio` (`android_audio.rs`). A device may have
+/// only an input or only an output: the missing side stays `None`
+/// and its methods return `MediaError::AudioUnavailable`.
+/// Construction fails only when neither default device exists or
+/// a present device cannot be opened.
+pub struct AudioDevice {
+    mic: Option<Box<dyn MicSource>>,
+    speaker: Option<Box<dyn SpeakerSink>>,
     input_sample_rate: u32,
     input_channels: u16,
     input_name: Option<String>,
@@ -325,39 +579,28 @@ impl AudioDevice {
     /// device exists or a present device cannot be opened, with
     /// the underlying error text.
     pub fn new() -> Result<Self> {
-        let host = cpal::default_host();
-        let input = host.default_input_device();
-        let output = host.default_output_device();
-        if input.is_none() && output.is_none() {
+        let mic = create_mic().ok();
+        let speaker = create_speaker().ok();
+        if mic.is_none() && speaker.is_none() {
             return Err(MediaError::AudioUnavailable(
                 "no default audio input or output device".to_string(),
             ));
         }
-        let (capture_tx, capture_rx) = mpsc::channel();
-        let playback = Arc::new(Mutex::new(VecDeque::new()));
-        let mut input_stream = None;
-        let mut input_sample_rate = OPUS_SAMPLE_RATE;
-        let mut input_channels = 1;
-        let mut input_name = None;
-        if let Some(device) = input {
-            input_name = device_name(&device);
-            let (stream, rate, channels) = open_input(&device, capture_tx)?;
-            input_stream = Some(stream);
-            input_sample_rate = rate;
-            input_channels = channels;
-        }
-        let mut output_stream = None;
-        let mut output_name = None;
-        if let Some(device) = output {
-            output_name = device_name(&device);
-            output_stream = Some(open_output(&device, Arc::clone(&playback))?);
-        }
+        let (input_sample_rate, input_channels, input_name) =
+            mic.as_ref().map_or((OPUS_SAMPLE_RATE, 1, None), |mic| {
+                (
+                    mic.input_sample_rate(),
+                    mic.input_channels(),
+                    mic.input_name().map(str::to_string),
+                )
+            });
+        let output_name = speaker
+            .as_ref()
+            .and_then(|speaker| speaker.output_name())
+            .map(str::to_string);
         Ok(Self {
-            input_stream,
-            output_stream,
-            capture_rx,
-            pending: VecDeque::new(),
-            playback,
+            mic,
+            speaker,
             input_sample_rate,
             input_channels,
             input_name,
@@ -365,16 +608,24 @@ impl AudioDevice {
         })
     }
 
+    /// Split the device into its owned microphone and speaker
+    /// halves, for call pipelines that run capture and playback
+    /// on different threads.
+    #[must_use]
+    pub fn split(self) -> SplitAudioDevice {
+        (self.mic, self.speaker)
+    }
+
     /// Whether an input stream is open.
     #[must_use]
     pub fn has_input(&self) -> bool {
-        self.input_stream.is_some()
+        self.mic.is_some()
     }
 
     /// Whether an output stream is open.
     #[must_use]
     pub fn has_output(&self) -> bool {
-        self.output_stream.is_some()
+        self.speaker.is_some()
     }
 
     /// Name of the default input device, if any.
@@ -419,28 +670,12 @@ impl AudioDevice {
     /// input stream, the stream ends, or no samples arrive within
     /// 200 ms.
     pub fn capture_frame(&mut self) -> Result<Vec<i16>> {
-        if self.input_stream.is_none() {
+        let Some(mic) = self.mic.as_mut() else {
             return Err(MediaError::AudioUnavailable(
                 "no audio input device".to_string(),
             ));
-        }
-        let want = self.frame_len();
-        while self.pending.len() < want {
-            match self.capture_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(chunk) => self.pending.extend(chunk),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err(MediaError::AudioUnavailable(
-                        "timed out waiting for audio input".to_string(),
-                    ));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(MediaError::AudioUnavailable(
-                        "audio input stream ended".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(self.pending.drain(..want).collect())
+        };
+        mic.capture_frame()
     }
 
     /// Queue interleaved i16 PCM for playback on the output
@@ -452,16 +687,12 @@ impl AudioDevice {
     /// Returns `MediaError::AudioUnavailable` when there is no
     /// output stream or the playback queue is unusable.
     pub fn play_pcm(&self, samples: &[i16]) -> Result<()> {
-        if self.output_stream.is_none() {
+        let Some(speaker) = self.speaker.as_ref() else {
             return Err(MediaError::AudioUnavailable(
                 "no audio output device".to_string(),
             ));
-        }
-        let mut queue = self.playback.lock().map_err(|_| {
-            MediaError::AudioUnavailable("playback queue lock poisoned".to_string())
-        })?;
-        queue.extend(samples.iter().copied());
-        Ok(())
+        };
+        speaker.play_pcm(samples)
     }
 }
 

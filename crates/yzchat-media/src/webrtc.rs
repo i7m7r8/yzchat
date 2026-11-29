@@ -1,20 +1,27 @@
 //! WebRTC calling via the `webrtc` crate (0.21).
 //!
 //! Signalling (offer / answer / ICE exchange) is carried over the
-//! P2P messaging layer — there is no call server. ICE uses no
-//! STUN/TURN server by default (direct connections only); a user
-//! may configure their own STUN/TURN server, but the app never
-//! contacts Google's or any other third-party STUN server on its
-//! own.
+//! P2P messaging layer — there is no call server. ICE uses the
+//! servers in [`IceConfig`]: by default the public Google STUN
+//! server `stun:stun.l.google.com:19302`, which only ever learns
+//! the peers' public addresses for NAT discovery — no media is
+//! relayed through it and no account or registration is involved.
+//! A TURN server is used only when the user configures one
+//! (URL + username + credential in the encrypted settings); with
+//! `relay_only` the connection is forced through that TURN relay.
+//! With no TURN configured, calls are direct + STUN only.
 //!
 //! `CallEventHandler` forwards every gathered ICE candidate over
 //! the signalling channel as `CallSignaling::IceCandidate`, and
-//! forwards remote-track RTP payloads to a `RemoteTrackSink`.
+//! forwards remote-track RTP payloads to a `RemoteTrackSink`. It
+//! also sets the shared connected flag when the peer connection
+//! (or its ICE transport) reaches Connected, so the app can move
+//! the call to `Connected` without polling SDP state.
 //! Media tracks are `TrackLocalStaticRTP` over Opus (audio) and
 //! VP8 (video), built from `MediaStreamTrack` as the 0.21 API
 //! requires.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use rtc::rtp_transceiver::rtp_sender::{
@@ -28,12 +35,108 @@ use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::media_stream::MediaStreamTrack;
 use webrtc::peer_connection::{
     crypto, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCIceCandidateInit, RTCPeerConnectionIceEvent, RTCSessionDescription,
-    SettingEngineBuilder,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
+    RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    RTCSessionDescription, SettingEngineBuilder,
 };
 use webrtc::runtime::TokioRuntime;
 
 use crate::{MediaError, Result};
+
+/// The public STUN server used by default for NAT discovery only.
+/// It learns the peers' public addresses while gathering
+/// candidates; no media is relayed through it, and it needs no
+/// account. The app never contacts any other third-party server
+/// for calls unless the user configures a TURN server.
+pub const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
+
+/// A user-configured TURN server (relay). All three fields come
+/// from the encrypted settings store; an empty URL means "no
+/// TURN configured" and is never sent anywhere.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnConfig {
+    /// TURN server URL, e.g. `turn:turn.example.com:3478`.
+    pub url: String,
+    /// TURN username.
+    pub username: String,
+    /// TURN credential (password).
+    pub credential: String,
+}
+
+impl TurnConfig {
+    /// Whether a TURN server is actually configured.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        !self.url.trim().is_empty()
+    }
+}
+
+/// ICE server configuration for one peer connection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IceConfig {
+    /// STUN server URLs used for NAT discovery. Empty means
+    /// "direct (host candidates) only".
+    pub stun_urls: Vec<String>,
+    /// Optional user-configured TURN relay.
+    pub turn: TurnConfig,
+    /// When `true` (and a TURN server is configured), only relay
+    /// candidates are used: the peers' local addresses never
+    /// appear in candidates. Ignored without a TURN server.
+    pub relay_only: bool,
+}
+
+impl Default for IceConfig {
+    fn default() -> Self {
+        Self {
+            stun_urls: vec![DEFAULT_STUN_URL.to_string()],
+            turn: TurnConfig::default(),
+            relay_only: false,
+        }
+    }
+}
+
+impl IceConfig {
+    /// ICE configuration with no servers at all: direct
+    /// host-candidate connections only, no third-party contact.
+    #[must_use]
+    pub fn direct_only() -> Self {
+        Self {
+            stun_urls: Vec::new(),
+            turn: TurnConfig::default(),
+            relay_only: false,
+        }
+    }
+
+    /// The `RTCIceServer` list for this configuration: the STUN
+    /// servers first, then the TURN server when configured.
+    #[must_use]
+    pub fn ice_servers(&self) -> Vec<RTCIceServer> {
+        let mut servers: Vec<RTCIceServer> = self
+            .stun_urls
+            .iter()
+            .filter(|url| !url.trim().is_empty())
+            .map(|url| RTCIceServer {
+                urls: vec![url.clone()],
+                ..Default::default()
+            })
+            .collect();
+        if self.turn.is_configured() {
+            servers.push(RTCIceServer {
+                urls: vec![self.turn.url.clone()],
+                username: self.turn.username.clone(),
+                credential: self.turn.credential.clone(),
+            });
+        }
+        servers
+    }
+
+    /// Whether relay-only mode applies: requested and a TURN
+    /// server is configured.
+    #[must_use]
+    pub fn use_relay_only(&self) -> bool {
+        self.relay_only && self.turn.is_configured()
+    }
+}
 
 /// An SDP offer / answer, as carried over P2P messaging.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,11 +230,15 @@ impl RemoteTrackSink {
 /// Every gathered ICE candidate is serialised to JSON and sent
 /// over the signalling channel as `CallSignaling::IceCandidate`.
 /// When a track sink is attached, every RTP packet on a remote
-/// track is forwarded to it as (kind, payload).
+/// track is forwarded to it as (kind, payload). When a connected
+/// flag is attached, it is set the moment the peer connection (or
+/// its ICE transport) reaches Connected, so the app can move the
+/// call to `Connected`.
 #[derive(Clone, Debug, Default)]
 pub struct CallEventHandler {
     signalling: Option<mpsc::Sender<CallSignaling>>,
     track_sink: Option<RemoteTrackSink>,
+    connected: Option<Arc<AtomicBool>>,
 }
 
 impl CallEventHandler {
@@ -142,6 +249,7 @@ impl CallEventHandler {
         Self {
             signalling,
             track_sink: None,
+            connected: None,
         }
     }
 
@@ -155,6 +263,29 @@ impl CallEventHandler {
         Self {
             signalling,
             track_sink: Some(track_sink),
+            connected: None,
+        }
+    }
+
+    /// Handler that also sets `connected` when the connection
+    /// reaches Connected (peer-connection or ICE state).
+    #[must_use]
+    pub fn with_connected_flag(
+        signalling: Option<mpsc::Sender<CallSignaling>>,
+        track_sink: Option<RemoteTrackSink>,
+        connected: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            signalling,
+            track_sink,
+            connected: Some(connected),
+        }
+    }
+
+    /// Mark the attached connected flag, if any.
+    fn mark_connected(&self) {
+        if let Some(connected) = self.connected.as_ref() {
+            connected.store(true, Ordering::Release);
         }
     }
 }
@@ -172,6 +303,21 @@ impl PeerConnectionEventHandler for CallEventHandler {
             return;
         };
         let _ = signalling.send(CallSignaling::IceCandidate(json)).await;
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        if matches!(
+            state,
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+        ) {
+            self.mark_connected();
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.mark_connected();
+        }
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
@@ -230,7 +376,8 @@ fn local_track(
     TrackLocalStaticRTP::new(track)
 }
 
-/// Create a WebRTC peer connection (direct only, no STUN/TURN).
+/// Create a WebRTC peer connection with the default ICE
+/// configuration (public STUN for NAT discovery, no TURN).
 /// `signalling` receives every gathered ICE candidate as
 /// `CallSignaling::IceCandidate`; pass `None` to gather without
 /// forwarding. Returns an `Arc<dyn PeerConnection>` so the initiator
@@ -259,17 +406,43 @@ pub async fn create_peer_connection_with_sink(
     signalling: Option<mpsc::Sender<CallSignaling>>,
     track_sink: Option<RemoteTrackSink>,
 ) -> Result<Arc<dyn PeerConnection>> {
+    create_peer_connection_configured(signalling, track_sink, None, &IceConfig::default()).await
+}
+
+/// Create a peer connection with explicit ICE servers and an
+/// optional connected flag (set when the connection reaches
+/// Connected). `ice` carries the STUN servers and the optional
+/// user-configured TURN relay; `relay_only` on the config forces
+/// relay candidates when a TURN server is configured.
+///
+/// # Errors
+///
+/// Returns an error if the operation fails.
+#[allow(clippy::large_futures)]
+pub async fn create_peer_connection_configured(
+    signalling: Option<mpsc::Sender<CallSignaling>>,
+    track_sink: Option<RemoteTrackSink>,
+    connected: Option<Arc<AtomicBool>>,
+    ice: &IceConfig,
+) -> Result<Arc<dyn PeerConnection>> {
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_default_codecs()
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
-    let config = RTCConfigurationBuilder::default().build();
+    let mut config_builder = RTCConfigurationBuilder::default().with_ice_servers(ice.ice_servers());
+    if ice.use_relay_only() {
+        config_builder = config_builder.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
+    }
+    let config = config_builder.build();
     let setting_engine = SettingEngineBuilder::default()
         .with_crypto_provider(Arc::new(crypto::providers::RingProvider::new()))
         .build();
-    let handler = match track_sink {
-        Some(sink) => CallEventHandler::with_track_sink(signalling, sink),
-        None => CallEventHandler::new(signalling),
+    let handler = match connected {
+        Some(flag) => CallEventHandler::with_connected_flag(signalling, track_sink, flag),
+        None => match track_sink {
+            Some(sink) => CallEventHandler::with_track_sink(signalling, sink),
+            None => CallEventHandler::new(signalling),
+        },
     };
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
@@ -579,6 +752,68 @@ mod tests {
             }
         }
         assert_eq!(applied, 1, "no ICE candidate gathered in 5s");
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[test]
+    fn ice_config_defaults_to_public_stun_only() {
+        let config = IceConfig::default();
+        assert_eq!(config.stun_urls, vec![DEFAULT_STUN_URL.to_string()]);
+        assert!(!config.turn.is_configured());
+        assert!(!config.use_relay_only());
+        let servers = config.ice_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].urls, vec![DEFAULT_STUN_URL.to_string()]);
+        assert_eq!(servers[0].username, "");
+    }
+
+    #[test]
+    fn ice_config_turn_and_relay_only() {
+        let mut config = IceConfig::direct_only();
+        assert_eq!(
+            config.ice_servers(),
+            [] as [webrtc::peer_connection::RTCIceServer; 0]
+        );
+        config.turn = TurnConfig {
+            url: "turn:turn.example.com:3478".to_string(),
+            username: "user".to_string(),
+            credential: "secret".to_string(),
+        };
+        assert!(config.turn.is_configured());
+        assert!(!config.use_relay_only());
+        config.relay_only = true;
+        assert!(config.use_relay_only());
+        let servers = config.ice_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[0].urls,
+            vec!["turn:turn.example.com:3478".to_string()]
+        );
+        assert_eq!(servers[0].username, "user");
+        assert_eq!(servers[0].credential, "secret");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn peer_connection_with_stun_config_still_exchanges_offers() {
+        // A STUN server that cannot be reached (no network in
+        // this sandbox) must not break offer/answer: host
+        // candidates are still gathered and the exchange works.
+        let ice = IceConfig::default();
+        let (initiator_tx, _initiator_rx) = mpsc::channel(64);
+        let (responder_tx, _responder_rx) = mpsc::channel(64);
+        let initiator = create_peer_connection_configured(Some(initiator_tx), None, None, &ice)
+            .await
+            .unwrap();
+        let responder = create_peer_connection_configured(Some(responder_tx), None, None, &ice)
+            .await
+            .unwrap();
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        let answer = create_answer(&responder, &offer).await.unwrap();
+        handle_answer(&initiator, &answer).await.unwrap();
+        assert!(initiator.remote_description().await.is_some());
         initiator.close().await.unwrap();
         responder.close().await.unwrap();
     }

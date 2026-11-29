@@ -120,6 +120,86 @@ impl VideoFrame {
     }
 }
 
+/// One YUV 4:2:0 plane: its bytes, its row stride in bytes, and
+/// its pixel stride (1 for the luma plane and for tightly-packed
+/// chroma planes, sometimes 2 when the U/V planes are
+/// interleaved).
+#[derive(Clone, Copy, Debug)]
+pub struct YuvPlane<'a> {
+    /// Plane bytes.
+    pub data: &'a [u8],
+    /// Row stride in bytes.
+    pub row_stride: usize,
+    /// Pixel stride in bytes.
+    pub pixel_stride: usize,
+}
+
+/// Convert YUV 4:2:0 planar data to RGBA8888 (BT.601 limited
+/// range, integer math), as produced by Camera2's `YUV_420_888`
+/// images and by `MediaProjection`'s `ImageReader`.
+///
+/// Returns `None` when a dimension is zero, a stride is zero,
+/// or a plane is too short for the pixels it is asked to provide.
+#[must_use]
+#[allow(clippy::many_single_char_names)]
+// Single letters are the standard YUV notation (`y`, `u`, `v`
+// planes; `c`, `d`, `e` chroma terms; `r`, `g`, `b` outputs);
+// longer names would make the BT.601 formula harder to read.
+pub fn yuv420_to_rgba(
+    y: YuvPlane<'_>,
+    u: YuvPlane<'_>,
+    v: YuvPlane<'_>,
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || y.row_stride == 0 || u.row_stride == 0 || v.row_stride == 0 {
+        return None;
+    }
+    let u_pixel_stride = u.pixel_stride.max(1);
+    let v_pixel_stride = v.pixel_stride.max(1);
+    let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; rgba_len];
+    for row in 0..height {
+        let uv_row = row / 2;
+        for col in 0..width {
+            let uv_col = col / 2;
+            let y = i32::from(
+                *y.data
+                    .get(row.saturating_mul(y.row_stride).saturating_add(col))?,
+            );
+            let u = i32::from(
+                *u.data.get(
+                    uv_row
+                        .saturating_mul(u.row_stride)
+                        .saturating_add(uv_col.saturating_mul(u_pixel_stride)),
+                )?,
+            );
+            let v = i32::from(
+                *v.data.get(
+                    uv_row
+                        .saturating_mul(v.row_stride)
+                        .saturating_add(uv_col.saturating_mul(v_pixel_stride)),
+                )?,
+            );
+            // BT.601 limited range, fixed point (x1024).
+            let c = y - 16;
+            let d = u - 128;
+            let e = v - 128;
+            let r = (1192 * c + 1634 * e) >> 10;
+            let g = (1192 * c - 401 * d - 833 * e) >> 10;
+            let b = (1192 * c + 2066 * d) >> 10;
+            let out = (row * width + col) * 4;
+            // The values are clamped to 0..=255 first, so the
+            // conversions below cannot fail.
+            rgba[out] = u8::try_from(r.clamp(0, 255)).unwrap_or(0);
+            rgba[out + 1] = u8::try_from(g.clamp(0, 255)).unwrap_or(0);
+            rgba[out + 2] = u8::try_from(b.clamp(0, 255)).unwrap_or(0);
+            rgba[out + 3] = 255;
+        }
+    }
+    Some(rgba)
+}
+
 /// Deterministic in-memory I420 frame source for tests.
 ///
 /// Each frame is a moving gradient: the luma plane varies with x,
@@ -246,5 +326,71 @@ mod tests {
         let frame = source.next_frame();
         assert_eq!(frame.data.len(), VideoFrame::i420_len(7, 5));
         assert_eq!(frame.data.len(), 7 * 5 + 4 * 3 * 2);
+    }
+
+    #[test]
+    fn yuv420_to_rgba_black_and_white() {
+        // BT.601 limited range: Y=16, U=V=128 is black; Y=235 is
+        // white. 2x2 frame, chroma planes 1x1.
+        let y = YuvPlane {
+            data: &[16; 4],
+            row_stride: 2,
+            pixel_stride: 1,
+        };
+        let u = YuvPlane {
+            data: &[128],
+            row_stride: 1,
+            pixel_stride: 1,
+        };
+        let v = YuvPlane {
+            data: &[128],
+            row_stride: 1,
+            pixel_stride: 1,
+        };
+        let black = yuv420_to_rgba(y, u, v, 2, 2).unwrap();
+        assert_eq!(
+            black,
+            vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        );
+        let y = YuvPlane {
+            data: &[235; 4],
+            row_stride: 2,
+            pixel_stride: 1,
+        };
+        let white = yuv420_to_rgba(y, u, v, 2, 2).unwrap();
+        // Y=235 is nominal white; the fixed-point BT.601 math
+        // lands on 254 (1192 * 219 >> 10), not 255.
+        assert_eq!(
+            white,
+            vec![254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255]
+        );
+        // Strides larger than the width are honoured (padding
+        // bytes are skipped, not read as pixels).
+        let y = YuvPlane {
+            data: &[16, 16, 0, 0, 16, 16, 0, 0],
+            row_stride: 4,
+            pixel_stride: 1,
+        };
+        let u = YuvPlane {
+            data: &[128, 0],
+            row_stride: 2,
+            pixel_stride: 1,
+        };
+        let v = YuvPlane {
+            data: &[128, 0],
+            row_stride: 2,
+            pixel_stride: 1,
+        };
+        let padded = yuv420_to_rgba(y, u, v, 2, 2).unwrap();
+        assert_eq!(padded, black);
+        // Short planes and zero dimensions are rejected, never
+        // read out of bounds.
+        let y = YuvPlane {
+            data: &[16; 2],
+            row_stride: 2,
+            pixel_stride: 1,
+        };
+        assert!(yuv420_to_rgba(y, u, v, 2, 2).is_none());
+        assert!(yuv420_to_rgba(y, u, v, 0, 2).is_none());
     }
 }

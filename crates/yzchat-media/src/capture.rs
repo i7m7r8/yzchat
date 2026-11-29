@@ -3,12 +3,19 @@
 //! Real backends behind the `VideoCapture` / `ScreenCapture` traits:
 //!
 //! - Camera: `NokhwaCamera` via the `nokhwa` crate (V4L2 on Linux,
-//!   `AVFoundation` on macOS, `MediaFoundation` on Windows). Frames are
-//!   decoded from the camera's native format to RGBA8888, and the
-//!   returned `VideoFrame` records `format = "RGBA"`.
-//! - Screen: `XcapScreen` via the `xcap` crate. Frames are the
-//!   monitor image's RGBA bytes, with width/height taken from the
-//!   image, and `format = "RGBA"`.
+//!   `AVFoundation` on macOS, `MediaFoundation` on Windows).
+//!   On Android, `AndroidCamera` via the native Camera2 NDK API
+//!   (`android_camera.rs`): `nokhwa` ships no Android bindings
+//!   and the `ndk` crate has no camera module, so the NDK
+//!   `ACameraManager` / `AImageReader` FFI is used directly.
+//!   Frames are decoded from the camera's native format to
+//!   RGBA8888, and the returned `VideoFrame` records
+//!   `format = "RGBA"`.
+//! - Screen: `XcapScreen` via the `xcap` crate on desktop.
+//!   On Android, screen capture is `MediaProjection`, which needs a
+//!   Java activity for the user-consent intent: the Rust side is
+//!   `ChannelScreenCapture` below, fed with frames by the
+//!   `MediaProjection` bridge in `yzchat-app` (`android.rs`).
 //!
 //! When no camera or monitor exists, construction / start return
 //! `CaptureError::Unavailable` carrying the underlying library's
@@ -16,9 +23,13 @@
 //! receiving a fake frame.
 
 use std::fmt::Debug;
+use std::sync::mpsc;
 
+#[cfg(not(target_os = "android"))]
 use nokhwa::pixel_format::{FormatDecoder, RgbAFormat};
+#[cfg(not(target_os = "android"))]
 use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, RequestedFormat, RequestedFormatType};
+#[cfg(not(target_os = "android"))]
 use nokhwa::{query, Camera};
 
 use crate::video::VideoFrame;
@@ -72,6 +83,38 @@ pub trait ScreenCapture: Send {
     fn stop(&mut self);
 }
 
+/// Adapts a [`ScreenCapture`] to the [`VideoCapture`] interface.
+/// Screen capture has no size to negotiate: `start` ignores
+/// width/height and forwards only the fps. Used by the media
+/// pipeline so one video loop can switch between camera and
+/// screen sharing.
+pub struct ScreenCaptureAdapter {
+    inner: Box<dyn ScreenCapture>,
+}
+
+impl ScreenCaptureAdapter {
+    /// Wrap a screen capturer.
+    #[must_use]
+    pub fn new(inner: Box<dyn ScreenCapture>) -> Self {
+        Self { inner }
+    }
+}
+
+impl VideoCapture for ScreenCaptureAdapter {
+    fn start(&mut self, _width: u32, _height: u32, fps: u32) -> Result<(), CaptureError> {
+        self.inner.start(fps)
+    }
+
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError> {
+        self.inner.next_frame()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop();
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 /// Pick the supported camera format closest to the requested one.
 ///
 /// Scores by resolution distance first (weighted), then frame-rate
@@ -103,6 +146,7 @@ fn closest_format(
     best.map(|(_, format)| format)
 }
 
+#[cfg(not(target_os = "android"))]
 /// Real camera capture via `nokhwa`.
 ///
 /// Frames are RGBA8888 bytes decoded from whatever native format
@@ -127,6 +171,7 @@ impl Debug for NokhwaCamera {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl NokhwaCamera {
     /// Open the camera at `index`.
     ///
@@ -173,6 +218,7 @@ impl NokhwaCamera {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl VideoCapture for NokhwaCamera {
     fn start(&mut self, width: u32, height: u32, fps: u32) -> Result<(), CaptureError> {
         let camera = self
@@ -269,6 +315,7 @@ impl Debug for XcapScreen {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 /// Select the id of the primary monitor, falling back to the first
 /// monitor listed.
 fn select_primary_monitor_id() -> Result<u32, CaptureError> {
@@ -288,6 +335,7 @@ fn select_primary_monitor_id() -> Result<u32, CaptureError> {
         .map_err(|e| CaptureError::Unavailable(e.to_string()))
 }
 
+#[cfg(not(target_os = "android"))]
 /// Re-resolve the live `xcap::Monitor` for a stored monitor id.
 /// Monitors can be unplugged between frames, so a stored id may
 /// stop resolving; that is reported as a device error, never faked.
@@ -299,6 +347,7 @@ fn resolve_monitor(monitor_id: u32) -> Result<xcap::Monitor, CaptureError> {
         .ok_or_else(|| CaptureError::Device(format!("monitor {monitor_id} is no longer available")))
 }
 
+#[cfg(not(target_os = "android"))]
 impl XcapScreen {
     /// Create a screen capturer bound to the primary monitor.
     ///
@@ -321,6 +370,7 @@ impl XcapScreen {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl ScreenCapture for XcapScreen {
     fn start(&mut self, fps: u32) -> Result<(), CaptureError> {
         self.monitor_id =
@@ -362,8 +412,21 @@ impl ScreenCapture for XcapScreen {
 ///
 /// Returns `CaptureError::Unavailable` when no camera exists at
 /// that index.
+#[cfg(not(target_os = "android"))]
 pub fn create_camera(index: u32) -> Result<Box<dyn VideoCapture>, CaptureError> {
     Ok(Box::new(NokhwaCamera::new(index)?))
+}
+
+/// Open the camera at `index` as a boxed `VideoCapture`, via the
+/// native Camera2 NDK API (`android_camera.rs`).
+///
+/// # Errors
+///
+/// Returns `CaptureError::Unavailable` when no camera exists at
+/// that index.
+#[cfg(target_os = "android")]
+pub fn create_camera(index: u32) -> Result<Box<dyn VideoCapture>, CaptureError> {
+    Ok(Box::new(crate::android_camera::AndroidCamera::new(index)?))
 }
 
 /// Open the primary monitor as a boxed `ScreenCapture`.
@@ -372,13 +435,86 @@ pub fn create_camera(index: u32) -> Result<Box<dyn VideoCapture>, CaptureError> 
 ///
 /// Returns `CaptureError::Unavailable` when no monitor is
 /// available.
+#[cfg(not(target_os = "android"))]
 pub fn create_screen_capture() -> Result<Box<dyn ScreenCapture>, CaptureError> {
     Ok(Box::new(XcapScreen::new()?))
+}
+
+/// Open screen capture on Android: not possible from this crate
+/// alone, because MediaProjection needs a Java activity for the
+/// user-consent intent. Use the MediaProjection bridge in
+/// `yzchat-app` (`android::start_android_screen_capture`), which
+/// returns a frame channel for [`ChannelScreenCapture`].
+///
+/// # Errors
+///
+/// Always returns `CaptureError::Unavailable` on Android.
+#[cfg(target_os = "android")]
+pub fn create_screen_capture() -> Result<Box<dyn ScreenCapture>, CaptureError> {
+    Err(CaptureError::Unavailable(
+        "Android screen capture needs the MediaProjection bridge in yzchat-app (android::start_android_screen_capture); it cannot start from the media crate alone"
+            .to_string(),
+    ))
+}
+
+/// Screen capture fed by a channel of frames, for sources that
+/// deliver frames from outside this crate: the Android
+/// `MediaProjection` bridge (`yzchat-app`'s `android.rs`) pushes
+/// decoded RGBA frames into the channel, and this struct is the
+/// `ScreenCapture` the call pipeline reads. A closed channel is
+/// a device error, never a fake frame.
+pub struct ChannelScreenCapture {
+    receiver: mpsc::Receiver<VideoFrame>,
+    started: bool,
+}
+
+impl Debug for ChannelScreenCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelScreenCapture")
+            .field("started", &self.started)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChannelScreenCapture {
+    /// Create a screen capturer reading frames from `receiver`.
+    #[must_use]
+    pub fn new(receiver: mpsc::Receiver<VideoFrame>) -> Self {
+        Self {
+            receiver,
+            started: false,
+        }
+    }
+}
+
+impl ScreenCapture for ChannelScreenCapture {
+    fn start(&mut self, _fps: u32) -> Result<(), CaptureError> {
+        self.started = true;
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<Option<VideoFrame>, CaptureError> {
+        if !self.started {
+            return Ok(None);
+        }
+        match self.receiver.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(CaptureError::Device(
+                "screen capture frame channel closed".to_string(),
+            )),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.started = false;
+    }
 }
 
 /// Names of the cameras the system reports, in index order.
 /// Empty when there are none; enumeration never fails.
 #[must_use]
+#[cfg(not(target_os = "android"))]
 pub fn list_cameras() -> Vec<String> {
     let Ok(devices) = query(ApiBackend::Auto) else {
         return Vec::new();
@@ -392,9 +528,19 @@ pub fn list_cameras() -> Vec<String> {
         .collect()
 }
 
+/// Names of the cameras the device reports, in index order (see
+/// [`crate::android_camera::android_list_cameras`]). Empty when
+/// there are none; enumeration never fails.
+#[must_use]
+#[cfg(target_os = "android")]
+pub fn list_cameras() -> Vec<String> {
+    crate::android_camera::android_list_cameras()
+}
+
 /// Names of the monitors the system reports. Empty when there are
 /// none; enumeration never fails.
 #[must_use]
+#[cfg(not(target_os = "android"))]
 pub fn list_screens() -> Vec<String> {
     let Ok(monitors) = xcap::Monitor::all() else {
         return Vec::new();
@@ -408,6 +554,14 @@ pub fn list_screens() -> Vec<String> {
                 .unwrap_or_else(|_| "monitor".to_string())
         })
         .collect()
+}
+
+/// Android has no desktop monitors to list: screen sharing is
+/// MediaProjection, not a monitor capture. Always empty.
+#[must_use]
+#[cfg(target_os = "android")]
+pub fn list_screens() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]

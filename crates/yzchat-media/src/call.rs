@@ -41,6 +41,12 @@ pub enum CallState {
     Failed,
 }
 
+/// How long a call may stay Ringing (no answer) or Connecting
+/// (ICE never completing) before the app must fail it instead of
+/// showing "Ringing" forever: 45 seconds. The node task polls
+/// [`CallSession::is_ring_expired`] and fails the call past this.
+pub const RING_TIMEOUT_MILLIS: u64 = 45_000;
+
 /// A call session.
 #[derive(Clone, Debug)]
 pub struct CallSession {
@@ -129,6 +135,36 @@ impl CallSession {
         Ok(())
     }
 
+    /// Transition to Failed, from Ringing or Connecting. Used by
+    /// the ring/ICE timeout: a call that never answers or never
+    /// connects must show an error, not "Ringing" forever. Returns
+    /// `false` (and changes nothing) when already terminal or
+    /// Connected.
+    pub fn fail(&mut self) -> bool {
+        if matches!(self.state, CallState::Ringing | CallState::Connecting) {
+            self.state = CallState::Failed;
+            self.screen_sharing = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Milliseconds since this call started ringing.
+    #[must_use]
+    pub fn ring_elapsed_millis(&self) -> u64 {
+        now_millis().saturating_sub(self.started_millis)
+    }
+
+    /// Whether this call has been Ringing or Connecting longer
+    /// than [`RING_TIMEOUT_MILLIS`]. Terminal and Connected calls
+    /// never expire.
+    #[must_use]
+    pub fn is_ring_expired(&self) -> bool {
+        matches!(self.state, CallState::Ringing | CallState::Connecting)
+            && self.ring_elapsed_millis() > RING_TIMEOUT_MILLIS
+    }
+
     /// End the call (valid from any non-terminal state).
     pub fn end(&mut self) {
         if self.state != CallState::Ended && self.state != CallState::Failed {
@@ -193,5 +229,33 @@ mod tests {
     fn audio_call_cannot_screen_share() {
         let mut call = CallSession::outgoing("peer".into(), MediaKind::Audio);
         assert!(call.toggle_screen_share().is_err());
+    }
+
+    #[test]
+    fn ring_timeout_fails_ringing_and_connecting_only() {
+        let mut call = CallSession::outgoing("peer".into(), MediaKind::Video);
+        call.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS + 1);
+        assert!(call.is_ring_expired());
+        assert!(call.fail());
+        assert_eq!(call.state, CallState::Failed);
+        assert!(!call.is_ring_expired());
+        assert!(!call.fail());
+
+        let mut fresh = CallSession::outgoing("peer".into(), MediaKind::Video);
+        assert!(!fresh.is_ring_expired());
+        assert_eq!(fresh.ring_elapsed_millis(), fresh.ring_elapsed_millis());
+        fresh.connect().unwrap();
+        fresh.started_millis = now_millis().saturating_sub(RING_TIMEOUT_MILLIS + 1);
+        assert!(fresh.is_ring_expired());
+        assert!(fresh.fail());
+        assert_eq!(fresh.state, CallState::Failed);
+
+        let mut connected = CallSession::outgoing("peer".into(), MediaKind::Video);
+        connected.connect().unwrap();
+        connected.mark_connected().unwrap();
+        connected.started_millis = 0;
+        assert!(!connected.is_ring_expired());
+        assert!(!connected.fail());
+        assert_eq!(connected.state, CallState::Connected);
     }
 }
