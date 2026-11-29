@@ -64,9 +64,8 @@
 //! list in `android:configChanges`). The manifest lists the changes the
 //! app handles itself, which avoids re-creation in practice, and the
 //! Slint backend install tolerates a second call. A second full run of
-//! the app body is a lifecycle hazard the app layer must guard when the
-//! entry point is refactored into a shared `run_app()` function; this
-//! module does not pretend to solve it.
+//! the shared `run_app()` entry point is a lifecycle hazard the app
+//! layer must guard; this module does not pretend to solve it.
 
 use std::path::{Path, PathBuf};
 
@@ -407,7 +406,7 @@ pub fn android_main(app: slint::android::AndroidApp) {
             missing.join(", ")
         );
     }
-    if let Err(error) = crate::main() {
+    if let Err(error) = crate::run_app() {
         eprintln!("yzchat: app exited with error: {error:#}");
     }
 }
