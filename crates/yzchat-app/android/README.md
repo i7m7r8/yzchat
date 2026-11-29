@@ -132,6 +132,16 @@ camera or microphone, and calls check the runtime grants first.
   desktop, which does not exist on a device. Until the app layer uses
   `android::read_asset`, the sticker/GIF pickers will list nothing on
   Android even though the files ship in the APK.
+- **File picker.** Attaching files and backup export/import use the
+  real system picker via `robius-file-picker`: the document picker
+  (`ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`) on Android 8/9,
+  and the system Photo Picker / MediaStore Downloads save on Android
+  10+. Picked files arrive as `content://` URIs and are staged into
+  a temp copy in the app cache dir, which is deleted once the send
+  or import has read it — so a sent attachment's stored `local_path`
+  points at a temp copy that no longer exists afterwards. A native
+  Android picker is proven only by running the APK on a device; it
+  has not been exercised here.
 - **Passphrase entry.** On Android there is no terminal, so the
   stdin passphrase prompt in `main.rs` never fires; first run without
   `YZCHAT_PASSPHRASE` takes the generated-key path above. Setting a

@@ -41,7 +41,14 @@ argon2 = "0.6"
 keyring = "4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rfd = "0.18"
+# Native file pickers on every platform, via robius-file-picker 0.3.1:
+# desktop is a thin wrapper around rfd, Android uses the system
+# document picker (ACTION_OPEN_DOCUMENT / ACTION_CREATE_DOCUMENT)
+# with a bundled Java helper, min API 26 — our minSdk. rfd on its
+# own has no Android backend (run #109: `FileDialog:
+# AsyncFilePickerDialogImpl` not satisfied), so the app must not
+# depend on it directly; robius gates rfd to desktop internally.
+robius-file-picker = "0.3.1"
 
 [build-dependencies]
 slint-build = "1.19"

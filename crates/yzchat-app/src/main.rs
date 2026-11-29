@@ -598,21 +598,23 @@ pub struct BackupSummary {
     pub messages: usize,
 }
 
-/// Export identity + settings + all records to an encrypted file.
-/// The file is `salt (16 bytes) || ChaCha20-Poly1305 ciphertext`,
-/// with the key derived from the passphrase with Argon2id.
+/// Build the encrypted backup bytes: `salt (16 bytes) ||
+/// ChaCha20-Poly1305 ciphertext`, with the key derived from the
+/// passphrase with Argon2id. Shared by [`export_backup`] (which
+/// writes the bytes to a file) and the backup-export UI, which hands
+/// the bytes to the native save picker (`save_data`) instead, so the
+/// user chooses the destination in the system picker on every
+/// platform, including Android.
 ///
 /// # Errors
 ///
-/// Returns an error if the store cannot be read or the file cannot
-/// be written.
-pub fn export_backup(
+/// Returns an error if the store cannot be read or encryption fails.
+pub fn export_backup_bytes(
     store: &Store,
     identity: &PersistedIdentity,
     extra: &ExtraSettings,
-    path: &Path,
     passphrase: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<u8>> {
     let payload = BackupPayload {
         version: BACKUP_VERSION,
         identity: identity.to_hex(),
@@ -630,13 +632,32 @@ pub fn export_backup(
         .map_err(|e| anyhow::anyhow!("backup encryption failed: {e}"))?;
     let mut out = salt.to_vec();
     out.extend_from_slice(&ciphertext);
-    std::fs::write(path, out)?;
     info!(
         "backup exported: {} contacts, {} conversations, {} messages",
         payload.contacts.len(),
         payload.conversations.len(),
         payload.messages.len()
     );
+    Ok(out)
+}
+
+/// Export identity + settings + all records to an encrypted file.
+/// The file is `salt (16 bytes) || ChaCha20-Poly1305 ciphertext`,
+/// with the key derived from the passphrase with Argon2id.
+///
+/// # Errors
+///
+/// Returns an error if the store cannot be read or the file cannot
+/// be written.
+pub fn export_backup(
+    store: &Store,
+    identity: &PersistedIdentity,
+    extra: &ExtraSettings,
+    path: &Path,
+    passphrase: &str,
+) -> anyhow::Result<()> {
+    let bytes = export_backup_bytes(store, identity, extra, passphrase)?;
+    std::fs::write(path, bytes)?;
     Ok(())
 }
 
@@ -3600,17 +3621,112 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Open a file dialog and send the chosen file as a media message.
-fn pick_and_send(weak: &Weak<AppWindow>, state: &AppState, force_kind: Option<&str>) {
-    let mut dialog = rfd::FileDialog::new();
+/// Bridge a callback-based robius picker call into a blocking one.
+///
+/// The picker dialog runs on its own thread (desktop) or activity
+/// (Android) and its completion callback arrives on a background
+/// thread, so blocking the caller here cannot deadlock the dialog:
+/// on Android the result is delivered by the JVM main thread, which
+/// is not the Slint UI thread. Returns the callback's value, or an
+/// error when the picker could not be opened (e.g. another picker
+/// is already open) or closed without answering.
+fn run_picker_blocking<T: Send + 'static>(
+    launch: impl FnOnce(std::sync::mpsc::Sender<anyhow::Result<T>>) -> robius_file_picker::Result<()>,
+) -> anyhow::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    launch(tx).map_err(|e| anyhow::anyhow!("could not open the file picker: {e}"))?;
+    rx.recv()
+        .map_err(|_| anyhow::anyhow!("the file picker closed without answering"))?
+}
+
+/// Map a picker completion to a local file: `Ok(None)` when the user
+/// cancelled, `Err` when the picker failed, and otherwise the picked
+/// file resolved to a real filesystem path. On Android the picked
+/// file is a `content://` URI, so this streams it into a temp file
+/// in the app's cache dir; the returned `LocalFile` owns that temp
+/// copy and deletes it on drop, so callers must keep it alive until
+/// they have read the bytes. On desktop the path is the real file
+/// and nothing is copied.
+fn local_file_from_picked(
+    result: robius_file_picker::Result<Option<robius_file_picker::PickedFile>>,
+) -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    match result {
+        Ok(Some(picked)) => picked
+            .into_local_file()
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("could not read the picked file: {e}")),
+        Ok(None) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("file picker failed: {e}")),
+    }
+}
+
+/// Open the native file picker to choose one file to send, honouring
+/// the audio filter for voice messages. Desktop shows the native
+/// file dialog; Android shows the system document picker. Returns
+/// `Ok(None)` when the user cancels.
+fn pick_file_to_send(
+    force_kind: Option<&str>,
+) -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    let mut dialog = robius_file_picker::FileDialog::new();
     if force_kind == Some("voice") {
         dialog = dialog.add_filter("Audio", &["opus", "ogg", "wav", "mp3", "flac", "m4a"]);
     }
-    let Some(path) = dialog.pick_file() else {
+    run_picker_blocking(|tx| {
+        dialog.pick_file(move |result| {
+            let _ = tx.send(local_file_from_picked(result));
+        })
+    })
+}
+
+/// Open the native file picker to choose a backup file to import.
+/// Returns `Ok(None)` when the user cancels; see
+/// `local_file_from_picked` for what the returned file is.
+fn pick_backup_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    run_picker_blocking(|tx| {
+        robius_file_picker::FileDialog::new().pick_file(move |result| {
+            let _ = tx.send(local_file_from_picked(result));
+        })
+    })
+}
+
+/// Save backup bytes with the native save picker, suggesting the
+/// default file name. Desktop shows the native save dialog; Android
+/// 10+ saves straight to Downloads via `MediaStore`, Android 8/9
+/// shows the document picker. Returns `Ok(true)` when the bytes
+/// were saved and `Ok(false)` when the user cancelled.
+fn save_backup_bytes(bytes: Vec<u8>) -> anyhow::Result<bool> {
+    run_picker_blocking(|tx| {
+        robius_file_picker::FileDialog::new()
+            .set_file_name("yzchat-backup.yzbak")
+            .save_data(bytes, move |result| {
+                let saved = match result {
+                    Ok(Some(_file)) => Ok(true),
+                    Ok(None) => Ok(false),
+                    Err(e) => Err(anyhow::anyhow!("could not save the backup: {e}")),
+                };
+                let _ = tx.send(saved);
+            })
+    })
+}
+
+/// Open a file dialog and send the chosen file as a media message.
+fn pick_and_send(weak: &Weak<AppWindow>, state: &AppState, force_kind: Option<&str>) {
+    let local = match pick_file_to_send(force_kind) {
+        Ok(local) => local,
+        Err(e) => {
+            show_error(weak, &e.to_string());
+            return;
+        }
+    };
+    let Some(local) = local else {
         return;
     };
-    let kind = force_kind.unwrap_or_else(|| kind_for_path(&path));
-    match send_media_message(state, &path, kind) {
+    // `local` stays alive until `send_media_message` has read the
+    // bytes; on Android that is when the staged temp copy is
+    // deleted.
+    let path = local.path();
+    let kind = force_kind.unwrap_or_else(|| kind_for_path(path));
+    match send_media_message(state, path, kind) {
         Ok(()) => {
             clear_error(weak);
             if let Some(app) = weak.upgrade() {
@@ -3874,30 +3990,34 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "enter a backup passphrase first");
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("yzchat-backup.yzbak")
-            .save_file()
-        else {
-            return;
-        };
         let extra = state_clone
             .extra_settings
             .lock()
             .ok()
             .map_or(ExtraSettings::default(), |guard| guard.clone());
-        match export_backup(
+        // Build the encrypted bytes first: the native save picker
+        // (`save_data`) takes bytes and writes them to the location
+        // the user picks, so there is no path to hand it beforehand.
+        let bytes = match export_backup_bytes(
             &state_clone.store,
             &state_clone.identity,
             &extra,
-            &path,
             &passphrase,
         ) {
-            Ok(()) => {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                show_error(&weak, &e.to_string());
+                return;
+            }
+        };
+        match save_backup_bytes(bytes) {
+            Ok(true) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     app.set_status_text(SharedString::from("Backup exported."));
                 }
             }
+            Ok(false) => {}
             Err(e) => show_error(&weak, &e.to_string()),
         }
     });
@@ -3913,10 +4033,20 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "enter the backup passphrase first");
             return;
         }
-        let Some(path) = rfd::FileDialog::new().pick_file() else {
+        let local = match pick_backup_file() {
+            Ok(local) => local,
+            Err(e) => {
+                show_error(&weak, &e.to_string());
+                return;
+            }
+        };
+        let Some(local) = local else {
             return;
         };
-        match import_backup(&state_clone.store, &path, &passphrase) {
+        // `local` stays alive until `import_backup` has read the
+        // bytes; on Android that is when the staged temp copy is
+        // deleted.
+        match import_backup(&state_clone.store, local.path(), &passphrase) {
             Ok(summary) => {
                 let saved = save_identity(
                     &state_clone.data_dir,
