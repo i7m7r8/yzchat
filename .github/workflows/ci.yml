@@ -170,28 +170,53 @@ jobs:
       # platform to the app's minSdk (26).
       - name: Build the Android shared library
         run: cargo ndk --platform 26 -t aarch64-linux-android build -p yzchat-app --lib
-      # The Slint Android renderer is Skia (C++): libyzchat.so links
-      # the NDK's shared C++ runtime — the `cc` crate links `c++_shared`
-      # by default on Android — and libc++ is not a system library, so
-      # the NDK's copy must ship inside the APK. Run #132's APK had no
-      # libc++_shared.so, so on the user's Android 16 device the loader
-      # fell back to the platform copy, which lacks
-      # `std::__ndk1::__hash_memory`, and the app died at load
-      # (`UnsatisfiedLinkError: dlopen failed: cannot locate symbol
-      # "_ZNSt6__ndk113__hash_memoryEPKvm"`). cargo-apk2 copies
-      # `runtime_libs/<abi>/*.so` into `lib/<abi>/`; stage the exact
-      # NDK 27.2 copy the library was linked against. The readelf check
-      # is decisive: if NDK 27.2's libc++ did not export that symbol,
-      # the staged copy could not fix the crash, so fail here with a
-      # clear message instead of shipping a still-crashing APK.
+      # The Slint Android renderer is Skia (C++), and skia-bindings
+      # 0.157.0 defaults to a prebuilt Skia binary compiled with AOSP
+      # clang 21 against 2026-era libc++ headers, in which `std::hash`
+      # calls the external function `std::__ndk1::__hash_memory`.
+      # NDK 27.2's libc++ (LLVM 18) has no such symbol at all — run
+      # #136 proved the staged NDK copy cannot provide it, and no
+      # released NDK's libc++ exports it — so the app defines the
+      # symbol itself: `src/libcxx_hash_memory.rs` exports
+      # `_ZNSt6__ndk113__hash_memoryEPKvm` (CityHash64, the algorithm
+      # libc++'s `__hash_memory` computes) from `libyzchat.so`. The
+      # check in the next step is decisive: the built library must
+      # DEFINE the symbol. The staged libc++_shared.so is still
+      # shipped (the `cc` crate links `c++_shared` by default on
+      # Android, so the library may need the shared runtime) — but it
+      # is NOT the fix, and it is never checked for the symbol.
       - name: Stage NDK libc++_shared.so for the APK
         run: |
           LIBCXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
           test -f "$LIBCXX" || { echo "libc++_shared.so missing at $LIBCXX"; ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/" || true; exit 1; }
           mkdir -p crates/yzchat-app/android/runtime-libs/arm64-v8a
           cp "$LIBCXX" crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so
-          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --dyn-syms crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: NDK 27.2 libc++_shared.so does not export __hash_memory — the staged copy cannot fix the launch crash"; exit 1; }
-          echo "staged libc++_shared.so with __hash_memory, $(stat -c%s crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so) bytes"
+          echo "staged libc++_shared.so, $(stat -c%s crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so) bytes"
+      # Proves the launch-crash fix is in the built library: the
+      # shim in `src/libcxx_hash_memory.rs` must export
+      # `__hash_memory` from `libyzchat.so`, with no undefined
+      # reference to it left. Also audits every other undefined
+      # `std::__ndk1` symbol: each must be provided by the library
+      # itself (static libc++) or by the staged `libc++_shared.so`.
+      # Run #132's loader reported only `__hash_memory`, but it
+      # stops at the first missing symbol, so the rest were never
+      # proven resolvable — this audit is what proves they are.
+      - name: Check libyzchat.so defines __hash_memory
+        run: |
+          SO=target/aarch64-linux-android/debug/libyzchat.so
+          STAGED=crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          test -f "$SO" || { echo "libyzchat.so missing at $SO"; exit 1; }
+          "$NM" -D --defined-only "$SO" | grep -q " T _ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: libyzchat.so does not define __hash_memory — the libc++ shim did not export the symbol, the app will crash at launch (run #132)"; exit 1; }
+          "$NM" -D --undefined-only "$SO" | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" && { echo "FATAL: libyzchat.so still has an undefined __hash_memory reference"; exit 1; }
+          echo "libyzchat.so defines __hash_memory (shim present)"
+          MISSING=$("$NM" -D --undefined-only "$SO" | awk '$1 == "U" {print $2}' | grep "^_ZNSt6__ndk1" | sort -u | while read -r sym; do
+            "$NM" -D --defined-only "$SO" | grep -q " $sym$" && continue
+            "$NM" -D --defined-only "$STAGED" | grep -q " $sym$" && continue
+            echo "$sym"
+          done)
+          test -z "$MISSING" || { echo "FATAL: undefined __ndk1 symbols with no provider in libyzchat.so or libc++_shared.so:"; echo "$MISSING"; exit 1; }
+          echo "all undefined __ndk1 symbols are provided"
       - name: Package the debug APK
         working-directory: crates/yzchat-app
         # --lib scopes cargo-apk2's artifact iteration to the lib:
@@ -203,8 +228,10 @@ jobs:
         # package, so this is belt-and-braces.
         run: cargo apk2 build --lib --target aarch64-linux-android
       # Proves the fix landed in the artifact: the APK must contain
-      # the staged libc++_shared.so next to libyzchat.so, or the app
-      # will crash at load exactly like run #132. Runs even when the
+      # the staged libc++_shared.so next to libyzchat.so, and the
+      # APK's own libyzchat.so must define __hash_memory (the shim)
+      # with no undefined reference to it — otherwise the app will
+      # crash at load exactly like run #132. Runs even when the
       # packaging step failed, so a missing APK is reported clearly
       # instead of silently producing an artifact without the library.
       - name: Verify libc++_shared.so is in the APK
@@ -215,6 +242,12 @@ jobs:
           unzip -l "$APK" | grep -E "lib/arm64-v8a/(libyzchat|libc\+\+_shared)\.so"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from $APK — the app will crash at launch (run #132)"; exit 1; }
           echo "APK contains libc++_shared.so"
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          TMPDIR=$(mktemp -d)
+          unzip -q -o "$APK" "lib/arm64-v8a/libyzchat.so" -d "$TMPDIR"
+          "$NM" -D --defined-only "$TMPDIR/lib/arm64-v8a/libyzchat.so" | grep -q " T _ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: APK libyzchat.so does not define __hash_memory — the shim is missing from the shipped library"; exit 1; }
+          "$NM" -D --undefined-only "$TMPDIR/lib/arm64-v8a/libyzchat.so" | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" && { echo "FATAL: APK libyzchat.so still has an undefined __hash_memory reference"; exit 1; }
+          echo "APK libyzchat.so defines __hash_memory (shim present)"
       # Runs even when the packaging step fails: the signed APK is
       # already written to target/debug/apk/ before cargo-apk2's
       # post-sign pass, so a late panic must not lose the artifact.
