@@ -170,6 +170,28 @@ jobs:
       # platform to the app's minSdk (26).
       - name: Build the Android shared library
         run: cargo ndk --platform 26 -t aarch64-linux-android build -p yzchat-app --lib
+      # The Slint Android renderer is Skia (C++): libyzchat.so links
+      # the NDK's shared C++ runtime — the `cc` crate links `c++_shared`
+      # by default on Android — and libc++ is not a system library, so
+      # the NDK's copy must ship inside the APK. Run #132's APK had no
+      # libc++_shared.so, so on the user's Android 16 device the loader
+      # fell back to the platform copy, which lacks
+      # `std::__ndk1::__hash_memory`, and the app died at load
+      # (`UnsatisfiedLinkError: dlopen failed: cannot locate symbol
+      # "_ZNSt6__ndk113__hash_memoryEPKvm"`). cargo-apk2 copies
+      # `runtime_libs/<abi>/*.so` into `lib/<abi>/`; stage the exact
+      # NDK 27.2 copy the library was linked against. The readelf check
+      # is decisive: if NDK 27.2's libc++ did not export that symbol,
+      # the staged copy could not fix the crash, so fail here with a
+      # clear message instead of shipping a still-crashing APK.
+      - name: Stage NDK libc++_shared.so for the APK
+        run: |
+          LIBCXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          test -f "$LIBCXX" || { echo "libc++_shared.so missing at $LIBCXX"; ls "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/" || true; exit 1; }
+          mkdir -p crates/yzchat-app/android/runtime-libs/arm64-v8a
+          cp "$LIBCXX" crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --dyn-syms crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: NDK 27.2 libc++_shared.so does not export __hash_memory — the staged copy cannot fix the launch crash"; exit 1; }
+          echo "staged libc++_shared.so with __hash_memory, $(stat -c%s crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so) bytes"
       - name: Package the debug APK
         working-directory: crates/yzchat-app
         # --lib scopes cargo-apk2's artifact iteration to the lib:
@@ -180,6 +202,19 @@ jobs:
         # The bin now lives in the separate crates/yzchat-desktop
         # package, so this is belt-and-braces.
         run: cargo apk2 build --lib --target aarch64-linux-android
+      # Proves the fix landed in the artifact: the APK must contain
+      # the staged libc++_shared.so next to libyzchat.so, or the app
+      # will crash at load exactly like run #132. Runs even when the
+      # packaging step failed, so a missing APK is reported clearly
+      # instead of silently producing an artifact without the library.
+      - name: Verify libc++_shared.so is in the APK
+        if: always()
+        run: |
+          APK=$(find target -name '*.apk' -path '*apk*' | head -n 1)
+          test -n "$APK" || { echo "no APK found under target"; exit 1; }
+          unzip -l "$APK" | grep -E "lib/arm64-v8a/(libyzchat|libc\+\+_shared)\.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from $APK — the app will crash at launch (run #132)"; exit 1; }
+          echo "APK contains libc++_shared.so"
       # Runs even when the packaging step fails: the signed APK is
       # already written to target/debug/apk/ before cargo-apk2's
       # post-sign pass, so a late panic must not lose the artifact.
