@@ -34,6 +34,26 @@ use ndk_sys as ffi;
 use crate::capture::{CaptureError, VideoCapture};
 use crate::video::VideoFrame;
 
+// `ndk-sys` 0.6 declares the `ACameraManager_*` / `AImageReader_*`
+// FFI functions but never links their libraries: its `lib.rs` has
+// `#[link]` attributes for `android`, `nativewindow`, `mediandk`
+// (feature `media`), `jnigraphics`, `aaudio` (feature `audio`) and
+// `sync` — and no `camera2ndk` link at all, under any feature.
+// The Android NDK linker allows undefined symbols in a shared
+// library, so the build succeeds, but the loader then fails at
+// `dlopen` with `cannot locate symbol "ACameraManager_create"`
+// (run #155's 14 MB APK crashed exactly this way on launch).
+// Link the two libraries explicitly here so `libyzchat.so` carries
+// `DT_NEEDED libcamera2ndk.so` and `libmediandk.so`. (`libaaudio.so`
+// is already linked via the `ndk` crate's `audio` feature.)
+#[cfg(target_os = "android")]
+#[link(name = "camera2ndk")]
+extern "C" {}
+
+#[cfg(target_os = "android")]
+#[link(name = "mediandk")]
+extern "C" {}
+
 /// NDK status "OK" (`ACAMERA_OK` / `AMEDIA_OK` are both 0).
 /// `camera_status_t` and `media_status_t` are distinct newtypes
 /// around `c_int`, so one trait covers both.
