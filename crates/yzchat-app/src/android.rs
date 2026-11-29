@@ -158,6 +158,59 @@ pub fn read_asset(app: &slint::android::AndroidApp, relative_path: &str) -> Opti
     asset.buffer().ok().map(<[u8]>::to_vec)
 }
 
+/// The `AndroidApp` of the running activity, published by
+/// `android_main` so code that runs after startup — for example the
+/// sticker/GIF pickers, which run from the Slint UI thread, not from
+/// `android_main` — can read APK assets. `AndroidApp` is `Send` +
+/// `Sync` (reference-counted activity handle), so a process-wide
+/// `OnceLock` is safe.
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<slint::android::AndroidApp> = std::sync::OnceLock::new();
+
+/// Publish the activity's `AndroidApp` for later asset reads.
+/// Called once from `android_main`; later calls are ignored.
+#[cfg(target_os = "android")]
+pub fn set_android_app(app: slint::android::AndroidApp) {
+    let _ = ANDROID_APP.set(app);
+}
+
+/// The published `AndroidApp`, if `android_main` has run.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn android_app() -> Option<slint::android::AndroidApp> {
+    ANDROID_APP.get().cloned()
+}
+
+/// List the file names in an APK `assets/` directory (for example
+/// `"stickers"`), sorted. Returns `None` when the activity has not
+/// been published yet or the directory cannot be opened — callers
+/// fall back to the on-disk listing, which reports nothing on a
+/// device instead of failing.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn list_asset_dir(dir: &str) -> Option<Vec<String>> {
+    let app = android_app()?;
+    let path = std::ffi::CString::new(dir).ok()?;
+    let manager = app.asset_manager();
+    let asset_dir = manager.open_dir(&path)?;
+    let mut names: Vec<String> = asset_dir
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// Read a file shipped in the APK under `assets/` through the
+/// published `AndroidApp` (the per-call form is [`read_asset`]).
+/// Returns `None` when the activity has not been published yet or
+/// the asset cannot be read.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn read_asset_bytes(relative_path: &str) -> Option<Vec<u8>> {
+    let app = android_app()?;
+    read_asset(&app, relative_path)
+}
+
 /// `PackageManager.PERMISSION_GRANTED`, the value
 /// `Activity.checkSelfPermission` returns for a granted permission.
 #[cfg(target_os = "android")]
@@ -326,6 +379,9 @@ fn request_permissions_on_ui_thread(
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: slint::android::AndroidApp) {
+    // Publish the activity handle first: asset reads (sticker/GIF
+    // pickers) run after startup, from the UI thread.
+    set_android_app(app.clone());
     match resolve_android_data_dir(&app) {
         Some(data_dir) => {
             std::env::set_var("YZCHAT_DATA_DIR", &data_dir);

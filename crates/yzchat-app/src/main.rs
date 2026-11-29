@@ -46,8 +46,8 @@ use yzchat_messaging::{
     Chunk, Conversation, DeliveryStatus, FileTransfer, MessagingSession, Reassembler, Receipt,
 };
 use yzchat_p2p::{
-    safety_number_for_invite, safety_number_from_public_identity, HandshakeFrame, IncomingFrame,
-    KnownPeerCache, MdnsDiscovery, Node, PeerInfo,
+    advertise_port, safety_number_for_invite, safety_number_from_public_identity, HandshakeFrame,
+    IncomingFrame, KnownPeerCache, MdnsDiscovery, Node, PeerInfo,
 };
 use yzchat_store::records::{
     ContactRecord, ConversationRecord, MediaRecord, MessageRecord, SettingsRecord,
@@ -384,16 +384,49 @@ fn keychain_store(key: &[u8; 32]) -> bool {
 
 /// Obtain the 32-byte store key.
 ///
-/// Order: a local 0600 key file, the OS keychain, a passphrase-derived
-/// key (Argon2id over a persisted salt), or — on first run with no
-/// passphrase available — a fresh random key kept in the keychain, or
-/// in a 0600 file with a clear warning when the keychain is absent.
+/// Order: a passphrase-wrapped key (see [`wrap_store_key`]), a
+/// local 0600 key file, the OS keychain, a passphrase-derived key
+/// (Argon2id over a persisted salt, legacy path), or — on first run
+/// with no passphrase available — a fresh random key kept in the
+/// keychain, or in a 0600 file with a clear warning when the keychain
+/// is absent.
 ///
 /// # Errors
 ///
 /// Returns an error when an existing passphrase-protected store
-/// cannot be unlocked because no passphrase was supplied.
+/// cannot be unlocked because no passphrase was supplied, or the
+/// passphrase is wrong.
 pub fn obtain_store_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
+    obtain_store_key_with(data_dir, None)
+}
+
+/// Same as [`obtain_store_key`], but the passphrase comes from the
+/// caller — the unlock/settings UI on Android, where there is no
+/// terminal for the stdin prompt — instead of the environment or
+/// stdin. `None` means no passphrase was supplied, so a locked
+/// store reports the locked error instead of prompting.
+///
+/// The passphrase is resolved lazily, only in the branches that
+/// need one, so an existing key file or keychain key never triggers
+/// a prompt.
+///
+/// # Errors
+///
+/// Returns an error when an existing passphrase-protected store
+/// cannot be unlocked because no passphrase was supplied, or the
+/// passphrase is wrong.
+pub fn obtain_store_key_with(
+    data_dir: &Path,
+    explicit_passphrase: Option<&str>,
+) -> anyhow::Result<[u8; 32]> {
+    let wrap_file = data_dir.join(STORE_KEY_WRAP_FILE);
+    if wrap_file.exists() {
+        let wrapped = std::fs::read(&wrap_file)?;
+        let Some(passphrase) = resolve_passphrase(explicit_passphrase)? else {
+            anyhow::bail!("store is locked: enter the passphrase to unlock it");
+        };
+        return unwrap_store_key(&wrapped, &passphrase);
+    }
     let key_file = data_dir.join("store-key.bin");
     if key_file.exists() {
         let bytes = std::fs::read(&key_file)?;
@@ -407,7 +440,7 @@ pub fn obtain_store_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
     let salt_file = data_dir.join("key-salt.bin");
     if salt_file.exists() {
         let salt = std::fs::read(&salt_file)?;
-        let Some(passphrase) = passphrase_source()? else {
+        let Some(passphrase) = resolve_passphrase(explicit_passphrase)? else {
             anyhow::bail!(
                 "store is locked: set YZCHAT_PASSPHRASE or run interactively to enter it"
             );
@@ -415,7 +448,7 @@ pub fn obtain_store_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
         return derive_store_key(&passphrase, &salt);
     }
     // First run.
-    if let Some(passphrase) = passphrase_source()? {
+    if let Some(passphrase) = resolve_passphrase(explicit_passphrase)? {
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
         std::fs::write(&salt_file, salt)?;
@@ -435,6 +468,173 @@ pub fn obtain_store_key(data_dir: &Path) -> anyhow::Result<[u8; 32]> {
         );
     }
     Ok(key)
+}
+
+/// Resolve the passphrase to use: the caller's explicit passphrase
+/// (the unlock/settings UI) first, otherwise the environment
+/// variable, otherwise one stdin prompt.
+fn resolve_passphrase(explicit: Option<&str>) -> anyhow::Result<Option<String>> {
+    if let Some(passphrase) = explicit.filter(|p| !p.is_empty()) {
+        return Ok(Some(passphrase.to_string()));
+    }
+    passphrase_source()
+}
+
+/// Whether the store can only be opened with a passphrase: a
+/// passphrase-wrapped key exists, or a legacy salt file exists with
+/// no generated key (file or keychain) available. Used by `main` to
+/// decide whether to show the unlock screen instead of failing at
+/// startup.
+fn store_needs_passphrase(data_dir: &Path) -> bool {
+    if data_dir.join(STORE_KEY_WRAP_FILE).exists() {
+        // A wrapped key is only created by an explicit "set
+        // passphrase" action, and it shadows any generated key
+        // material, so the passphrase is always required.
+        return true;
+    }
+    let key_file = data_dir.join("store-key.bin");
+    let salt_file = data_dir.join("key-salt.bin");
+    salt_file.exists() && !key_file.exists() && keychain_load().is_none()
+}
+
+/// Whether the store is currently passphrase-protected (wrapped key
+/// or legacy salt file), for the settings UI. Unlike
+/// [`store_needs_passphrase`], this is also true when a generated
+/// key still exists alongside the protection.
+fn store_is_passphrase_protected(data_dir: &Path) -> bool {
+    data_dir.join(STORE_KEY_WRAP_FILE).exists() || data_dir.join("key-salt.bin").exists()
+}
+
+/// Length of the salt in a store-key wrap file.
+const STORE_KEY_SALT_LEN: usize = 16;
+/// AAD for the store-key wrap AEAD.
+const STORE_KEY_WRAP_AAD: &[u8] = b"yzchat store key wrap v1";
+/// File holding the store key wrapped with a passphrase-derived key.
+const STORE_KEY_WRAP_FILE: &str = "key-wrap.bin";
+
+/// Wrap the store key with a passphrase-derived key (Argon2id over
+/// a fresh salt) and write it to `key-wrap.bin` (via a temp file +
+/// atomic rename, so a crash cannot leave a torn wrap behind).
+/// The file layout is `salt (16 bytes) || AEAD(store key)`.
+///
+/// The wrapped key is the *same* store key the store and identity
+/// are already encrypted with, so setting a passphrase never
+/// re-encrypts any data and never changes the node endpoint id (the
+/// node secret derives from the store key). The wrap file is as
+/// essential as `identity.bin`: losing it and the generated-key
+/// material loses the store, so it is covered by the encrypted
+/// backup export like everything else in the data directory.
+///
+/// # Errors
+///
+/// Returns an error when the wrap cannot be written.
+fn wrap_store_key(data_dir: &Path, store_key: &[u8; 32], passphrase: &str) -> anyhow::Result<()> {
+    let mut salt = [0u8; STORE_KEY_SALT_LEN];
+    OsRng.fill_bytes(&mut salt);
+    let kek = derive_store_key(passphrase, &salt)?;
+    let ciphertext = encrypt(&kek, store_key, STORE_KEY_WRAP_AAD)
+        .map_err(|e| anyhow::anyhow!("store key wrap failed: {e}"))?;
+    let mut bytes = salt.to_vec();
+    bytes.extend_from_slice(&ciphertext);
+    let tmp = data_dir.join("key-wrap.bin.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, data_dir.join(STORE_KEY_WRAP_FILE))?;
+    Ok(())
+}
+
+/// Unwrap the store key from a `key-wrap.bin` payload with a
+/// passphrase.
+///
+/// # Errors
+///
+/// Returns an error when the file is malformed or the passphrase is
+/// wrong (AEAD authentication fails).
+fn unwrap_store_key(wrapped: &[u8], passphrase: &str) -> anyhow::Result<[u8; 32]> {
+    if wrapped.len() <= STORE_KEY_SALT_LEN {
+        anyhow::bail!("store key wrap is corrupt: too short");
+    }
+    let (salt, ciphertext) = wrapped.split_at(STORE_KEY_SALT_LEN);
+    let kek = derive_store_key(passphrase, salt)?;
+    let key = decrypt(&kek, ciphertext, STORE_KEY_WRAP_AAD).map_err(|_| {
+        anyhow::anyhow!("wrong passphrase — the store is protected by a different passphrase")
+    })?;
+    <[u8; 32]>::try_from(key)
+        .map_err(|_| anyhow::anyhow!("store key wrap is corrupt: wrong key length"))
+}
+
+/// Remove the generated store key from the OS keychain, if present.
+/// Best effort: returns `false` when there was nothing to remove
+/// or the removal failed, in which case the caller warns that the
+/// passphrase may not be required on this device.
+fn delete_keychain_store_key() -> bool {
+    match keyring::Entry::new("yzchat", "store-key") {
+        Ok(entry) => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => true,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Set (or change) the passphrase protecting the store, from the
+/// settings UI.
+///
+/// The store key itself never changes: the passphrase wraps it (see
+/// [`wrap_store_key`]), so no message, identity or node key is
+/// re-encrypted and the endpoint id — and the invite — stay the
+/// same. When the store is already passphrase-protected, `current`
+/// must be the existing passphrase; a wrong one returns an error
+/// and nothing is changed, never a silent re-key. When the store
+/// was created with a generated key, `current` is ignored.
+///
+/// After this returns, the generated-key material (file and
+/// keychain entry) is removed, so the next launch asks for the
+/// passphrase on the unlock screen.
+///
+/// # Errors
+///
+/// Returns an error when the new passphrase is too short, the
+/// current passphrase is wrong, or the wrap cannot be written.
+pub fn set_store_passphrase(
+    state: &AppState,
+    current: &str,
+    new_passphrase: &str,
+) -> anyhow::Result<()> {
+    let new_passphrase = new_passphrase.trim();
+    if new_passphrase.len() < 8 {
+        anyhow::bail!("passphrase must be at least 8 characters");
+    }
+    let data_dir = &state.data_dir;
+    let wrap_file = data_dir.join(STORE_KEY_WRAP_FILE);
+    let salt_file = data_dir.join("key-salt.bin");
+    let old_key = state.store_key;
+    if wrap_file.exists() {
+        let wrapped = std::fs::read(&wrap_file)?;
+        let unwrapped = unwrap_store_key(&wrapped, current.trim())?;
+        if unwrapped != old_key {
+            anyhow::bail!("the stored passphrase does not match this identity");
+        }
+    } else if salt_file.exists() {
+        let salt = std::fs::read(&salt_file)?;
+        let derived = derive_store_key(current.trim(), &salt)?;
+        if derived != old_key {
+            anyhow::bail!("wrong passphrase — the identity is protected by a different passphrase");
+        }
+    }
+    // Write the wrap first: if anything after it fails, the old key
+    // material is still there and the store still opens.
+    wrap_store_key(data_dir, &old_key, new_passphrase)?;
+    let _ = std::fs::remove_file(data_dir.join("store-key.bin"));
+    if !delete_keychain_store_key() {
+        warn!(
+            "could not remove the generated store key from the OS keychain; \
+             the passphrase may not be required on this device"
+        );
+    }
+    // The legacy salt file is redundant once the wrap exists (the
+    // wrap carries its own salt); remove it best-effort.
+    let _ = std::fs::remove_file(&salt_file);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1826,13 +2026,17 @@ fn handle_group_message_frame(
 
 /// Start the mDNS browser and advertise this node on the LAN with
 /// its identity fingerprint, so nearby peers can discover it and
-/// compute a real safety number. Returns the discovery handle (kept
-/// alive by the caller for the life of the app) and the browse
-/// receiver the node task polls. Either is `None` when mDNS is
-/// unavailable — discovery is best-effort and the app works without
-/// it.
+/// compute a real safety number. `endpoint_addr` is the node's
+/// address from [`Node::addr`]: the advertised port comes from its
+/// first IPv4 direct address, so LAN peers learn a dialable
+/// `LAN_IP:port` (see [`advertise_port`]). Returns the discovery
+/// handle (kept alive by the caller for the life of the app) and the
+/// browse receiver the node task polls. Either is `None` when mDNS
+/// is unavailable — discovery is best-effort and the app works
+/// without it.
 fn start_mdns(
     state: &Arc<AppState>,
+    endpoint_addr: &iroh::EndpointAddr,
 ) -> (
     Option<MdnsDiscovery>,
     Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
@@ -1848,7 +2052,14 @@ fn start_mdns(
             return (None, None);
         }
     };
-    if let Err(e) = discovery.register_with_fingerprint(endpoint_id, 0, Some(&state.fingerprint)) {
+    let port = advertise_port(endpoint_addr);
+    if port == 0 {
+        warn!(
+            "mDNS advertising port 0: the endpoint has no IPv4 direct address yet — LAN peers will learn an undiallable address until the endpoint reports one"
+        );
+    }
+    if let Err(e) = discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint))
+    {
         warn!("mDNS advertisement failed: {e}");
         return (None, None);
     }
@@ -2575,6 +2786,38 @@ fn kind_for_path(path: &Path) -> &'static str {
 /// persistence fails.
 pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+        .to_string();
+    send_media_bytes(
+        state,
+        &file_name,
+        &bytes,
+        kind,
+        Some(path.to_string_lossy().into_owned()),
+    )
+}
+
+/// Send already-read media bytes: validate the size, store the media
+/// record and message, then transfer the bytes in 64 KiB chunks
+/// over P2P when the peer is reachable.
+///
+/// `local_path` is recorded in the media record when the bytes came
+/// from a file on disk; pass `None` for bytes with no on-disk path
+/// (for example a sticker shipped inside the APK on Android).
+///
+/// # Errors
+///
+/// Returns an error when the bytes are too large or persistence fails.
+pub fn send_media_bytes(
+    state: &AppState,
+    file_name: &str,
+    bytes: &[u8],
+    kind: &str,
+    local_path: Option<String>,
+) -> anyhow::Result<()> {
     validate_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     let Some(conversation_id) = state
         .current_conversation
@@ -2589,21 +2832,16 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
             "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
         );
     }
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let hash = yzchat_crypto::blake3_hex(&bytes);
+    let hash = yzchat_crypto::blake3_hex(bytes);
     let media_id = Uuid::now_v7().to_string();
     state.store.put_media(&MediaRecord {
         id: media_id.clone(),
         kind: kind.to_string(),
-        file_name: Some(file_name.clone()),
+        file_name: Some(file_name.to_string()),
         mime_type: None,
         size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         blake3_hex: hash.clone(),
-        local_path: Some(path.to_string_lossy().into_owned()),
+        local_path,
     })?;
     let total_chunks = chunk_count(bytes.len(), FILE_CHUNK_BYTES);
     let record = MessageRecord {
@@ -2619,7 +2857,7 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
     };
     state.store.put_message(&record)?;
     touch_conversation(state, conversation_id);
-    let sent = send_chunks(state, conversation_id, &bytes, &file_name, kind, &hash);
+    let sent = send_chunks(state, conversation_id, bytes, file_name, kind, &hash);
     set_message_status(state, &record, if sent { "sent" } else { "queued" });
     info!(
         "media {file_name} ({kind}) stored, {} chunks, sent={sent}",
@@ -2706,9 +2944,57 @@ pub fn asset_path(subdir: &str, name: &str) -> anyhow::Result<PathBuf> {
     anyhow::bail!("asset not found: {subdir}/{name}")
 }
 
+/// Read the bytes of a shipped asset under `assets/<subdir>/<name>`,
+/// rejecting names that try to escape the directory. On Android the
+/// bytes come from the APK's `assets/` through the NDK `AssetManager`
+/// (see [`crate::android::read_asset_bytes`]); on desktop they are
+/// read from the crate directory, the same place [`asset_path`]
+/// resolves to.
+///
+/// # Errors
+///
+/// Returns an error when the name is unsafe or the asset cannot be read.
+pub fn asset_bytes(subdir: &str, name: &str) -> anyhow::Result<Vec<u8>> {
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        anyhow::bail!("unsafe asset name: {name}");
+    }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(bytes) = crate::android::read_asset_bytes(&format!("{subdir}/{name}")) {
+            return Ok(bytes);
+        }
+        // Fall through to the file-based path, which reports the
+        // missing asset honestly instead of returning empty bytes.
+    }
+    let path = asset_path(subdir, name)?;
+    Ok(std::fs::read(path)?)
+}
+
 /// List real asset file names under `assets/<subdir>` with the
-/// given extension, sorted.
+/// given extension, sorted. On Android the names come from the APK's
+/// `assets/` through the NDK `AssetManager` (the crate directory
+/// does not exist on a device, so the on-disk listing would be
+/// empty and the pickers would show nothing); on desktop they are
+/// listed from the crate directory.
 fn asset_names(subdir: &str, extension: &str) -> Vec<String> {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(names) = crate::android::list_asset_dir(subdir) {
+            let mut names: Vec<String> = names
+                .into_iter()
+                .filter(|name| {
+                    std::path::Path::new(name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        == Some(extension)
+                })
+                .collect();
+            names.sort();
+            return names;
+        }
+        // No published activity yet (for example a unit test): fall
+        // through to the on-disk listing below.
+    }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = manifest_dir.join("assets").join(subdir);
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2848,11 +3134,22 @@ fn load_or_create_identity(
 fn startup() -> anyhow::Result<Startup> {
     let data_dir = resolve_data_dir();
     std::fs::create_dir_all(&data_dir)?;
+    let store_key = obtain_store_key(&data_dir)?;
+    startup_with_key(data_dir, store_key)
+}
+
+/// [`startup`] with the store key supplied by the caller (the unlock
+/// screen, which obtained it from a passphrase the user typed).
+///
+/// # Errors
+///
+/// Returns an error when the store, identity or runtime cannot be
+/// set up.
+fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<Startup> {
     if let Some(config_dir) = dirs::config_dir() {
         info!("config dir: {}", config_dir.display());
     }
     info!("data dir: {}", data_dir.display());
-    let store_key = obtain_store_key(&data_dir)?;
     let db_path = data_dir.join("yzchat.redb");
     let store = Arc::new(Store::open(&db_path, store_key)?);
     let settings = store.settings()?;
@@ -3738,9 +4035,13 @@ fn pick_and_send(weak: &Weak<AppWindow>, state: &AppState, force_kind: Option<&s
     }
 }
 
-/// Send a shipped sticker or GIF asset as a media message.
+/// Send a shipped sticker or GIF asset as a media message. The
+/// bytes come from the APK's `assets/` on Android (see
+/// [`asset_bytes`]) and from the crate directory on desktop.
 fn send_asset(weak: &Weak<AppWindow>, state: &AppState, subdir: &str, name: &str, kind: &str) {
-    match asset_path(subdir, name).and_then(|path| send_media_message(state, &path, kind)) {
+    let result = asset_bytes(subdir, name)
+        .and_then(|bytes| send_media_bytes(state, name, &bytes, kind, None));
+    match result {
         Ok(()) => {
             clear_error(weak);
             if let Some(app) = weak.upgrade() {
@@ -3930,6 +4231,7 @@ fn spawn_ice_forwarder(
 }
 
 fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
+    app.set_store_passphrase_protected(store_is_passphrase_protected(&state.data_dir));
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_save_settings(
@@ -3968,12 +4270,41 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
 
     wire_backup(app, state);
     wire_identity_actions(app, state);
+    wire_identity_passphrase(app, state);
 
     app.on_open_settings(|| {
         info!("settings opened");
     });
     app.on_back_to_chats(|| {
         info!("back to chats");
+    });
+}
+
+/// Wire the settings-page identity passphrase controls: the user
+/// sets or changes the passphrase that protects the store (see
+/// [`set_store_passphrase`]). A wrong current passphrase is shown
+/// as an error and nothing is changed.
+fn wire_identity_passphrase(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_identity_passphrase(move |current, new| {
+        let current = current.to_string();
+        let new = new.to_string();
+        match set_store_passphrase(&state_clone, &current, &new) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_identity_passphrase(SharedString::from(""));
+                    app.set_identity_current_passphrase(SharedString::from(""));
+                    app.set_store_passphrase_protected(true);
+                    app.set_passphrase_status(SharedString::from(
+                        "Passphrase set. It will be asked for on the next launch; \
+                         your address and invite stay the same.",
+                    ));
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
     });
 }
 
@@ -4199,9 +4530,35 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
 /// fails.
 pub fn main() -> anyhow::Result<()> {
     init_logging();
-    let startup = startup()?;
+    let data_dir = resolve_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    match startup() {
+        Ok(startup) => {
+            let app = AppWindow::new()?;
+            init_app(&app, startup);
+            app.run()?;
+            Ok(())
+        }
+        Err(e) if store_needs_passphrase(&data_dir) => {
+            // The store is passphrase-protected and no passphrase
+            // was available (on Android there is no terminal for
+            // the stdin prompt): ask for it in the UI instead of
+            // exiting.
+            warn!("store is locked ({e}); showing the unlock screen");
+            run_unlock_flow(data_dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Create the window's initial state, wire the callbacks and spawn
+/// the node task; the caller runs the event loop. Split out of
+/// `main` so the unlock flow can finish the same initialisation on
+/// a window that is already running. Nothing here can fail: the
+/// fallible setup (store, identity, node) already happened in
+/// `startup` / `startup_with_key`.
+fn init_app(app: &AppWindow, startup: Startup) {
     let state = startup.state;
-    let app = AppWindow::new()?;
     app.set_my_fingerprint(SharedString::from(state.fingerprint.clone()));
     app.set_my_safety_number(SharedString::from(
         "Add a peer to compare safety numbers out of band.",
@@ -4234,14 +4591,14 @@ pub fn main() -> anyhow::Result<()> {
             .map(SharedString::from)
             .collect::<Vec<_>>(),
     )));
-    refresh_chats(&app, &state);
-    refresh_messages(&app, &state);
-    refresh_groups(&app, &state);
-    refresh_lan_peers(&app, &state);
-    wire_chat(&app, &state);
-    wire_calls(&app, &state);
-    wire_settings(&app, &state);
-    wire_groups(&app, &state);
+    refresh_chats(app, &state);
+    refresh_messages(app, &state);
+    refresh_groups(app, &state);
+    refresh_lan_peers(app, &state);
+    wire_chat(app, &state);
+    wire_calls(app, &state);
+    wire_settings(app, &state);
+    wire_groups(app, &state);
     // Hand the node to its background task: it owns the node,
     // polls for incoming frames, and serves send requests from
     // the UI. Sessions for already-known peers are established
@@ -4250,7 +4607,11 @@ pub fn main() -> anyhow::Result<()> {
     // this node on the LAN and feeds discovered peers to the node
     // task, which polls the browse channel.
     if let Some(node) = startup.node {
-        let (mdns_discovery, mdns_rx) = start_mdns(&state);
+        // The node's bound UDP port goes into the mDNS record so
+        // LAN peers learn a dialable address; read it before the
+        // node moves into its background task below.
+        let endpoint_addr = node.addr();
+        let (mdns_discovery, mdns_rx) = start_mdns(&state, &endpoint_addr);
         // The discovery handle must outlive the app: dropping it
         // unregisters the advertisement and stops browsing.
         let _mdns_discovery = mdns_discovery;
@@ -4271,6 +4632,50 @@ pub fn main() -> anyhow::Result<()> {
             .runtime
             .spawn(node_task(state_clone, node, startup.node_rx, weak, mdns_rx));
     }
+}
+
+/// Show the unlock screen: the store is passphrase-protected and no
+/// passphrase was available at startup (Android has no terminal for
+/// the stdin prompt). The user enters the passphrase; on success the
+/// normal initialisation runs on the same window, on failure the
+/// error stays on the unlock screen for a retry. The unlock attempt
+/// runs on a worker thread (Argon2id + startup take seconds) and
+/// the result is delivered back to the UI thread, so the window
+/// never freezes.
+///
+/// # Errors
+///
+/// Returns an error when the window cannot be created or run.
+fn run_unlock_flow(data_dir: PathBuf) -> anyhow::Result<()> {
+    let app = AppWindow::new()?;
+    app.set_locked(true);
+    app.set_status_text(SharedString::from(
+        "Locked — enter your passphrase to unlock.",
+    ));
+    let weak = app.as_weak();
+    app.on_unlock(move |passphrase| {
+        let passphrase = passphrase.to_string();
+        let weak = weak.clone();
+        let data_dir = data_dir.clone();
+        std::thread::spawn(move || {
+            let result = obtain_store_key_with(&data_dir, Some(passphrase.as_str()))
+                .and_then(|store_key| startup_with_key(data_dir, store_key));
+            let _ = slint::invoke_from_event_loop(move || match result {
+                Ok(startup) => {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_locked(false);
+                        app.set_unlock_error(SharedString::from(""));
+                        init_app(&app, startup);
+                    }
+                }
+                Err(e) => {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_unlock_error(SharedString::from(format!("{e}")));
+                    }
+                }
+            });
+        });
+    });
     app.run()?;
     Ok(())
 }
@@ -4464,6 +4869,74 @@ mod tests {
             PathBuf::from("/tmp/yzchat-test-data-dir")
         );
         std::env::remove_var("YZCHAT_DATA_DIR");
+    }
+
+    #[test]
+    fn asset_bytes_returns_real_png_and_gif_bytes() {
+        // The bytes path the Android pickers use (via `read_asset`)
+        // must resolve the same shipped files the on-disk listing
+        // finds: real PNG/GIF magic, not dummy bytes.
+        let png = asset_bytes("stickers", "rocket.png").unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]));
+        let gif = asset_bytes("gifs", "bounce.gif").unwrap();
+        assert!(gif.starts_with(b"GIF89a") || gif.starts_with(b"GIF87a"));
+        assert!(asset_bytes("stickers", "../secret").is_err());
+        assert!(asset_bytes("stickers", "missing.png").is_err());
+    }
+
+    #[test]
+    fn store_key_wrap_round_trip_and_wrong_passphrase() {
+        let dir = temp_dir();
+        let key = [0x42u8; 32];
+        wrap_store_key(dir.path(), &key, "correct horse battery").unwrap();
+        assert!(store_is_passphrase_protected(dir.path()));
+        assert!(store_needs_passphrase(dir.path()));
+        let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
+        let back = unwrap_store_key(&wrapped, "correct horse battery").unwrap();
+        assert_eq!(back, key);
+        // A wrong passphrase is an honest AEAD failure, never a
+        // silent re-key or a fallback to a generated key.
+        assert!(unwrap_store_key(&wrapped, "wrong passphrase").is_err());
+    }
+
+    #[test]
+    fn set_store_passphrase_rejects_wrong_current_and_short_new() {
+        let dir = temp_dir();
+        // `test_state` hardcodes `store_key: [3u8; 32]`, so the
+        // wrap must protect that same key.
+        let key = [3u8; 32];
+        wrap_store_key(dir.path(), &key, "first passphrase").unwrap();
+        let state = test_state(dir.path());
+        // Wrong current passphrase: nothing changes.
+        assert!(set_store_passphrase(&state, "not the passphrase", "new passphrase").is_err());
+        let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
+        assert_eq!(unwrap_store_key(&wrapped, "first passphrase").unwrap(), key);
+        // Too short: rejected before anything is written.
+        assert!(set_store_passphrase(&state, "first passphrase", "short").is_err());
+        // Correct current + long enough new: re-wraps under the new one.
+        set_store_passphrase(&state, "first passphrase", "second passphrase").unwrap();
+        let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
+        assert!(unwrap_store_key(&wrapped, "first passphrase").is_err());
+        assert_eq!(
+            unwrap_store_key(&wrapped, "second passphrase").unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn set_store_passphrase_first_time_needs_no_current() {
+        // No wrap, no legacy salt: the store key exists only in
+        // memory, so setting a passphrase is the first protection
+        // and needs no current passphrase.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        set_store_passphrase(&state, "", "brand new passphrase").unwrap();
+        let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
+        assert_eq!(
+            unwrap_store_key(&wrapped, "brand new passphrase").unwrap(),
+            [3u8; 32]
+        );
+        assert!(store_is_passphrase_protected(dir.path()));
     }
 
     #[test]
