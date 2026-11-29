@@ -26,27 +26,33 @@ The sticker and GIF packs shipped in the APK come from
 The packaging files are complete and the app crate exposes its
 Android entry point as a library:
 
-1. `crates/yzchat-app/src/main.rs`: `mod android;` (no `cfg` on the
+1. `crates/yzchat-app/src/lib.rs`: `mod android;` (no `cfg` on the
    declaration — `src/android.rs` gates its Android-only items itself,
    and its host-visible helpers and tests compile on desktop too).
+   The library holds the whole app, including the shared entry
+   point `run_app()`; the desktop binary (`src/main.rs`) is only a
+   thin shim calling it, and `android_main` calls it on Android.
+   The binary and the library must stay separate files: sharing
+   one file between the `[[bin]]` and the cdylib `[lib]` broke
+   cargo-apk2's packaging step (run #119: "Bin is not compatible
+   with Cdylib").
 2. `crates/yzchat-app/Cargo.toml`: the cdylib library target
    cargo-apk2 requires:
 
    ```toml
    [lib]
    name = "yzchat"
-   path = "src/main.rs"
-   crate-type = ["cdylib"]
+   path = "src/lib.rs"
+   crate-type = ["cdylib", "rlib"]
    ```
+
+   The `rlib` is there only so the desktop binary can link the
+   library as an ordinary Rust crate; cargo-apk2 still packages
+   the cdylib, and the rlib is never shipped.
 
    The library name must stay `yzchat`: the manifest's
    `android.app.lib_name` metadata (`"yzchat"`) makes NativeActivity
-   load `libyzchat.so`. A `[lib]` sharing `src/main.rs` with the
-   `[[bin]]` also carries the crate's `fn main` as an ordinary
-   function; a future clean-up is to refactor the `fn main` body
-   into a shared `run_app()` called by both `main` and
-   `android_main`, at which point `android_main`'s final
-   `crate::main()` call becomes a `crate::run_app()` call.
+   load `libyzchat.so`.
 
 `cargo apk2 build` builds the APK from this wiring; the CI job
 (`android-apk`) runs it on every push to the rewrite branch.
