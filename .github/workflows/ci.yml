@@ -160,8 +160,10 @@ jobs:
         run: command -v keytool || (sudo apt-get update && sudo apt-get install -y default-jre-headless)
       - name: Install cargo-ndk and cargo-apk2
         run: cargo install cargo-ndk cargo-apk2 --locked
-      # Wiring is in place: `mod android;` in main.rs and the cdylib
-      # `[lib]` target in the app crate, so this job builds the APK.
+      # The app lives in `src/lib.rs` (cdylib `[lib]` target) with
+      # `android_main` in `src/android.rs`, so this job builds the APK.
+      # The desktop binary is the separate `crates/yzchat-desktop`
+      # package, so cargo-apk2 only ever sees the lib here.
       # cpal links AAudio (`-laaudio`), which only exists in the NDK
       # from API 26 — cargo-ndk defaults to platform 21, where the
       # link fails with "unable to find library -laaudio", so pin the
@@ -170,15 +172,28 @@ jobs:
         run: cargo ndk --platform 26 -t aarch64-linux-android build -p yzchat-app --lib
       - name: Package the debug APK
         working-directory: crates/yzchat-app
-        run: cargo apk2 build --target aarch64-linux-android
+        # --lib scopes cargo-apk2's artifact iteration to the lib:
+        # without it, it iterates every artifact in the package and
+        # resolves each as a cdylib, panicking "Bin is not compatible
+        # with Cdylib" on a bin artifact (runs #119/#125 — the APK was
+        # even signed before the second, bin-artifact pass panicked).
+        # The bin now lives in the separate crates/yzchat-desktop
+        # package, so this is belt-and-braces.
+        run: cargo apk2 build --lib --target aarch64-linux-android
+      # Runs even when the packaging step fails: the signed APK is
+      # already written to target/debug/apk/ before cargo-apk2's
+      # post-sign pass, so a late panic must not lose the artifact.
+      # Still fails the job when no APK exists (early failure).
       - name: Locate the built APK
         id: apk
+        if: always()
         run: |
-          APK=$(find crates/yzchat-app/target -name '*.apk' -path '*apk*' | head -n 1)
-          test -n "$APK" || { echo "no APK found under crates/yzchat-app/target"; exit 1; }
+          APK=$(find target -name '*.apk' -path '*apk*' | head -n 1)
+          test -n "$APK" || { echo "no APK found under target"; exit 1; }
           echo "found APK: $APK"
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
+        if: always() && steps.apk.outputs.apk != ''
         with:
           name: yzchat-android-apk
           path: ${{ steps.apk.outputs.apk }}
