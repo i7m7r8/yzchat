@@ -1,0 +1,590 @@
+// yzchat — pure Rust + Slint UI, dark Signal-like theme.
+//
+// No account, no phone number, no server. Identity is a public key;
+// the fingerprint and safety number are shown in Settings.
+//
+// Pages: "chats" | "contacts" | "settings" | "call"
+// The Rust side (src/main.rs) wires the callbacks below to the
+// messaging / P2P / crypto / store layers. Chat, message and contact
+// lists start empty and are filled from the encrypted store; nothing
+// here is sample data.
+
+struct ChatItem {
+    name: string,
+    last-message: string,
+    time: string,
+    unread: int,
+}
+
+struct MessageItem {
+    id: string,
+    sender: string,
+    text: string,
+    is-mine: bool,
+    time: string,
+    status: string,
+}
+
+struct ContactItem {
+    name: string,
+    peer-id: string,
+}
+
+export component AppWindow inherits Window {
+    title: "yzchat — pure P2P messenger";
+    width: 1100px;
+    height: 720px;
+    background: #0b0e14;
+
+    // --- state (wired from Rust) ---
+    in-out property <string> current-page: "chats";
+    in-out property <string> status-text: "Offline — local only, no server";
+    in-out property <string> my-fingerprint: "loading identity…";
+    in-out property <string> my-safety-number: "";
+    in-out property <string> current-chat: "";
+    in-out property <string> call-peer: "";
+    in-out property <string> call-state: "Idle";
+    in-out property <bool> call-muted: false;
+    in-out property <bool> call-camera-off: false;
+    in-out property <bool> call-sharing: false;
+    in-out property <string> message-input: "";
+    in-out property <string> search-text: "";
+    in-out property <string> invite-text: "";
+    in-out property <string> invite-input: "";
+    in-out property <string> contact-name-input: "";
+    in-out property <string> error-text: "";
+    in-out property <string> reply-context: "";
+    in-out property <bool> show-sticker-picker: false;
+    in-out property <bool> show-gif-picker: false;
+
+    // settings (loaded from the store, saved on Save)
+    in-out property <string> display-name: "";
+    in-out property <bool> notifications: true;
+    in-out property <bool> read-receipts: true;
+    in-out property <bool> typing-indicators: true;
+    in-out property <string> max-video-quality: "1080p";
+    in-out property <string> relay-url: "";
+    in-out property <bool> use-relay: false;
+    in-out property <string> backup-passphrase: "";
+
+    in-out property <[ChatItem]> chats: [];
+    in-out property <[MessageItem]> messages: [];
+    in-out property <[ContactItem]> contacts: [];
+    in-out property <[string]> sticker-names: [];
+    in-out property <[string]> gif-names: [];
+
+    // --- callbacks (wired from Rust) ---
+    callback send-message(string);
+    callback add-contact(string, string);
+    callback select-chat(string);
+    callback react-to-message(string, string);
+    callback set-reply(string);
+    callback clear-reply();
+    callback pick-media();
+    callback pick-voice();
+    callback send-sticker(string);
+    callback send-gif(string);
+    callback start-call(string);
+    callback end-call();
+    callback toggle-mute();
+    callback toggle-camera();
+    callback toggle-screen-share();
+    callback save-settings(string, bool, bool, bool, string, string, bool);
+    callback export-backup();
+    callback import-backup();
+    callback verify-safety();
+    callback copy-invite();
+    callback open-settings();
+    callback back-to-chats();
+
+    HorizontalLayout {
+        // ---- sidebar ----
+        Rectangle {
+            width: 260px;
+            background: #111827;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                Text {
+                    text: "yzchat";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: #f9fafb;
+                }
+                Text {
+                    text: status-text;
+                    font-size: 12px;
+                    color: #9ca3af;
+                    wrap: word-wrap;
+                }
+                TextInput {
+                    text <=> search-text;
+                    font-size: 14px;
+                    color: #f9fafb;
+                }
+                if chats.length == 0: VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "No chats yet. Add a contact with their invite to start a private, end-to-end encrypted conversation.";
+                        font-size: 13px;
+                        color: #9ca3af;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        height: 40px;
+                        background: #2563eb;
+                        border-radius: 8px;
+                        Text {
+                            text: "Add Contact";
+                            font-size: 14px;
+                            color: white;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { current-page = "contacts"; } }
+                    }
+                }
+                for chat in chats: Rectangle {
+                    height: 56px;
+                    background: chat.name == current-chat ? #1f2937 : #111827;
+                    border-radius: 8px;
+                    TouchArea {
+                        clicked => {
+                            current-chat = chat.name;
+                            current-page = "chats";
+                            root.select-chat(chat.name);
+                        }
+                    }
+                    VerticalLayout {
+                        padding-left: 8px;
+                        Text {
+                            text: chat.name;
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: #f9fafb;
+                        }
+                        Text {
+                            text: chat.last-message;
+                            font-size: 12px;
+                            color: #9ca3af;
+                        }
+                    }
+                }
+                Rectangle { height: 12px; }
+                Rectangle {
+                    height: 40px;
+                    background: #1f2937;
+                    border-radius: 8px;
+                    Text {
+                        text: "Contacts";
+                        font-size: 14px;
+                        color: #f9fafb;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea { clicked => { current-page = "contacts"; } }
+                }
+                Rectangle {
+                    height: 40px;
+                    background: #1f2937;
+                    border-radius: 8px;
+                    Text {
+                        text: "Settings & identity";
+                        font-size: 14px;
+                        color: #f9fafb;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea { clicked => { current-page = "settings"; root.open-settings(); } }
+                }
+            }
+        }
+
+        // ---- main area ----
+        Rectangle {
+            background: #0b0e14;
+            // Chat view
+            if current-page == "chats": VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: current-chat == "" ? "yzchat" : current-chat;
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: #f9fafb;
+                    }
+                    Rectangle { width: 12px; }
+                    Rectangle {
+                        width: 110px;
+                        height: 32px;
+                        background: #2563eb;
+                        border-radius: 8px;
+                        Text {
+                            text: "Call";
+                            font-size: 13px;
+                            color: white;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-call(current-chat); } }
+                    }
+                    Rectangle {
+                        width: 110px;
+                        height: 32px;
+                        background: #374151;
+                        border-radius: 8px;
+                        Text {
+                            text: "Video";
+                            font-size: 13px;
+                            color: white;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea { clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-call(current-chat); } }
+                    }
+                }
+                if messages.length == 0: Text {
+                    text: current-chat == "" ? "Select a chat, or add a contact to start one." : "No messages yet — say hello. Messages are end-to-end encrypted.";
+                    font-size: 13px;
+                    color: #9ca3af;
+                    wrap: word-wrap;
+                }
+                for msg in messages: Rectangle {
+                    height: 56px;
+                    HorizontalLayout {
+                        alignment: msg.is-mine ? end : start;
+                        spacing: 6px;
+                        Rectangle {
+                            background: msg.is-mine ? #2563eb : #1f2937;
+                            border-radius: 10px;
+                            VerticalLayout {
+                                padding: 8px;
+                                Text {
+                                    text: msg.sender + "  " + msg.time + "  " + msg.status;
+                                    font-size: 11px;
+                                    color: #d1d5db;
+                                }
+                                Text {
+                                    text: msg.text;
+                                    font-size: 14px;
+                                    color: white;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: 52px;
+                            height: 32px;
+                            background: #374151;
+                            border-radius: 8px;
+                            Text { text: "Reply"; font-size: 11px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.set-reply(msg.id); } }
+                        }
+                        Rectangle {
+                            width: 36px;
+                            height: 32px;
+                            background: #374151;
+                            border-radius: 8px;
+                            Text { text: "♥"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.react-to-message(msg.id, "❤"); } }
+                        }
+                    }
+                }
+                if reply-context != "": HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: reply-context; font-size: 12px; color: #93c5fd; }
+                    Rectangle {
+                        width: 60px;
+                        height: 24px;
+                        background: #374151;
+                        border-radius: 6px;
+                        Text { text: "Cancel"; font-size: 11px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.clear-reply(); } }
+                    }
+                }
+                if show-sticker-picker: VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "Stickers (shipped pack):"; font-size: 12px; color: #9ca3af; }
+                    for name in sticker-names: Rectangle {
+                        height: 32px;
+                        background: #1f2937;
+                        border-radius: 6px;
+                        Text { text: name; font-size: 13px; color: #f9fafb; vertical-alignment: center; }
+                        TouchArea { clicked => { show-sticker-picker = false; root.send-sticker(name); } }
+                    }
+                }
+                if show-gif-picker: VerticalLayout {
+                    spacing: 4px;
+                    Text { text: "GIFs (shipped pack):"; font-size: 12px; color: #9ca3af; }
+                    for name in gif-names: Rectangle {
+                        height: 32px;
+                        background: #1f2937;
+                        border-radius: 6px;
+                        Text { text: name; font-size: 13px; color: #f9fafb; vertical-alignment: center; }
+                        TouchArea { clicked => { show-gif-picker = false; root.send-gif(name); } }
+                    }
+                }
+                Rectangle { height: 8px; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        width: 44px;
+                        height: 40px;
+                        background: #1f2937;
+                        border-radius: 8px;
+                        Text { text: "File"; font-size: 11px; color: #f9fafb; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.pick-media(); } }
+                    }
+                    Rectangle {
+                        width: 44px;
+                        height: 40px;
+                        background: #1f2937;
+                        border-radius: 8px;
+                        Text { text: "Voice"; font-size: 11px; color: #f9fafb; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.pick-voice(); } }
+                    }
+                    Rectangle {
+                        width: 44px;
+                        height: 40px;
+                        background: #1f2937;
+                        border-radius: 8px;
+                        Text { text: "GIF"; font-size: 12px; color: #f9fafb; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { show-gif-picker = !show-gif-picker; show-sticker-picker = false; } }
+                    }
+                    Rectangle {
+                        width: 44px;
+                        height: 40px;
+                        background: #1f2937;
+                        border-radius: 8px;
+                        Text { text: "Sticker"; font-size: 11px; color: #f9fafb; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { show-sticker-picker = !show-sticker-picker; show-gif-picker = false; } }
+                    }
+                    TextInput {
+                        text <=> message-input;
+                        font-size: 14px;
+                        color: #f9fafb;
+                    }
+                    Rectangle {
+                        width: 70px;
+                        height: 40px;
+                        background: #2563eb;
+                        border-radius: 8px;
+                        Text { text: "Send"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.send-message(message-input); message-input = ""; } }
+                    }
+                }
+                if error-text != "": Text {
+                    text: error-text;
+                    font-size: 12px;
+                    color: #f87171;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Text • replies • reactions • voice • files • images • video • GIF • stickers — all peer-to-peer, end-to-end encrypted. Text limit 64 KiB, files up to 100 MiB sent in 64 KiB chunks.";
+                    font-size: 11px;
+                    color: #6b7280;
+                    wrap: word-wrap;
+                }
+            }
+
+            // Contacts page
+            if current-page == "contacts": VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+                Text { text: "Contacts"; font-size: 20px; font-weight: 700; color: #f9fafb; }
+                Text { text: "Paste a peer's invite (endpoint id, optionally with direct addresses) to add them."; font-size: 13px; color: #9ca3af; wrap: word-wrap; }
+                Text { text: "Invite:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput {
+                    text <=> invite-input;
+                    font-size: 13px;
+                    color: #f9fafb;
+                }
+                Text { text: "Display name (optional):"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput {
+                    text <=> contact-name-input;
+                    font-size: 13px;
+                    color: #f9fafb;
+                }
+                Rectangle {
+                    width: 180px; height: 40px; background: #2563eb; border-radius: 8px;
+                    Text { text: "Add Contact"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.add-contact(invite-input, contact-name-input); } }
+                }
+                if error-text != "": Text {
+                    text: error-text;
+                    font-size: 12px;
+                    color: #f87171;
+                    wrap: word-wrap;
+                }
+                for contact in contacts: Rectangle {
+                    height: 48px;
+                    background: #1f2937;
+                    border-radius: 8px;
+                    VerticalLayout {
+                        padding-left: 8px;
+                        Text { text: contact.name; font-size: 14px; font-weight: 600; color: #f9fafb; }
+                        Text { text: contact.peer-id; font-size: 11px; color: #9ca3af; }
+                    }
+                }
+                Rectangle {
+                    width: 120px; height: 40px; background: #374151; border-radius: 8px;
+                    Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { current-page = "chats"; root.back-to-chats(); } }
+                }
+            }
+
+            // Call screen
+            if current-page == "call": VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                alignment: center;
+                Text {
+                    text: call-peer;
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: #f9fafb;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: call-state;
+                    font-size: 16px;
+                    color: #9ca3af;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Video preview appears here when capture is available. Audio: Opus 48 kHz. Video: up to 4K, device permitting.";
+                    font-size: 12px;
+                    color: #6b7280;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: center;
+                    Rectangle {
+                        width: 100px; height: 40px; background: #374151; border-radius: 8px;
+                        Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.toggle-mute(); } }
+                    }
+                    Rectangle {
+                        width: 110px; height: 40px; background: #374151; border-radius: 8px;
+                        Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.toggle-camera(); } }
+                    }
+                    Rectangle {
+                        width: 130px; height: 40px; background: #374151; border-radius: 8px;
+                        Text { text: call-sharing ? "Stop sharing" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.toggle-screen-share(); } }
+                    }
+                    Rectangle {
+                        width: 100px; height: 40px; background: #dc2626; border-radius: 8px;
+                        Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.end-call(); current-page = "chats"; } }
+                    }
+                }
+                if error-text != "": Text {
+                    text: error-text;
+                    font-size: 12px;
+                    color: #f87171;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+
+            // Settings / identity
+            if current-page == "settings": VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+                Text { text: "Settings & identity"; font-size: 20px; font-weight: 700; color: #f9fafb; }
+                Text { text: "No account. No phone number. Your identity is your public key."; font-size: 13px; color: #9ca3af; wrap: word-wrap; }
+                Text { text: "Fingerprint:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                Text { text: my-fingerprint; font-size: 12px; color: #9ca3af; wrap: word-wrap; }
+                Text { text: "Safety number:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                Text { text: my-safety-number; font-size: 12px; color: #9ca3af; wrap: word-wrap; }
+                Text { text: "Display name:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput { text <=> display-name; font-size: 13px; color: #f9fafb; }
+                Text { text: "Max video quality (720p, 1080p or 4k):"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput { text <=> max-video-quality; font-size: 13px; color: #f9fafb; }
+                Text { text: "Relay URL (custom user-run relay, empty for none):"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput { text <=> relay-url; font-size: 13px; color: #f9fafb; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 170px; height: 36px; background: notifications ? #2563eb : #374151; border-radius: 8px;
+                        Text { text: notifications ? "Notifications: on" : "Notifications: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { notifications = !notifications; } }
+                    }
+                    Rectangle {
+                        width: 170px; height: 36px; background: read-receipts ? #2563eb : #374151; border-radius: 8px;
+                        Text { text: read-receipts ? "Read receipts: on" : "Read receipts: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { read-receipts = !read-receipts; } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 170px; height: 36px; background: typing-indicators ? #2563eb : #374151; border-radius: 8px;
+                        Text { text: typing-indicators ? "Typing indicators: on" : "Typing indicators: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { typing-indicators = !typing-indicators; } }
+                    }
+                    Rectangle {
+                        width: 170px; height: 36px; background: use-relay ? #2563eb : #374151; border-radius: 8px;
+                        Text { text: use-relay ? "Opt-in relay: on" : "Opt-in relay: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { use-relay = !use-relay; } }
+                    }
+                }
+                Rectangle {
+                    width: 180px; height: 40px; background: #2563eb; border-radius: 8px;
+                    Text { text: "Save settings"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.save-settings(display-name, notifications, read-receipts, typing-indicators, max-video-quality, relay-url, use-relay); } }
+                }
+                Text { text: "Your invite (share this text with a peer so they can add you):"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput {
+                    text <=> invite-text;
+                    font-size: 12px;
+                    color: #9ca3af;
+                    read-only: true;
+                }
+                Rectangle {
+                    width: 180px; height: 40px; background: #2563eb; border-radius: 8px;
+                    Text { text: "Copy invite link"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.copy-invite(); } }
+                }
+                Rectangle {
+                    width: 200px; height: 40px; background: #374151; border-radius: 8px;
+                    Text { text: "Verify safety number"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.verify-safety(); } }
+                }
+                Text { text: "Backup passphrase:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput { text <=> backup-passphrase; font-size: 13px; color: #f9fafb; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 150px; height: 40px; background: #2563eb; border-radius: 8px;
+                        Text { text: "Export backup"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.export-backup(); } }
+                    }
+                    Rectangle {
+                        width: 150px; height: 40px; background: #374151; border-radius: 8px;
+                        Text { text: "Import backup"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.import-backup(); } }
+                    }
+                }
+                if error-text != "": Text {
+                    text: error-text;
+                    font-size: 12px;
+                    color: #f87171;
+                    wrap: word-wrap;
+                }
+                Text { text: "Relay: off by default (local / direct only). Enable the opt-in relay only if you need NAT traversal."; font-size: 12px; color: #6b7280; wrap: word-wrap; }
+                Rectangle {
+                    width: 120px; height: 40px; background: #374151; border-radius: 8px;
+                    Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { current-page = "chats"; root.back-to-chats(); } }
+                }
+            }
+        }
+    }
+}
