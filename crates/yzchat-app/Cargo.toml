@@ -47,6 +47,9 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
 slint = "1.19"
+# Direct dependency for voice notes: `OpusAudio::with_channels`
+# takes `opus::Channels`, so the app crate names the type itself.
+opus = "0.4"
 dirs = "7"
 argon2 = "0.6"
 keyring = "4"
@@ -60,6 +63,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # AsyncFilePickerDialogImpl` not satisfied), so the app must not
 # depend on it directly; robius gates rfd to desktop internally.
 robius-file-picker = "0.3.1"
+# QR code for the invite link (`src/invite_qr.rs`), rendered to a
+# grayscale PNG the UI shows next to the invite text. Only the
+# matrix is needed, so the `image`/`svg`/`pic`/`eps` default
+# features are off: they would drag the `image` crate (and its
+# fax/tiff decoders) into the APK for nothing.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+png = "0.18"
 
 [build-dependencies]
 slint-build = "1.19"
@@ -75,6 +85,11 @@ android-activity = "0.6"
 jni = "0.22"
 ndk = "0.9"
 
+# Clipboard on desktop (`src/lib.rs` uses arboard there; Android
+# uses the JNI ClipboardManager in `src/android.rs`).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = "3"
+
 # cargo-apk2 packaging configuration (no Gradle, no Kotlin, no Java).
 # The APK is built from the cdylib library target (see android/README.md
 # for the wiring) with the hand-written manifest copied verbatim via
@@ -84,6 +99,11 @@ ndk = "0.9"
 package = "org.yzchat"
 build_targets = ["aarch64-linux-android"]
 manifest_override = "android/AndroidManifest.xml"
+# Java sources compiled into DEX by cargo-apk2 (no Gradle/Kotlin):
+# the foreground call service and the MediaProjection capture
+# activity (see android/java/org/yzchat/). They are only compiled
+# for the APK; host builds never touch them.
+java_sources = "android/java"
 use_aapt2 = true
 resources = "android/res"
 assets = "assets"
@@ -124,7 +144,15 @@ name = "android.permission.ACCESS_NETWORK_STATE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_WIFI_STATE"
 [[package.metadata.android.uses_permission]]
+name = "android.permission.CHANGE_WIFI_MULTICAST_STATE"
+[[package.metadata.android.uses_permission]]
 name = "android.permission.FOREGROUND_SERVICE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_MICROPHONE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_CAMERA"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.CAMERA"
 [[package.metadata.android.uses_permission]]
