@@ -247,8 +247,14 @@ impl VideoCapture for NokhwaCamera {
 /// monitor listed). Each frame is a fresh `capture_image()` call,
 /// so the returned frame is the screen as it is right now; the
 /// frame records `format = "RGBA"` with the image's width/height.
+///
+/// Only the monitor's numeric id is stored here, and the live
+/// `xcap::Monitor` is re-resolved from `Monitor::all()` on every
+/// frame. Holding a `Monitor` directly would make this struct
+/// non-`Send` on Windows, where a monitor wraps an `HMONITOR`
+/// (`*mut c_void`), while `ScreenCapture` requires `Send`.
 pub struct XcapScreen {
-    monitor: Option<xcap::Monitor>,
+    monitor_id: Option<u32>,
     fps: u32,
     stopped: bool,
 }
@@ -258,23 +264,39 @@ impl Debug for XcapScreen {
         f.debug_struct("XcapScreen")
             .field("fps", &self.fps)
             .field("stopped", &self.stopped)
-            .field("has_monitor", &self.monitor.is_some())
+            .field("has_monitor", &self.monitor_id.is_some())
             .finish()
     }
 }
 
-/// Select the primary monitor, falling back to the first listed.
-fn select_primary_monitor() -> Result<xcap::Monitor, CaptureError> {
+/// Select the id of the primary monitor, falling back to the first
+/// monitor listed.
+fn select_primary_monitor_id() -> Result<u32, CaptureError> {
     let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Unavailable(e.to_string()))?;
     for monitor in &monitors {
         if monitor.is_primary().unwrap_or(false) {
-            return Ok(monitor.clone());
+            return monitor
+                .id()
+                .map_err(|e| CaptureError::Unavailable(e.to_string()));
         }
     }
     monitors
         .into_iter()
         .next()
-        .ok_or_else(|| CaptureError::Unavailable("no monitors found".to_string()))
+        .ok_or_else(|| CaptureError::Unavailable("no monitors found".to_string()))?
+        .id()
+        .map_err(|e| CaptureError::Unavailable(e.to_string()))
+}
+
+/// Re-resolve the live `xcap::Monitor` for a stored monitor id.
+/// Monitors can be unplugged between frames, so a stored id may
+/// stop resolving; that is reported as a device error, never faked.
+fn resolve_monitor(monitor_id: u32) -> Result<xcap::Monitor, CaptureError> {
+    let monitors = xcap::Monitor::all().map_err(|e| CaptureError::Device(e.to_string()))?;
+    monitors
+        .into_iter()
+        .find(|monitor| monitor.id().is_ok_and(|id| id == monitor_id))
+        .ok_or_else(|| CaptureError::Device(format!("monitor {monitor_id} is no longer available")))
 }
 
 impl XcapScreen {
@@ -286,7 +308,7 @@ impl XcapScreen {
     /// error text when no monitor is available.
     pub fn new() -> Result<Self, CaptureError> {
         Ok(Self {
-            monitor: Some(select_primary_monitor()?),
+            monitor_id: Some(select_primary_monitor_id()?),
             fps: 0,
             stopped: false,
         })
@@ -301,8 +323,8 @@ impl XcapScreen {
 
 impl ScreenCapture for XcapScreen {
     fn start(&mut self, fps: u32) -> Result<(), CaptureError> {
-        self.monitor =
-            Some(select_primary_monitor().or_else(|err| self.monitor.take().ok_or(err))?);
+        self.monitor_id =
+            Some(select_primary_monitor_id().or_else(|err| self.monitor_id.take().ok_or(err))?);
         self.fps = fps;
         self.stopped = false;
         Ok(())
@@ -312,9 +334,10 @@ impl ScreenCapture for XcapScreen {
         if self.stopped {
             return Ok(None);
         }
-        let Some(monitor) = self.monitor.as_ref() else {
+        let Some(monitor_id) = self.monitor_id else {
             return Ok(None);
         };
+        let monitor = resolve_monitor(monitor_id)?;
         let image = monitor
             .capture_image()
             .map_err(|e| CaptureError::Device(e.to_string()))?;
@@ -440,6 +463,18 @@ mod tests {
                 assert_ne!(err.to_string(), "");
             }
         }
+    }
+
+    #[test]
+    fn screen_capture_is_send() {
+        // Regression test for the Windows CI failure: `XcapScreen`
+        // used to hold an `xcap::Monitor`, which on Windows wraps an
+        // `HMONITOR` (`*mut c_void`) and is not `Send`, while the
+        // `ScreenCapture` trait requires `Send`. Storing only the
+        // monitor id keeps the struct `Send` on every platform.
+        fn assert_send<T: Send>() {}
+        assert_send::<XcapScreen>();
+        assert_send::<Box<dyn ScreenCapture>>();
     }
 
     #[test]
