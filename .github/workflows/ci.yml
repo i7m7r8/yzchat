@@ -110,7 +110,7 @@ jobs:
       - run: cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -p yzchat-media --target aarch64-linux-android
 
   android-apk:
-    name: Android APK (aarch64, debug)
+    name: Android APK (aarch64, release)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -153,13 +153,30 @@ jobs:
           echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
-      # cargo-apk2 signs the debug APK with a debug keystore, which
-      # needs keytool (Java). The runner normally ships one; install a
-      # headless JRE only if it is missing.
-      - name: Ensure keytool is available for debug signing
-        run: command -v keytool || (sudo apt-get update && sudo apt-get install -y default-jre-headless)
       - name: Install cargo-ndk and cargo-apk2
         run: cargo install cargo-ndk cargo-apk2 --locked
+      # Release signing: cargo-apk2 signs the release APK with the
+      # keystore named by CARGO_APK_RELEASE_KEYSTORE /
+      # CARGO_APK_RELEASE_KEYSTORE_PASSWORD (it errors
+      # MissingReleaseKey without them). The keystore itself is a
+      # JKS generated once (alias yzchat, self-signed, valid until
+      # 2054-04-16) and stored as GitHub Actions secrets
+      # ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD /
+      # ANDROID_KEY_ALIAS. The keystore file and its password live
+      # with the owner — losing them means the app can never be
+      # updated with the same signing key.
+      - name: Restore release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "ANDROID_KEYSTORE_BASE64 secret is missing"; exit 1; }
+          test -n "$KEYSTORE_PASS" || { echo "ANDROID_KEYSTORE_PASSWORD secret is missing"; exit 1; }
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/yzchat-release.keystore"
+          test -s "$RUNNER_TEMP/yzchat-release.keystore" || { echo "decoded keystore is empty"; exit 1; }
+          echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/yzchat-release.keystore" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          echo "release keystore restored"
       # The app lives in `src/lib.rs` (cdylib `[lib]` target) with
       # `android_main` in `src/android.rs`, so this job builds the APK.
       # The desktop binary is the separate `crates/yzchat-desktop`
@@ -169,7 +186,7 @@ jobs:
       # link fails with "unable to find library -laaudio", so pin the
       # platform to the app's minSdk (26).
       - name: Build the Android shared library
-        run: cargo ndk --platform 26 -t aarch64-linux-android build -p yzchat-app --lib
+        run: cargo ndk --platform 26 -t aarch64-linux-android build --release -p yzchat-app --lib
       # The Slint Android renderer is Skia (C++), and skia-bindings
       # 0.157.0 defaults to a prebuilt Skia binary compiled with AOSP
       # clang 21 against 2026-era libc++ headers, in which `std::hash`
@@ -203,7 +220,7 @@ jobs:
       # proven resolvable — this audit is what proves they are.
       - name: Check libyzchat.so defines __hash_memory
         run: |
-          SO=target/aarch64-linux-android/debug/libyzchat.so
+          SO=target/aarch64-linux-android/release/libyzchat.so
           STAGED=crates/yzchat-app/android/runtime-libs/arm64-v8a/libc++_shared.so
           NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
           test -f "$SO" || { echo "libyzchat.so missing at $SO"; exit 1; }
@@ -217,7 +234,7 @@ jobs:
           done)
           test -z "$MISSING" || { echo "FATAL: undefined __ndk1 symbols with no provider in libyzchat.so or libc++_shared.so:"; echo "$MISSING"; exit 1; }
           echo "all undefined __ndk1 symbols are provided"
-      - name: Package the debug APK
+      - name: Package the release APK
         working-directory: crates/yzchat-app
         # --lib scopes cargo-apk2's artifact iteration to the lib:
         # without it, it iterates every artifact in the package and
@@ -226,7 +243,12 @@ jobs:
         # even signed before the second, bin-artifact pass panicked).
         # The bin now lives in the separate crates/yzchat-desktop
         # package, so this is belt-and-braces.
-        run: cargo apk2 build --lib --target aarch64-linux-android
+        # --release builds with the size-optimized [profile.release]
+        # (opt-level "z", fat LTO, strip) and signs with the release
+        # keystore restored above (CARGO_APK_RELEASE_KEYSTORE).
+        # The manifest is generated non-debuggable for release
+        # (debuggable = false in the app Cargo.toml metadata).
+        run: cargo apk2 build --release --lib --target aarch64-linux-android
       # Proves the fix landed in the artifact: the APK must contain
       # the staged libc++_shared.so next to libyzchat.so, and the
       # APK's own libyzchat.so must define __hash_memory (the shim)
@@ -248,8 +270,24 @@ jobs:
           "$NM" -D --defined-only "$TMPDIR/lib/arm64-v8a/libyzchat.so" | grep -q " T _ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: APK libyzchat.so does not define __hash_memory — the shim is missing from the shipped library"; exit 1; }
           "$NM" -D --undefined-only "$TMPDIR/lib/arm64-v8a/libyzchat.so" | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" && { echo "FATAL: APK libyzchat.so still has an undefined __hash_memory reference"; exit 1; }
           echo "APK libyzchat.so defines __hash_memory (shim present)"
+      # Proves the release APK is really signed with the release
+      # keystore (not a debug key) and is not debuggable: apksigner
+      # verify must pass with the yzchat signer certificate, and
+      # aapt2 badging must not list application-debuggable.
+      - name: Verify release signature
+        run: |
+          APK=$(find target -name '*.apk' -path '*apk*' | head -n 1)
+          test -n "$APK" || { echo "no APK found under target"; exit 1; }
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
+          grep -q "CN=yzchat" /tmp/apksigner-verify.txt || { echo "FATAL: APK is not signed with the yzchat release certificate"; exit 1; }
+          echo "APK is signed with the yzchat release key"
+          AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          "$AAPT2" dump badging "$APK" | grep -q "application-debuggable" && { echo "FATAL: release APK is debuggable"; exit 1; }
+          echo "APK is not debuggable"
+          ls -l "$APK"
       # Runs even when the packaging step fails: the signed APK is
-      # already written to target/debug/apk/ before cargo-apk2's
+      # already written to target/release/apk/ before cargo-apk2's
       # post-sign pass, so a late panic must not lose the artifact.
       # Still fails the job when no APK exists (early failure).
       - name: Locate the built APK
