@@ -186,7 +186,7 @@ required = false
 label = "yzchat"
 icon = "@mipmap/ic_launcher"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar"
-debuggable = true
+debuggable = false
 uses_cleartext_traffic = false
 
 [[package.metadata.android.application.activity]]
