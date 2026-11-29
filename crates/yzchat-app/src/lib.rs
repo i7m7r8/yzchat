@@ -62,6 +62,17 @@ use yzchat_store::Store;
 #[allow(dead_code)]
 mod android;
 
+/// libc++ `__hash_memory` compatibility shim (`src/libcxx_hash_memory.rs`):
+/// defines the one libc++ symbol the prebuilt Skia binary needs on
+/// Android (`std::__ndk1::__hash_memory`, missing from NDK 27.2's
+/// libc++) as CityHash64, exported from `libyzchat.so` itself. The
+/// exported symbol is Android-gated inside the module; the hash
+/// itself is platform-independent and unit-tested on host. Declared
+/// unconditionally so those tests run, with dead-code warnings
+/// allowed here as for `mod android` above.
+#[allow(dead_code)]
+mod libcxx_hash_memory;
+
 slint::include_modules!();
 
 /// Maximum text message size: 64 KiB.
