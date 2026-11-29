@@ -160,6 +160,7 @@ pub struct NokhwaCamera {
     height: u32,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Debug for NokhwaCamera {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NokhwaCamera")
