@@ -86,6 +86,20 @@ export component AppWindow inherits Window {
     in-out property <bool> use-relay: false;
     in-out property <string> backup-passphrase: "";
 
+    // identity passphrase (settings): the new passphrase, and the
+    // current one when the store is already protected.
+    in-out property <string> identity-passphrase: "";
+    in-out property <string> identity-current-passphrase: "";
+    in-out property <bool> store-passphrase-protected: false;
+    in-out property <string> passphrase-status: "";
+
+    // unlock screen: shown instead of the app while the store is
+    // passphrase-protected and no passphrase was available at
+    // startup (Android has no terminal for the stdin prompt).
+    in-out property <bool> locked: false;
+    in-out property <string> unlock-passphrase: "";
+    in-out property <string> unlock-error: "";
+
     in-out property <[ChatItem]> chats: [];
     in-out property <[MessageItem]> messages: [];
     in-out property <[ContactItem]> contacts: [];
@@ -121,6 +135,8 @@ export component AppWindow inherits Window {
     callback toggle-camera();
     callback toggle-screen-share();
     callback save-settings(string, bool, bool, bool, string, string, bool);
+    callback set-identity-passphrase(string, string);
+    callback unlock(string);
     callback export-backup();
     callback import-backup();
     callback verify-safety();
@@ -128,7 +144,29 @@ export component AppWindow inherits Window {
     callback open-settings();
     callback back-to-chats();
 
-    HorizontalLayout {
+    // ---- unlock screen (store is passphrase-protected) ----
+    if locked: VerticalLayout {
+        alignment: center;
+        padding: 40px;
+        spacing: 12px;
+        Text { text: "yzchat is locked"; font-size: 22px; font-weight: 700; color: #f9fafb; horizontal-alignment: center; }
+        Text { text: "This identity is protected by a passphrase. Enter it to unlock."; font-size: 13px; color: #9ca3af; wrap: word-wrap; horizontal-alignment: center; }
+        TextInput { text <=> unlock-passphrase; input-type: password; font-size: 14px; color: #f9fafb; }
+        Rectangle {
+            width: 180px; height: 40px; background: #2563eb; border-radius: 8px;
+            Text { text: "Unlock"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+            TouchArea { clicked => { root.unlock(unlock-passphrase); } }
+        }
+        if unlock-error != "": Text {
+            text: unlock-error;
+            font-size: 12px;
+            color: #f87171;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+
+    if !locked: HorizontalLayout {
         // ---- sidebar ----
         Rectangle {
             width: 260px;
@@ -725,6 +763,17 @@ export component AppWindow inherits Window {
                         TouchArea { clicked => { root.import-backup(); } }
                     }
                 }
+                Text { text: "Identity passphrase"; font-size: 15px; font-weight: 700; color: #f9fafb; }
+                if store-passphrase-protected: Text { text: "This identity is protected by a passphrase; it is asked for on launch."; font-size: 12px; color: #9ca3af; wrap: word-wrap; }
+                if !store-passphrase-protected: Text { text: "Set a passphrase to protect this identity on this device; it is asked for on launch. It encrypts the identity with Argon2id, exactly as the command-line prompt does. Nothing about your address or invite changes."; font-size: 12px; color: #9ca3af; wrap: word-wrap; }
+                if store-passphrase-protected: TextInput { text <=> identity-current-passphrase; input-type: password; font-size: 13px; color: #f9fafb; }
+                TextInput { text <=> identity-passphrase; input-type: password; font-size: 13px; color: #f9fafb; }
+                Rectangle {
+                    width: 180px; height: 40px; background: #2563eb; border-radius: 8px;
+                    Text { text: store-passphrase-protected ? "Change passphrase" : "Set passphrase"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.set-identity-passphrase(identity-current-passphrase, identity-passphrase); } }
+                }
+                if passphrase-status != "": Text { text: passphrase-status; font-size: 12px; color: #6ee7b7; wrap: word-wrap; }
                 if error-text != "": Text {
                     text: error-text;
                     font-size: 12px;
