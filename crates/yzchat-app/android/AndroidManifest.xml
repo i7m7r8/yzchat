@@ -13,9 +13,11 @@
   must match the cdylib library name ("yzchat" -> libyzchat.so); see
   crates/yzchat-app/android/README.md for the wiring that is still open.
 
-  `android:debuggable="true"` is intentional for the debug APK built by
-  CI. A release manifest must set it to false (or drop the attribute);
-  do not ship a release APK from this file unchanged.
+  `android:debuggable="false"`: this manifest is copied verbatim
+  into every APK cargo-apk2 builds (see the note above), and CI now
+  builds only the release APK — a debuggable release APK fails the
+  signature check (run #157). The `debuggable = false` in
+  crates/yzchat-app/Cargo.toml mirrors this; the two must stay in sync.
 
   `android:allowBackup="false"`: the encrypted store and its key file
   must never be copied off the device by Android auto-backup.
@@ -88,7 +90,7 @@
         android:label="yzchat"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-        android:debuggable="true"
+        android:debuggable="false"
         android:allowBackup="false"
         android:usesCleartextTraffic="false">
 
