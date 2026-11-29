@@ -120,15 +120,32 @@ default (`cc` 1.12, `get_cpp_link_stdlib`), so `libyzchat.so` has a
 dynamic dependency on `libc++_shared.so`. libc++ is **not** a system
 library: the copy the NDK links against is not the copy the OS ships,
 and the OS copy must never be relied on — on run #132's device
-(Android 16) the platform copy lacked
-`std::__ndk1::__hash_memory`, so the app crashed instantly at load:
+(Android 16) the app crashed instantly at load:
 
 ```
 java.lang.UnsatisfiedLinkError: dlopen failed: cannot locate symbol
 "_ZNSt6__ndk113__hash_memoryEPKvm" referenced by ".../lib/arm64/libyzchat.so"
 ```
 
-The fix, all in the normal cargo-apk2 flow:
+The fix is **not** the bundled libc++ — run #136 proved NDK 27.2's
+`libc++_shared.so` does not export `__hash_memory` at all. The
+prebuilt Skia binary (`skia-bindings` 0.157.0 `binary-cache`) was
+compiled with AOSP clang 21 against 2026-era libc++ headers, in which
+`std::hash` calls the external `std::__ndk1::__hash_memory`, while
+NDK 27.2's libc++ (LLVM 18) has no such symbol: it left libc++ years
+before LLVM 17 and only came back in LLVM 21/AOSP, which no released
+NDK ships. No NDK's libc++ can satisfy the reference, and neither can
+the platform's `libc++.so` (it mangles the symbol under `std::__1`,
+not `std::__ndk1`). So the app defines the symbol itself:
+`src/libcxx_hash_memory.rs` exports
+`_ZNSt6__ndk113__hash_memoryEPKvm` from `libyzchat.so` on Android,
+implemented as CityHash64 — the algorithm libc++'s `__hash_memory`
+computes. See that file for the full mechanism, the rejected
+alternatives (from-source Skia build, older NDK, dropping Skia) and
+the removal condition.
+
+The bundled libc++ is still shipped, because the library may need the
+shared runtime:
 
 - `[package.metadata.android]` sets `runtime_libs =
   "android/runtime-libs"`: cargo-apk2 copies
@@ -136,11 +153,15 @@ The fix, all in the normal cargo-apk2 flow:
 - The CI `android-apk` job stages the exact NDK 27.2 copy
   (`$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/
   usr/lib/aarch64-linux-android/libc++_shared.so`) into
-  `android/runtime-libs/arm64-v8a/` before packaging, and fails the
-  job if `llvm-readelf` does not find `__hash_memory` in it — that
-  check is what proves the staged copy can satisfy the library.
+  `android/runtime-libs/arm64-v8a/` before packaging.
+- A CI step then checks with `llvm-nm -D` that the built
+  `libyzchat.so` **defines** `__hash_memory` (the shim) and has no
+  undefined reference to it, and audits every other undefined
+  `std::__ndk1` symbol against `libyzchat.so` itself and the staged
+  `libc++_shared.so` — that is what proves the library can load.
 - A second CI step lists the finished APK and fails the job if
-  `lib/arm64-v8a/libc++_shared.so` is not in it.
+  `lib/arm64-v8a/libc++_shared.so` is not in it, and re-checks the
+  APK's own `libyzchat.so` for the defined shim symbol.
 
 `android/runtime-libs/` is populated by CI and intentionally not
 committed (a `.gitkeep` keeps the directory in the repo). Never
@@ -172,13 +193,15 @@ camera or microphone, and calls check the runtime grants first.
 
 ## Honest limits
 
-- **Launch crash, run #132 — fixed by bundling libc++.** The first
-  green APK (run #132) built, installed, and crashed instantly at
-  load: `libyzchat.so` needs `libc++_shared.so`, the APK did not
-  contain it, and the device's platform copy lacked
-  `__hash_memory`. The fix (see "C++ runtime" above) stages the NDK
-  27.2 `libc++_shared.so` into the APK and verifies it in CI; it is
-  only proven by a device run of the next green APK.
+- **Launch crash, run #132 — fixed by a libc++ symbol shim.**
+  The first green APK (run #132) built, installed, and crashed
+  instantly at load: the prebuilt Skia binary references
+  `std::__ndk1::__hash_memory`, which neither NDK 27.2's libc++ nor
+  any bundled copy provides. The fix (see "C++ runtime" above) is
+  `src/libcxx_hash_memory.rs`, which defines the symbol in
+  `libyzchat.so` itself as CityHash64; CI proves it with `llvm-nm -D`
+  on the built library and on the APK's copy. It is only proven on a
+  device by a run of the next green APK.
 - **Store key on Android.** keyring 4.2 declares an Android Keystore
   backend, but it has never been exercised by this app on a device.
   The guaranteed path is the encrypted-file fallback the app already
