@@ -12,6 +12,9 @@ crates/yzchat-app/android/
 ├── AndroidManifest.xml        # authoritative manifest (org.yzchat, 0.1.0)
 ├── README.md                  # this file
 ├── make_icon.py               # regenerates res/ from assets/stickers/rocket.png
+├── java/org/yzchat/           # Java sources cargo-apk2 compiles into DEX
+│   ├── CallService.java       # foreground service for active calls
+│   └── ScreenCaptureActivity.java  # MediaProjection permission flow + frames
 └── res/
     └── mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/
         └── ic_launcher.png    # launcher icon, 48-192 px
@@ -173,23 +176,61 @@ job; it is not used here because its NDK lookup path could not be
 verified from its source, and the runner carries two NDKs — the
 explicit `runtime_libs` staging above names the exact file.)
 
+## Java sources (cargo-apk2 `java_sources`)
+
+Pure Rust only — except for two things Android cannot do from
+native code at all, which live in `android/java/org/yzchat/` and
+are compiled into DEX by cargo-apk2 (`java_sources =
+"android/java"` in `[package.metadata.android]`; cargo-apk2 runs
+`javac` + `d8`, so the CI runner needs a JDK):
+
+- `CallService.java` — a manifest-declared foreground `Service`
+  for active calls. Started from Rust (`start_call_service` /
+  `stop_call_service` in `src/android.rs`, via
+  `startForegroundService`). Holds a partial wake lock and posts
+  an ongoing call notification (channel `yzchat-call`), so a call
+  survives the app being backgrounded. `foregroundServiceType=
+  "microphone|camera"` in the manifest.
+- `ScreenCaptureActivity.java` — a transparent activity for the
+  MediaProjection permission flow. Started from Rust
+  (`start_android_screen_capture`), it shows only the system
+  capture dialog, then finishes; the capture lives on in its
+  static `MediaProjection` / `VirtualDisplay` / `ImageReader`
+  until Rust calls `stopCapture()`. Each frame is forwarded to the
+  native `onFrame(int, int, byte[], byte[], byte[])` method that
+  Rust registers with `register_native_methods` — the three byte
+  arrays are the Y, U, V planes tightly packed (I420 layout), so
+  Rust converts them with `yzchat_media::yuv420_to_rgba`.
+
+Both classes are `exported="false"`: only this app uses them. The
+Java cannot be compiled on a machine without a JDK (there is none
+here), so it is only proven by the CI APK build and a device run.
+
 ## Permissions
 
 Declared in `AndroidManifest.xml` and mirrored in
 `[package.metadata.android]` in `Cargo.toml`:
 
 - Install-time: `INTERNET`, `ACCESS_NETWORK_STATE`,
-  `ACCESS_WIFI_STATE`, `FOREGROUND_SERVICE`.
+  `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE` (the Wi-Fi
+  multicast lock mDNS needs), `FOREGROUND_SERVICE` plus the typed
+  `FOREGROUND_SERVICE_MICROPHONE` / `FOREGROUND_SERVICE_CAMERA` /
+  `FOREGROUND_SERVICE_MEDIA_PROJECTION`.
 - Runtime (requested from Rust at startup, see `src/android.rs`):
   `CAMERA`, `RECORD_AUDIO` (calls), `POST_NOTIFICATIONS` (API 33+),
   `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` / `READ_MEDIA_AUDIO`
   (API 33+, picking existing media to send) and
-  `READ_EXTERNAL_STORAGE` capped at API 32 as the pre-33 companion.
+  `READ_EXTERNAL_STORAGE` capped at API 32 as the pre-33 companion
+  (only requested on API 32 and below — see
+  `runtime_permissions_for_sdk` in `src/android.rs`).
 
-`FOREGROUND_SERVICE` is declared for a future foreground call service;
-no foreground service is started by the app today. All hardware
-features are `required="false"`: messaging works on devices without a
-camera or microphone, and calls check the runtime grants first.
+The foreground call service is started from Rust for active calls
+(`start_call_service` / `stop_call_service`); the Wi-Fi multicast
+lock is acquired when mDNS starts and released when the app stops
+(`acquire_multicast_lock` / `release_multicast_lock`). All
+hardware features are `required="false"`: messaging works on
+devices without a camera or microphone, and calls check the
+runtime grants first (`call_permissions_granted`).
 
 ## Honest limits
 
@@ -233,11 +274,27 @@ camera or microphone, and calls check the runtime grants first.
   store key (`key-wrap.bin`) the command-line prompt uses, so the
   identity, endpoint id and invite never change. The unlock screen
   itself is only proven by a real APK build / device run.
-- **Camera/mic/screen capture.** The media layer's capture backends
-  are platform traits; the Android capture backend is not built yet,
-  so calls on Android can signal and connect but cannot capture local
-  camera/mic frames until that backend lands. The permission plumbing
-  for it is in place.
+- **Camera/mic/screen capture.** The media layer now has real
+  Android backends, all pure Rust except the MediaProjection
+  activity above: AAudio mic/speaker (`yzchat-media`
+  `android_audio.rs`, API-26 calls only — the `VoiceCommunication`
+  preset and usage/content-type setters are API 28 and are
+  deliberately not requested, so the stream opens from API 26),
+  native Camera2 (`android_camera.rs`, `ACameraManager` +
+  `AImageReader`, YUV_420_888 → RGBA in Rust), and a MediaProjection
+  bridge (`start_android_screen_capture` in `src/android.rs` +
+  `ScreenCaptureActivity.java`). The call pipeline
+  (`MediaPipeline`) drives them: mic → Opus → audio track, remote
+  audio → Opus decode → speaker, camera/screen → local preview.
+  What is still missing, honestly: there is no VP8 encoder/decoder
+  in pure Rust in this tree, so camera frames are captured and
+  previewed but not VP8-encoded onto the video track, and remote
+  VP8 payloads are received and counted but not decoded. And none
+  of the Android backends has run on a device: the Rust modules
+  are type-checked for `aarch64-linux-android` against the vendored
+  `ndk` 0.9 / `ndk-sys` 0.6 APIs (scratch crate in `/tmp`, not in
+  the repo), the Java compiles only in CI, and the whole flow is
+  only proven by a real APK build / device run.
 - **Debug manifest.** `AndroidManifest.xml` sets
   `android:debuggable="true"` for the CI debug APK. A release APK
   must use a copy with that attribute removed or set to false, plus a

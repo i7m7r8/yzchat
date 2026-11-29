@@ -37,9 +37,17 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- Declared for a future foreground call service. No foreground
-         service is started by the app today; see android/README.md. -->
+    <!-- mDNS (LAN discovery) needs a Wi-Fi multicast lock, which
+         needs this permission; the lock is acquired from Rust when
+         mDNS starts (crates/yzchat-app/src/android.rs). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Foreground service for active calls, started from Rust
+         (org.yzchat.CallService, below). The typed permissions are
+         required on API 29+ for the matching foregroundServiceType. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- Runtime (dangerous) permissions: the app requests these at
          runtime from Rust (crates/yzchat-app/src/android.rs) and must
@@ -100,6 +108,27 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Foreground service for active calls, started from Rust
+             via startForegroundService (crates/yzchat-app/src/android.rs).
+             microphone|camera matches what a call uses; the service
+             holds a partial wake lock and posts an ongoing call
+             notification. Not exported: only this app starts it. -->
+        <service
+            android:name="org.yzchat.CallService"
+            android:foregroundServiceType="microphone|camera"
+            android:exported="false" />
+
+        <!-- Transparent activity for the MediaProjection permission
+             flow. It shows only the system capture dialog, then
+             finishes; the capture itself lives on in the activity's
+             static MediaProjection / VirtualDisplay / ImageReader
+             until Rust calls stopCapture(). Started from Rust
+             (start_android_screen_capture). Not exported. -->
+        <activity
+            android:name="org.yzchat.ScreenCaptureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
     </application>
 
