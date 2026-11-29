@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  yzchat Android manifest (package org.yzchat, version 0.1.0).
+
+  This file is the authoritative manifest for the APK. cargo-apk2 copies
+  it verbatim via `manifest_override` in crates/yzchat-app/Cargo.toml
+  ([package.metadata.android]); the same values are mirrored there
+  because cargo-apk2 still needs them for the build. If the two disagree,
+  this file wins at package time, so keep them in sync.
+
+  Activity: android.app.NativeActivity, the activity type Slint's
+  `backend-android-activity-06` backend supports. `android.app.lib_name`
+  must match the cdylib library name ("yzchat" -> libyzchat.so); see
+  crates/yzchat-app/android/README.md for the wiring that is still open.
+
+  `android:debuggable="true"` is intentional for the debug APK built by
+  CI. A release manifest must set it to false (or drop the attribute);
+  do not ship a release APK from this file unchanged.
+
+  `android:allowBackup="false"`: the encrypted store and its key file
+  must never be copied off the device by Android auto-backup.
+
+  `android:usesCleartextTraffic="false"`: all yzchat traffic is QUIC/TLS
+  to peers or an opt-in relay; the app never makes cleartext requests.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.yzchat"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="34" />
+
+    <!-- Install-time (normal) permissions: granted at install, the app
+         needs them from first launch for P2P networking. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Declared for a future foreground call service. No foreground
+         service is started by the app today; see android/README.md. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <!-- Runtime (dangerous) permissions: the app requests these at
+         runtime from Rust (crates/yzchat-app/src/android.rs) and must
+         cope when the user denies them.
+         CAMERA / RECORD_AUDIO: video and voice calls.
+         POST_NOTIFICATIONS (API 33+): message/call notifications.
+         READ_MEDIA_* (API 33+): picking existing photos, videos and
+         audio to send. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Pre-API-33 companion for picking files to send; the READ_MEDIA_*
+         permissions replace it on API 33+. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- All hardware features are required="false": messaging works on
+         devices without a camera or microphone, and the app checks the
+         runtime permissions before starting a call. -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.wifi"
+        android:required="false" />
+
+    <application
+        android:label="yzchat"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:debuggable="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false">
+
+        <activity
+            android:name="android.app.NativeActivity"
+            android:label="yzchat"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode">
+            <!-- NativeActivity loads lib<value>.so; this must stay in
+                 sync with the cdylib library name in Cargo.toml. -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="yzchat" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+    </application>
+
+</manifest>

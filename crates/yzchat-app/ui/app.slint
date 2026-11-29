@@ -3,7 +3,7 @@
 // No account, no phone number, no server. Identity is a public key;
 // the fingerprint and safety number are shown in Settings.
 //
-// Pages: "chats" | "contacts" | "settings" | "call"
+// Pages: "chats" | "contacts" | "groups" | "settings" | "call"
 // The Rust side (src/main.rs) wires the callbacks below to the
 // messaging / P2P / crypto / store layers. Chat, message and contact
 // lists start empty and are filled from the encrypted store; nothing
@@ -28,6 +28,25 @@ struct MessageItem {
 struct ContactItem {
     name: string,
     peer-id: string,
+    safety-number: string,
+}
+
+struct LanPeerItem {
+    name: string,
+    peer-id: string,
+    safety-number: string,
+}
+
+struct GroupMemberItem {
+    name: string,
+    peer-id: string,
+    selected: bool,
+}
+
+struct GroupItem {
+    id: string,
+    name: string,
+    members: string,
 }
 
 export component AppWindow inherits Window {
@@ -72,11 +91,23 @@ export component AppWindow inherits Window {
     in-out property <[ContactItem]> contacts: [];
     in-out property <[string]> sticker-names: [];
     in-out property <[string]> gif-names: [];
+    in-out property <[LanPeerItem]> lan-peers: [];
+    in-out property <string> lan-status: "LAN discovery is starting…";
+    in-out property <string> group-name-input: "";
+    in-out property <string> group-editing-id: "";
+    in-out property <[GroupMemberItem]> group-members: [];
+    in-out property <[GroupItem]> groups: [];
 
     // --- callbacks (wired from Rust) ---
     callback send-message(string);
     callback add-contact(string, string);
     callback select-chat(string);
+    callback refresh-lan-peers();
+    callback add-lan-peer(string);
+    callback toggle-group-member(string);
+    callback create-group(string);
+    callback select-group-for-edit(string);
+    callback update-group-members(string);
     callback react-to-message(string, string);
     callback set-reply(string);
     callback clear-reply();
@@ -183,6 +214,19 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                     TouchArea { clicked => { current-page = "contacts"; } }
+                }
+                Rectangle {
+                    height: 40px;
+                    background: #1f2937;
+                    border-radius: 8px;
+                    Text {
+                        text: "Groups";
+                        font-size: 14px;
+                        color: #f9fafb;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea { clicked => { current-page = "groups"; } }
                 }
                 Rectangle {
                     height: 40px;
@@ -419,13 +463,122 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
                 for contact in contacts: Rectangle {
-                    height: 48px;
+                    height: 64px;
                     background: #1f2937;
                     border-radius: 8px;
                     VerticalLayout {
                         padding-left: 8px;
                         Text { text: contact.name; font-size: 14px; font-weight: 600; color: #f9fafb; }
                         Text { text: contact.peer-id; font-size: 11px; color: #9ca3af; }
+                        Text { text: "Safety number: " + contact.safety-number; font-size: 11px; color: #93c5fd; wrap: word-wrap; }
+                    }
+                }
+                Text { text: "Nearby on LAN"; font-size: 16px; font-weight: 700; color: #f9fafb; }
+                Text { text: lan-status; font-size: 13px; color: #9ca3af; wrap: word-wrap; }
+                Rectangle {
+                    width: 180px; height: 36px; background: #374151; border-radius: 8px;
+                    Text { text: "Refresh nearby"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { root.refresh-lan-peers(); } }
+                }
+                if lan-peers.length == 0: Text {
+                    text: "No nearby peers found yet. Peers on the same network running yzchat appear here — add one to start a private conversation.";
+                    font-size: 13px; color: #9ca3af; wrap: word-wrap;
+                }
+                for peer in lan-peers: Rectangle {
+                    height: 64px;
+                    background: #1f2937;
+                    border-radius: 8px;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            Text { text: peer.name; font-size: 14px; font-weight: 600; color: #f9fafb; }
+                            Text { text: peer.peer-id; font-size: 11px; color: #9ca3af; }
+                            Text { text: "Safety number: " + peer.safety-number; font-size: 11px; color: #93c5fd; wrap: word-wrap; }
+                        }
+                        Rectangle {
+                            width: 70px; height: 36px; background: #2563eb; border-radius: 8px;
+                            Text { text: "Add"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.add-lan-peer(peer.peer-id); } }
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 120px; height: 40px; background: #374151; border-radius: 8px;
+                    Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea { clicked => { current-page = "chats"; root.back-to-chats(); } }
+                }
+            }
+
+            // Groups page
+            if current-page == "groups": VerticalLayout {
+                padding: 24px;
+                spacing: 10px;
+                Text { text: "Groups"; font-size: 20px; font-weight: 700; color: #f9fafb; }
+                Text { text: "Create a group, or edit an existing one. Group messages are encrypted under a shared group key, distributed to each member over their private 1:1 session."; font-size: 13px; color: #9ca3af; wrap: word-wrap; }
+                Text { text: "Group name:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                TextInput {
+                    text <=> group-name-input;
+                    font-size: 13px;
+                    color: #f9fafb;
+                }
+                Text { text: "Members — tap a contact to add or remove them:"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                if group-members.length == 0: Text {
+                    text: "No contacts yet. Add a contact first, then pick them here.";
+                    font-size: 13px; color: #9ca3af; wrap: word-wrap;
+                }
+                for member in group-members: Rectangle {
+                    height: 40px;
+                    background: member.selected ? #1e40af : #1f2937;
+                    border-radius: 8px;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        spacing: 8px;
+                        Text { text: member.selected ? "✓ " + member.name : member.name; font-size: 14px; color: #f9fafb; vertical-alignment: center; }
+                        Text { text: member.peer-id; font-size: 11px; color: #9ca3af; vertical-alignment: center; }
+                    }
+                    TouchArea { clicked => { root.toggle-group-member(member.peer-id); } }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 180px; height: 40px; background: #2563eb; border-radius: 8px;
+                        Text { text: "Create group"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.create-group(group-name-input); } }
+                    }
+                    Rectangle {
+                        width: 200px; height: 40px; background: #374151; border-radius: 8px;
+                        Text { text: "Save member changes"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { root.update-group-members(group-editing-id); } }
+                    }
+                }
+                if error-text != "": Text {
+                    text: error-text;
+                    font-size: 12px;
+                    color: #f87171;
+                    wrap: word-wrap;
+                }
+                Text { text: "Your groups — tap Edit to change members (adding or removing a member rotates the group key):"; font-size: 13px; font-weight: 600; color: #f9fafb; }
+                if groups.length == 0: Text {
+                    text: "No groups yet.";
+                    font-size: 13px; color: #9ca3af;
+                }
+                for group in groups: Rectangle {
+                    height: 56px;
+                    background: #1f2937;
+                    border-radius: 8px;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            Text { text: group.name; font-size: 14px; font-weight: 600; color: #f9fafb; }
+                            Text { text: group.members; font-size: 11px; color: #9ca3af; wrap: word-wrap; }
+                        }
+                        Rectangle {
+                            width: 70px; height: 36px; background: #374151; border-radius: 8px;
+                            Text { text: "Edit"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.select-group-for-edit(group.id); } }
+                        }
                     }
                 }
                 Rectangle {

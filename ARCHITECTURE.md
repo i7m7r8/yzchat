@@ -63,25 +63,26 @@ small and testable.
   A legacy version-1 file (public keys only) is replaced with a
   full identity on first load. The P2P node secret is derived
   from the store key, so the endpoint id — and therefore the
-  invite — is stable too in local mode. The app derives its
-  long-term X25519 secret from that node seed (Ed25519 -> X25519
-  conversion) and the peer's Montgomery public key from its
-  endpoint id, which is how ratchet sessions are established
-  without a handshake message.
-- A safety number needs both peers' identity fingerprints, but an
-  invite carries only the endpoint id, not the identity
-  fingerprint, so the app cannot compute a safety number from an
-  invite alone: it shows the stored number when one was exchanged
-  and explains the gap otherwise.
+  invite — is stable too in local mode.
+- A safety number needs both peers' identity fingerprints. A v2
+  invite carries the peer's fingerprint (`yzchat2:<endpoint>[...]
+  #<fingerprint>`), so the number is computed at add time; a v1
+  invite carries only the endpoint id, so the number is
+  unavailable until the fingerprint is exchanged (public identity
+  exchange, checked against the v2 fingerprint when present).
+  Public identities are exchanged first (`yzchat-public-identity-v1`)
+  and fingerprint-checked before any handshake runs.
 
 ## Message flow (1:1)
 
-1. First contact: exchange invites. The app establishes a Double
-   Ratchet session for the peer from a static Diffie-Hellman
-   exchange over the peers' endpoint keys (shared secret + opposite
-   initiator roles decided by comparing endpoint ids). That is an
-   adapter, not a full handshake: a real KEM + Noise handshake
-   exchanging fresh DH keys is the step that replaces it.
+1. First contact: exchange invites, then public identities
+   (`yzchat-public-identity-v1`, fingerprint-checked). The app
+   establishes a Double Ratchet session for the peer with a real
+   hybrid KEM (ML-KEM-768 + X25519) + Noise IK handshake
+   exchanging fresh ephemeral DH keys, signed with the hybrid
+   identity; the ratchet root is HKDF-derived from the handshake
+   hash + KEM secret. Sessions rekey after 100 messages or on
+   demand, and a full rekey runs a fresh handshake.
 2. The session is keyed by endpoint id, which is also the
    `MessagingSession` local peer id, so envelopes verify against
    the sender's endpoint id.
@@ -108,9 +109,12 @@ small and testable.
    verifies the BLAKE3 hash, saves the file under
    `downloads/` and persists media + message records. Text is
    limited to 64 KiB and files to 100 MiB, enforced in the app
-   layer. Media frames travel in clear over the QUIC transport
-   (QUIC TLS): unlike text, they are not ratchet-encrypted,
-   because the messaging layer has no media envelope type yet.
+   layer. Media frames are ratchet-encrypted too: each media chunk
+   is one encrypted `MediaFrame` (`yzchat-messaging::media`,
+   media sub-key HKDF-derived from the conversation ratchet root
+   / group key, AAD binds conversation + kind + seq + timestamp,
+   replay window 128), so media is end-to-end encrypted on top of
+   QUIC TLS, not sent in clear.
 
 ## Group flow
 
@@ -123,11 +127,12 @@ small and testable.
   changes rotate the key (`add_group_member` / `remove_group_member`
   bump the epoch; receivers reject messages from a stale epoch).
 - This is correct for small groups and simple to reason about.
-  Tested size: small groups (2–3 members in tests).
+  Tested size: 10 members, plus a 50-member in-memory
+  key-distribution stress test (363.6 ms).
 - It does **not** scale to thousands of members. A group ratchet
   (MLS-style tree) is future work; see README.
-- Group creation from the app UI is not wired yet, so groups are
-  used through the messaging layer today.
+- Group creation is wired in the app UI (Groups page: name,
+  member picker, create, add/remove members, group messages).
 
 ## Call flow
 
@@ -186,6 +191,60 @@ small and testable.
   passphrase-derived key, restores every record, and saves the
   restored identity. A wrong passphrase or tampered file fails
   authentication and restores nothing.
+
+## Android
+
+The app packages as a real APK with no Gradle, Kotlin or Java:
+[cargo-apk2](https://crates.io/crates/cargo-apk2) assembles it from
+the `libyzchat.so` cdylib, using the hand-written manifest in
+`crates/yzchat-app/android/AndroidManifest.xml` (package
+`org.yzchat`, version 0.1.0, min SDK 26, target SDK 34) copied
+verbatim via `manifest_override`. The full packaging guide — local
+build commands, permissions, icon, and limits — is in
+[`crates/yzchat-app/android/README.md`](crates/yzchat-app/android/README.md).
+
+- Entry point: `crates/yzchat-app/src/android.rs` (`android_main`,
+  Slint 1.19 `backend-android-activity-06` over
+  `android-activity` 0.6). It resolves the data directory to the
+  app's private internal data directory, installs the Slint Android
+  backend, requests the runtime permissions, and then runs the same
+  `main` as desktop — same store, identity, P2P node and Slint UI.
+  The APK contains the actual yzchat app, not a separate Android
+  app.
+- Data directory: the internal data directory itself, published as
+  `YZCHAT_DATA_DIR`, which the shared `resolve_data_dir` reads
+  first. Nothing is stored on shared storage.
+- Permissions: install-time `INTERNET`, `ACCESS_NETWORK_STATE`,
+  `ACCESS_WIFI_STATE`, `FOREGROUND_SERVICE`; runtime `CAMERA`,
+  `RECORD_AUDIO`, `POST_NOTIFICATIONS`, `READ_MEDIA_*` (plus
+  `READ_EXTERNAL_STORAGE` capped at API 32). The runtime ones are
+  requested from Rust through JNI
+  (`Activity.checkSelfPermission` / `requestPermissions`, posted to
+  the Java UI thread because `android_main` runs on a dedicated
+  thread); the grant result is not forwarded to Rust, so the app
+  re-checks before starting a call or picking media. All hardware
+  features are `required="false"`: messaging works without a camera
+  or microphone.
+- Store key: keyring 4.2 declares an Android Keystore backend, but
+  it has never been exercised by this app on a device, so the app
+  does not depend on it. The guaranteed path is the encrypted-file
+  fallback the app already implements — a fresh random key in
+  `store-key.bin` (0600) in the app-private internal data directory
+  — and the store, identity and backups stay ChaCha20-Poly1305
+  encrypted under keys derived from it, exactly as on desktop.
+  `android:allowBackup="false"` keeps Android auto-backup from
+  copying the private files off the device.
+- Assets: the sticker and GIF packs ship in the APK under `assets/`
+  and are readable through the NDK `AssetManager`
+  (`android::read_asset`); the desktop code path that reads them
+  from the crate directory cannot work on a device.
+- Not yet proven: no APK has been built or run (no NDK in this
+  sandbox; the CI `android-apk` job is the first real build), the
+  Android camera/mic/screen capture backend is not built yet, and
+  there is no passphrase entry UI on Android — first run without
+  `YZCHAT_PASSPHRASE` takes the generated-key path. CI builds
+  aarch64 only; armv7 is a one-line extension that has not been
+  verified.
 
 ## Threat model (summary)
 

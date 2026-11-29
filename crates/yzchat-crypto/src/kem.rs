@@ -108,6 +108,16 @@ impl HybridKemKeypair {
         self.x25519_secret.to_bytes()
     }
 
+    /// This side's X25519 static secret, used as the Noise IK static
+    /// key for a session handshake (see `noise.rs`): the peer knows
+    /// the matching public half from our hybrid KEM public key
+    /// (`HybridKemPublicKey::x25519`), so no separate static-key
+    /// exchange is needed. The secret itself is never transmitted.
+    #[must_use]
+    pub fn x25519_static_secret(&self) -> StaticSecret {
+        self.x25519_secret.clone()
+    }
+
     /// Restore a keypair from secret bytes produced by
     /// [`HybridKemKeypair::mlkem_secret_bytes`] and
     /// [`HybridKemKeypair::x25519_secret_bytes`].

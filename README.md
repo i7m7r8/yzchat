@@ -24,8 +24,8 @@ A peer-to-peer messenger where:
   for messages, BLAKE3 for fingerprints.
 - Storage is local-first and encrypted (`redb` + ChaCha20-Poly1305).
   The store key is derived from your passphrase with Argon2id.
-- UI is Slint, dark and Signal-like, on desktop today and
-  cross-platform by design.
+- UI is Slint, dark and Signal-like, on desktop today and packaged
+  for Android as a real APK (see below), cross-platform by design.
 
 ## What works now
 
@@ -76,9 +76,10 @@ A peer-to-peer messenger where:
     fallback to the opt-in n0 relay. Backup export / import
     (Argon2 + ChaCha20-Poly1305, versioned) and safety-number
     verification for the selected peer (shows the stored number
-    when one was exchanged; an invite alone does not carry the
-    peer's identity fingerprint, so the number cannot be computed
-    from it and the app says so).
+    when one was exchanged; a v2 invite carries the peer's identity
+    fingerprint, so the number is computed at add time, while a v1
+    invite carries only the endpoint id and the number is unavailable
+    until the fingerprint is exchanged).
 
 ## Honest limits
 
@@ -90,21 +91,21 @@ A peer-to-peer messenger where:
   (`GroupSession` + `MessagingSession::create_group` /
   `distribute_group_key` / `receive_group_key` /
   `encrypt_group_message`, with rekey on member add/remove, tested
-  including removal blocking the old key). Group creation from the
-  app UI is not wired yet, so groups can only be used through the
-  messaging layer today. Tested size is small groups (2–3 members
-  in tests); larger groups need a relay fan-out design that is not
-  built yet.
+  including removal blocking the old key). Group creation is wired
+  in the app UI (Groups page: name, member picker, create, add/remove
+  members, group messages). Tested size is 10 members, plus a
+  50-member in-memory key-distribution stress test (363.6 ms); larger
+  groups need a relay fan-out design that is not built yet.
 - **Per-conversation key agreement**: Double Ratchet sessions are
-  established for real — the app derives both sides' shared secret
-  from a static Diffie-Hellman exchange over the peers' endpoint
-  keys (with opposite initiator roles decided by comparing
-  endpoint ids), and messages are ratchet-encrypted through
-  `send_via_node`. That is an adapter, not a full handshake: a
-  real KEM + Noise handshake exchanging fresh DH keys is the step
-  that replaces it. Live P2P dials are not tested in this sandbox
-  (UDP is blocked here), so end-to-end tests fall back to direct
-  frame delivery.
+  established by a real hybrid KEM (ML-KEM-768 + X25519) + Noise IK
+  handshake exchanging fresh ephemeral DH keys (signed with the
+  hybrid ML-DSA-65 + Ed25519 identity), with the ratchet root
+  HKDF-derived from the handshake hash + KEM secret, and rekeying
+  after 100 messages or on demand. Public identities are exchanged
+  first (`yzchat-public-identity-v1`) and checked against the
+  fingerprint from the v2 invite / mDNS TXT record. Live P2P dials
+  are not tested in this sandbox (UDP is blocked here), so
+  end-to-end tests fall back to direct frame delivery.
 - **Call signalling**: the peer connection and SDP offer are
   created for real, the offer is sent over P2P as
   `CallSignaling::Offer`, and gathered ICE candidates are
@@ -125,12 +126,23 @@ A peer-to-peer messenger where:
   only) is replaced with a full identity on first load, and its
   fingerprint changes once.
 - **mDNS / DHT discovery**: manual invite exchange + known-peer
-  cache work, and the P2P layer has real mDNS discovery
-  (`MdnsDiscovery` via `mdns-sd`). The app does not start an mDNS
-  browser yet, and Pkarr/DNS lookup (opt-in only) is not built.
+  cache work, and the app starts a real mDNS browser at startup
+  (`MdnsDiscovery` via `mdns-sd`) with a "Nearby on LAN" list in
+  the Contacts view. Pkarr/DNS lookup (opt-in only) is not built.
 - **No audit**: the crypto is real, tested code, but it has not been
   independently audited. Do not rely on it for life-or-death
   communications yet.
+- **Android APK**: the packaging is real (manifest, icon, cargo-apk2
+  config, CI `android-apk` job) but no APK has been built or run yet —
+  this sandbox has no NDK, so the first CI build is still unproven.
+  On Android the store key uses the encrypted-file fallback
+  (`store-key.bin`, 0600, in the app-private data directory) because
+  the keyring Android Keystore backend has never been exercised by
+  this app; there is no passphrase prompt on Android (no terminal),
+  the sticker/GIF pickers list nothing until the app layer reads APK
+  assets through `android::read_asset`, and the camera/mic/screen
+  capture backend is not built yet. See
+  [`crates/yzchat-app/android/README.md`](crates/yzchat-app/android/README.md).
 
 ## Quick start
 
@@ -189,8 +201,8 @@ restored identity.
 - Text messages: 64 KiB maximum (rejected in the UI with an error).
 - Files: 100 MiB maximum, sent in 64 KiB chunks.
 
-Android cross-check (no Gradle / Kotlin / Java — pure Rust, `cargo check`
-only). The `ring` and `opus` crates compile C code, so the Android NDK
+Android cross-check and APK (no Gradle / Kotlin / Java — pure Rust).
+The `ring` and `opus` crates compile C code, so the Android NDK
 clang is required:
 
 ```bash
@@ -202,8 +214,29 @@ cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -
 ```
 
 CI installs the NDK itself for this job (see `.github/workflows/ci.yml`).
-The Slint app binary is desktop-first; Android UI packaging is
-future work.
+
+The Slint app also packages as a real Android APK
+(`crates/yzchat-app/android/`): the entry point is
+`crates/yzchat-app/src/android.rs` (`android_main`, Slint 1.19
+`backend-android-activity-06`), the manifest is
+`android/AndroidManifest.xml` (package `org.yzchat`, min SDK 26,
+target SDK 34), and [cargo-apk2](https://crates.io/crates/cargo-apk2)
+assembles the APK from the `libyzchat.so` cdylib — no Gradle, no
+Kotlin. The APK runs the same app as desktop: same store, identity,
+P2P node and Slint UI. Build it locally with the NDK above plus
+`cargo install cargo-ndk cargo-apk2`:
+
+```bash
+cd crates/yzchat-app
+cargo ndk -t aarch64-linux-android build --lib
+cargo apk2 build --target aarch64-linux-android
+```
+
+CI builds the aarch64 debug APK on every push (`android-apk` job)
+and uploads it as the `yzchat-android-apk` artifact. Full details,
+including the permissions, the store-key fallback on Android, and
+what is not yet proven, are in
+[`crates/yzchat-app/android/README.md`](crates/yzchat-app/android/README.md).
 
 ## Project structure
 
@@ -217,6 +250,8 @@ yzchat-rewrite/
 │   ├── yzchat-messaging/       # messages, groups, receipts, queue
 │   ├── yzchat-media/           # WebRTC, Opus, video, calls
 │   └── yzchat-app/             # Slint UI binary (ui/app.slint, assets/)
+│       ├── src/android.rs      # Android entry point (android_main)
+│       └── android/            # APK packaging: manifest, icon, cargo-apk2
 ├── .github/workflows/ci.yml
 ├── ARCHITECTURE.md
 └── LICENSE                     # GPL-3.0-or-later

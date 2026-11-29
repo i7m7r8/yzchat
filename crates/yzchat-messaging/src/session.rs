@@ -6,21 +6,37 @@
 //! - Add reactions / replies (stored in the reactions table).
 //! - Accept incoming envelopes, verify the sender, persist the message.
 //!
-//! Each peer has one Double Ratchet session, established with
-//! `establish_session` from the shared secret and DH keys exchanged
-//! in the handshake (hybrid KEM + Noise IK in `yzchat-crypto`).
-//! Outgoing text is encrypted under the peer's ratchet and sent over
-//! the P2P node; incoming frames are decrypted the same way. There
-//! is no silent fallback key: sending to a peer with no established
-//! session is an error naming that peer.
+//! Each peer has one Double Ratchet session, established by the full
+//! hybrid KEM + Noise IK handshake in `yzchat-crypto` (`noise.rs`):
+//! `establish_session` begins the handshake as initiator (fresh
+//! ML-KEM-768 encapsulation to the peer's KEM public key, fresh
+//! ephemeral X25519 keys, hybrid signatures), `accept_session`
+//! answers it as responder, and `complete_session` finishes it as
+//! initiator. The handshake messages travel as [`HandshakeFrame`]s
+//! over the P2P node (see `send_handshake_via_node` /
+//! `handle_handshake_frame`); where UDP is blocked the same frames
+//! are delivered in memory via `Node::inject_frame`. Outgoing text
+//! is encrypted under the peer's ratchet and sent over the P2P node;
+//! incoming frames are decrypted the same way. There is no silent
+//! fallback key: sending to a peer with no established session is an
+//! error naming that peer.
+//!
+//! Rekeying: [`MessagingSession::rekey`] rotates the ratchet's DH
+//! keys in place (see `Ratchet::rekey`), automatically also after
+//! [`REKEY_AFTER_MESSAGES`] messages in a chain; a full rekey — a
+//! fresh handshake with new session keys — is
+//! [`MessagingSession::rekey_via_handshake`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
-use x25519_dalek::StaticSecret;
+use yzchat_crypto::noise::{InitiatorSessionHandshake, SESSION_PROLOGUE};
 use yzchat_crypto::ratchet::{Ratchet, RatchetMessage};
-use yzchat_p2p::{EndpointAddr, IncomingFrame, Node};
+use yzchat_crypto::{
+    HybridKemKeypair, HybridKemPublicKey, HybridSigningKeypair, HybridVerifyingKey, Identity,
+};
+use yzchat_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
 use yzchat_store::records::{ConversationRecord, MessageRecord, ReactionRecord};
 use yzchat_store::Store;
 
@@ -47,6 +63,89 @@ fn lock_error<T>(err: &std::sync::PoisonError<T>) -> crate::MessagingError {
     crate::MessagingError::Invalid(format!("session lock poisoned: {err}"))
 }
 
+/// This session's local key material, extracted from the local
+/// [`Identity`] by [`MessagingSession::set_local_identity`]: the
+/// hybrid KEM keypair (decapsulation + Noise IK static key) and the
+/// hybrid signing keypair (handshake signatures).
+struct LocalKeys {
+    kem: HybridKemKeypair,
+    signing: HybridSigningKeypair,
+}
+
+/// A peer's public keys for a session, plus the handshake hash of the
+/// session currently installed for them (when one is).
+struct PeerSessionKeys {
+    kem_public: HybridKemPublicKey,
+    sig_public: HybridVerifyingKey,
+    handshake_hash: Option<[u8; 32]>,
+}
+
+/// Read one u32 little-endian length-prefixed field from serialised
+/// identity bytes, as produced by [`Identity::to_bytes`].
+fn read_identity_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
+    if bytes.len() < *offset + 4 {
+        return Err(crate::MessagingError::Invalid(
+            "truncated identity: missing field length".to_string(),
+        ));
+    }
+    let len = u32::from_le_bytes(
+        bytes[*offset..*offset + 4]
+            .try_into()
+            .map_err(|_| crate::MessagingError::Invalid("bad identity field length".into()))?,
+    ) as usize;
+    *offset += 4;
+    if bytes.len() < *offset + len {
+        return Err(crate::MessagingError::Invalid(
+            "truncated identity: field extends past the end".to_string(),
+        ));
+    }
+    let field = bytes[*offset..*offset + len].to_vec();
+    *offset += len;
+    Ok(field)
+}
+
+/// Extract the local KEM and signing keypairs from an [`Identity`].
+///
+/// This mirrors the documented v1 serialisation of
+/// [`Identity::to_bytes`] (magic `"YZID01"`, then four u32
+/// little-endian length-prefixed fields: Ed25519 secret, ML-DSA
+/// secret + public, ML-KEM secret, X25519 secret) and rebuilds the
+/// keypairs with their own validated constructors, so a corrupt or
+/// foreign blob is rejected here. If `Identity` grows accessors for
+/// its keypairs, this helper should be replaced by them; the bytes
+/// never leave this process and are never written anywhere.
+fn local_keys_from_identity(
+    identity: &Identity,
+) -> Result<(HybridKemKeypair, HybridSigningKeypair)> {
+    let bytes = identity.to_bytes();
+    if bytes.len() < 6 || &bytes[..6] != b"YZID01" {
+        return Err(crate::MessagingError::Invalid(
+            "bad identity magic (expected YZID01)".into(),
+        ));
+    }
+    let mut offset = 6;
+    let ed25519_field = read_identity_field(&bytes, &mut offset)?;
+    let mldsa_field = read_identity_field(&bytes, &mut offset)?;
+    let mlkem_field = read_identity_field(&bytes, &mut offset)?;
+    let x25519_field = read_identity_field(&bytes, &mut offset)?;
+    if offset != bytes.len() {
+        return Err(crate::MessagingError::Invalid(
+            "trailing bytes after identity".into(),
+        ));
+    }
+    let ed25519_secret: [u8; 32] = ed25519_field
+        .try_into()
+        .map_err(|_| crate::MessagingError::Invalid("Ed25519 secret must be 32 bytes".into()))?;
+    let x25519_secret: [u8; 32] = x25519_field
+        .try_into()
+        .map_err(|_| crate::MessagingError::Invalid("X25519 secret must be 32 bytes".into()))?;
+    let signing = HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field)
+        .map_err(crate::MessagingError::Crypto)?;
+    let kem = HybridKemKeypair::from_secret_bytes(mlkem_field, x25519_secret)
+        .map_err(crate::MessagingError::Crypto)?;
+    Ok((kem, signing))
+}
+
 /// A messaging session for one local identity.
 pub struct MessagingSession {
     /// Local peer id (fingerprint hex).
@@ -57,6 +156,15 @@ pub struct MessagingSession {
     ratchets: Mutex<HashMap<String, Ratchet>>,
     /// One group session per group id.
     groups: Mutex<HashMap<Uuid, GroupSession>>,
+    /// Local key material for handshakes, set by
+    /// [`MessagingSession::set_local_identity`].
+    local_keys: Mutex<Option<LocalKeys>>,
+    /// Handshakes this side initiated and is waiting to complete,
+    /// keyed by peer id.
+    pending_handshakes: Mutex<HashMap<String, InitiatorSessionHandshake>>,
+    /// Peers' public keys (and handshake hashes) for established or
+    /// in-progress sessions, keyed by peer id.
+    peer_keys: Mutex<HashMap<String, PeerSessionKeys>>,
 }
 
 impl MessagingSession {
@@ -69,37 +177,223 @@ impl MessagingSession {
             queue: Mutex::new(OfflineQueue::new()),
             ratchets: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
+            local_keys: Mutex::new(None),
+            pending_handshakes: Mutex::new(HashMap::new()),
+            peer_keys: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Establish (or replace) the Double Ratchet session for a peer.
-    ///
-    /// `shared_secret` comes from the handshake; `our_dh_secret` is
-    /// this side's DH secret and `remote_dh_public` the peer's DH
-    /// public key. `initiator` selects the initiator side of the
-    /// ratchet (the side that sent the first handshake message).
+    /// Install the local identity's key material for handshakes.
+    /// Call once after loading the local identity, before
+    /// [`MessagingSession::establish_session`] or
+    /// [`MessagingSession::accept_session`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// Returns an error if the identity bytes cannot be parsed.
+    pub fn set_local_identity(&self, identity: &Identity) -> Result<()> {
+        let (kem, signing) = local_keys_from_identity(identity)?;
+        *self.local_keys.lock().map_err(|e| lock_error(&e))? = Some(LocalKeys { kem, signing });
+        Ok(())
+    }
+
+    /// Whether [`MessagingSession::set_local_identity`] has been called.
+    pub fn has_local_identity(&self) -> bool {
+        self.local_keys.lock().is_ok_and(|keys| keys.is_some())
+    }
+
+    /// Run `f` with the local key material, or an error naming the
+    /// missing local identity.
+    fn with_local_keys<T>(&self, f: impl FnOnce(&LocalKeys) -> Result<T>) -> Result<T> {
+        let keys = self.local_keys.lock().map_err(|e| lock_error(&e))?;
+        let Some(keys) = keys.as_ref() else {
+            return Err(crate::MessagingError::Invalid(
+                "no local identity set; call set_local_identity before handshaking".into(),
+            ));
+        };
+        f(keys)
+    }
+
+    /// Begin a session handshake with a peer, as initiator.
+    ///
+    /// Runs the full hybrid KEM + Noise IK handshake: a fresh
+    /// ML-KEM-768 encapsulation to `peer_kem_pub`, fresh ephemeral
+    /// X25519 keys, and a hybrid signature over message 1 (see
+    /// `yzchat-crypto` `noise::initiator_begin_session`). No static
+    /// shared secret is reused: every call generates fresh KEM and
+    /// ephemeral material, so every session has fresh keys.
+    ///
+    /// Returns the [`HandshakeFrame::Initiate`] frame to send to the
+    /// peer (over the node, or in memory via `Node::inject_frame`).
+    /// The ratchet is installed only when the peer's reply is
+    /// processed with [`MessagingSession::complete_session`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no local identity is set or the handshake
+    /// cannot be started.
     pub fn establish_session(
         &self,
         peer_id: &str,
-        shared_secret: &[u8; 32],
-        our_dh_secret: StaticSecret,
-        remote_dh_public: [u8; 32],
-        initiator: bool,
-    ) -> Result<()> {
-        let ratchet = if initiator {
-            Ratchet::new_initiator(shared_secret, our_dh_secret, remote_dh_public)
-        } else {
-            Ratchet::new_responder(shared_secret, our_dh_secret, remote_dh_public)
+        peer_kem_pub: &HybridKemPublicKey,
+        peer_sig_pub: &HybridVerifyingKey,
+    ) -> Result<HandshakeFrame> {
+        let frame = self.with_local_keys(|keys| {
+            let (msg1, state) = yzchat_crypto::noise::initiator_begin_session(
+                &keys.kem,
+                peer_kem_pub,
+                &keys.signing,
+                SESSION_PROLOGUE,
+            )
+            .map_err(crate::MessagingError::Crypto)?;
+            self.pending_handshakes
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .insert(peer_id.to_string(), state);
+            self.peer_keys.lock().map_err(|e| lock_error(&e))?.insert(
+                peer_id.to_string(),
+                PeerSessionKeys {
+                    kem_public: peer_kem_pub.clone(),
+                    sig_public: peer_sig_pub.clone(),
+                    handshake_hash: None,
+                },
+            );
+            Ok(HandshakeFrame::Initiate(msg1.to_bytes()))
+        })?;
+        Ok(frame)
+    }
+
+    /// Accept a session handshake from a peer, as responder.
+    ///
+    /// Verifies the initiator's hybrid signature against
+    /// `peer_sig_pub`, decapsulates the fresh KEM ciphertext, checks
+    /// the authenticated initiator static key against
+    /// `peer_kem_pub`, and derives the Double Ratchet (see
+    /// `yzchat-crypto` `noise::responder_accept_session`). The
+    /// ratchet is installed immediately, so this side can decrypt
+    /// messages as soon as the initiator completes its side.
+    ///
+    /// Returns the [`HandshakeFrame::Respond`] frame to send back to
+    /// the peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no local identity is set, the frame is
+    /// not an initiate frame, or the signature, decapsulation, or
+    /// Noise handshake fails.
+    pub fn accept_session(
+        &self,
+        peer_id: &str,
+        peer_kem_pub: &HybridKemPublicKey,
+        peer_sig_pub: &HybridVerifyingKey,
+        frame: &HandshakeFrame,
+    ) -> Result<HandshakeFrame> {
+        let HandshakeFrame::Initiate(payload) = frame else {
+            return Err(crate::MessagingError::Invalid(format!(
+                "expected an initiate handshake frame from peer {peer_id}, got a respond frame"
+            )));
         };
+        let msg1 = yzchat_crypto::noise::SessionHandshakeMessage1::from_bytes(payload)
+            .map_err(crate::MessagingError::Crypto)?;
+        let (msg2, established) = self.with_local_keys(|keys| {
+            yzchat_crypto::noise::responder_accept_session(
+                &msg1,
+                &keys.kem,
+                &keys.signing,
+                peer_kem_pub,
+                peer_sig_pub,
+                SESSION_PROLOGUE,
+            )
+            .map_err(crate::MessagingError::Crypto)
+        })?;
+        let handshake_hash = established.handshake_hash;
         self.ratchets
             .lock()
             .map_err(|e| lock_error(&e))?
-            .insert(peer_id.to_string(), ratchet);
+            .insert(peer_id.to_string(), established.into_ratchet());
+        self.peer_keys.lock().map_err(|e| lock_error(&e))?.insert(
+            peer_id.to_string(),
+            PeerSessionKeys {
+                kem_public: peer_kem_pub.clone(),
+                sig_public: peer_sig_pub.clone(),
+                handshake_hash: Some(handshake_hash),
+            },
+        );
+        Ok(HandshakeFrame::Respond(msg2.to_bytes()))
+    }
+
+    /// Complete a session handshake this side initiated, processing
+    /// the responder's reply frame.
+    ///
+    /// Verifies the responder's hybrid signature against
+    /// `peer_sig_pub` and installs the Double Ratchet (see
+    /// `yzchat-crypto` `noise::InitiatorSessionHandshake::finish`).
+    /// The previous ratchet for the peer, if any, is replaced only
+    /// here, on success — a failed or replayed reply leaves the old
+    /// session untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no pending handshake for the
+    /// peer, the frame is not a respond frame, or the signature or
+    /// Noise handshake fails.
+    pub fn complete_session(
+        &self,
+        peer_id: &str,
+        peer_sig_pub: &HybridVerifyingKey,
+        frame: &HandshakeFrame,
+    ) -> Result<()> {
+        let HandshakeFrame::Respond(payload) = frame else {
+            return Err(crate::MessagingError::Invalid(format!(
+                "expected a respond handshake frame from peer {peer_id}, got an initiate frame"
+            )));
+        };
+        let msg2 = yzchat_crypto::noise::SessionHandshakeMessage2::from_bytes(payload)
+            .map_err(crate::MessagingError::Crypto)?;
+        let state = self
+            .pending_handshakes
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .remove(peer_id)
+            .ok_or_else(|| {
+                crate::MessagingError::Invalid(format!(
+                    "no pending handshake for peer {peer_id}; establish a session before completing one"
+                ))
+            })?;
+        let established = state
+            .finish(&msg2, peer_sig_pub)
+            .map_err(crate::MessagingError::Crypto)?;
+        let handshake_hash = established.handshake_hash;
+        self.ratchets
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .insert(peer_id.to_string(), established.into_ratchet());
+        if let Ok(mut peer_keys) = self.peer_keys.lock() {
+            if let Some(keys) = peer_keys.get_mut(peer_id) {
+                keys.handshake_hash = Some(handshake_hash);
+            }
+        }
         Ok(())
+    }
+
+    /// Handshake hash of the session currently installed for
+    /// `peer_id`, when one has completed. The hash binds the session
+    /// to its handshake (`BLAKE3(prologue || msg1 || msg2 ||
+    /// kem_secret)`); two sessions for the same peer have different
+    /// hashes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the peer is unknown or has no completed
+    /// session.
+    pub fn session_handshake_hash(&self, peer_id: &str) -> Result<[u8; 32]> {
+        let peer_keys = self.peer_keys.lock().map_err(|e| lock_error(&e))?;
+        peer_keys
+            .get(peer_id)
+            .and_then(|keys| keys.handshake_hash)
+            .ok_or_else(|| {
+                crate::MessagingError::Invalid(format!("no completed session for peer {peer_id}"))
+            })
     }
 
     /// Whether a ratchet session exists for `peer_id`.
@@ -107,7 +401,55 @@ impl MessagingSession {
         self.ratchets.lock().is_ok_and(|r| r.contains_key(peer_id))
     }
 
-    /// Encrypt `plaintext` for a peer under their ratchet.
+    /// Rekey the session with a peer in place: rotate the ratchet's
+    /// DH keys (see `Ratchet::rekey`). Messages sent after the rekey
+    /// use fresh DH material; messages the peer already sent in the
+    /// current chain still decrypt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no session for the peer.
+    pub fn rekey(&self, peer_id: &str) -> Result<()> {
+        let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
+        let Some(ratchet) = ratchets.get_mut(peer_id) else {
+            return Err(crate::MessagingError::Invalid(format!(
+                "no ratchet session established for peer {peer_id}; establish one before rekeying"
+            )));
+        };
+        ratchet.rekey();
+        Ok(())
+    }
+
+    /// Full rekey: start a fresh handshake with a peer using the
+    /// public keys stored when the session was established, exactly
+    /// like [`MessagingSession::establish_session`]. Returns the
+    /// initiate frame to send; the new session replaces the old one
+    /// only when the peer's reply is processed with
+    /// [`MessagingSession::complete_session`], so a failed rekey
+    /// leaves the old session working. After the rekey, the old
+    /// session's keys cannot decrypt the new session's messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no local identity is set, the peer's
+    /// keys are unknown, or the handshake cannot be started.
+    pub fn rekey_via_handshake(&self, peer_id: &str) -> Result<HandshakeFrame> {
+        let (kem_public, sig_public) = {
+            let peer_keys = self.peer_keys.lock().map_err(|e| lock_error(&e))?;
+            let Some(keys) = peer_keys.get(peer_id) else {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "no stored public keys for peer {peer_id}; establish a session before rekeying"
+                )));
+            };
+            (keys.kem_public.clone(), keys.sig_public.clone())
+        };
+        self.establish_session(peer_id, &kem_public, &sig_public)
+    }
+
+    /// Encrypt `plaintext` for a peer under their ratchet. When the
+    /// ratchet has sent [`REKEY_AFTER_MESSAGES`] messages in the
+    /// current chain it is rekeyed (DH rotation) first, so long
+    /// conversations rotate keys automatically.
     fn encrypt_for_peer(&self, peer_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
         let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
         let Some(ratchet) = ratchets.get_mut(peer_id) else {
@@ -115,6 +457,9 @@ impl MessagingSession {
                 "no ratchet session established for peer {peer_id}; establish one before sending"
             )));
         };
+        if ratchet.should_rekey() {
+            ratchet.rekey();
+        }
         let message = ratchet
             .encrypt(plaintext, RATCHET_MESSAGE_AAD)
             .map_err(crate::MessagingError::Crypto)?;
@@ -499,9 +844,63 @@ impl MessagingSession {
         Ok(())
     }
 
+    /// Send a handshake frame to a peer over a live node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the transport fails.
+    pub async fn send_handshake_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        frame: &HandshakeFrame,
+    ) -> Result<()> {
+        node.send_handshake(addr, frame).await?;
+        Ok(())
+    }
+
+    /// Handle one incoming handshake frame from a peer: an initiate
+    /// frame is accepted (returning the respond frame to send back),
+    /// a respond frame completes a handshake this side initiated
+    /// (returning `None`). `peer_kem_pub` and `peer_sig_pub` are the
+    /// peer's public keys, obtained out of band (invite / public
+    /// identity); the handshake verifies against them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frame is not a handshake frame, or
+    /// the handshake step fails.
+    // The owned-frame signature is contractual (callers hand over a
+    // frame they no longer need); taking it by value is intentional.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn handle_handshake_frame(
+        &self,
+        frame: IncomingFrame,
+        peer_kem_pub: &HybridKemPublicKey,
+        peer_sig_pub: &HybridVerifyingKey,
+    ) -> Result<Option<HandshakeFrame>> {
+        let peer_id = frame.peer.to_string();
+        let handshake = HandshakeFrame::from_bytes(&frame.payload)?;
+        match &handshake {
+            HandshakeFrame::Initiate(_) => {
+                let reply =
+                    self.accept_session(&peer_id, peer_kem_pub, peer_sig_pub, &handshake)?;
+                Ok(Some(reply))
+            }
+            HandshakeFrame::Respond(_) => {
+                self.complete_session(&peer_id, peer_sig_pub, &handshake)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Handle one incoming P2P frame: decrypt it under the sender's
     /// ratchet, verify the sender, persist the message (or apply a
     /// receipt), and return the message, if the frame carried one.
+    ///
+    /// A handshake frame is rejected here with an error naming the
+    /// peer: handshake frames need the peer's public keys, so route
+    /// them to [`MessagingSession::handle_handshake_frame`] instead.
     ///
     /// # Errors
     ///
@@ -511,6 +910,12 @@ impl MessagingSession {
     // frame they no longer need); taking it by value is intentional.
     #[allow(clippy::needless_pass_by_value)]
     pub fn handle_frame(&self, frame: IncomingFrame) -> Result<Option<Message>> {
+        if HandshakeFrame::is_handshake_frame(&frame.payload) {
+            return Err(crate::MessagingError::Invalid(format!(
+                "handshake frame from peer {} needs peer public keys; use handle_handshake_frame",
+                frame.peer
+            )));
+        }
         let peer_id = frame.peer.to_string();
         let plaintext = self.decrypt_for_peer(&peer_id, &frame.payload)?;
         let envelope: Envelope = serde_json::from_slice(&plaintext)?;
@@ -686,13 +1091,12 @@ impl MessagingSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::time::timeout;
-    use x25519_dalek::PublicKey;
-    use yzchat_p2p::{IncomingFrame, Node};
+    use yzchat_crypto::Identity;
+    use yzchat_p2p::{EndpointId, IncomingFrame, Node};
 
     fn temp_store(name: &str) -> (Arc<Store>, PathBuf) {
         let mut path = std::env::temp_dir();
@@ -708,12 +1112,49 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    fn dh_pair() -> (StaticSecret, [u8; 32], StaticSecret, [u8; 32]) {
-        let a_secret = StaticSecret::random_from_rng(OsRng);
-        let b_secret = StaticSecret::random_from_rng(OsRng);
-        let a_pub = *PublicKey::from(&a_secret).as_bytes();
-        let b_pub = *PublicKey::from(&b_secret).as_bytes();
-        (a_secret, a_pub, b_secret, b_pub)
+    /// Two sessions with local identities installed, ready to
+    /// handshake. Returns `(alice_session, alice_id, bob_session,
+    /// bob_id, alice_identity, bob_identity)`.
+    fn two_sessions(
+        store_a: &Arc<Store>,
+        store_b: &Arc<Store>,
+    ) -> (MessagingSession, Identity, MessagingSession, Identity) {
+        let alice_identity = Identity::generate();
+        let bob_identity = Identity::generate();
+        let session_a = MessagingSession::new("alice".into(), Arc::clone(store_a));
+        let session_b = MessagingSession::new("bob".into(), Arc::clone(store_b));
+        session_a.set_local_identity(&alice_identity).unwrap();
+        session_b.set_local_identity(&bob_identity).unwrap();
+        (session_a, alice_identity, session_b, bob_identity)
+    }
+
+    /// Run the full handshake between two sessions (direct frame
+    /// delivery, as in the sandbox fallback path).
+    fn handshake_pair(
+        a: &MessagingSession,
+        a_identity: &Identity,
+        b: &MessagingSession,
+        b_identity: &Identity,
+    ) {
+        let frame1 = a
+            .establish_session(
+                "bob",
+                &b_identity.kem_public(),
+                &b_identity.signing_public(),
+            )
+            .unwrap();
+        let frame2 = b
+            .accept_session(
+                "alice",
+                &a_identity.kem_public(),
+                &a_identity.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        a.complete_session("bob", &b_identity.signing_public(), &frame2)
+            .unwrap();
+        assert!(a.has_session("bob"));
+        assert!(b.has_session("alice"));
     }
 
     #[test]
@@ -733,45 +1174,376 @@ mod tests {
     }
 
     #[test]
-    fn send_text_uses_ratchet_when_session_exists() {
-        let (store, path) = temp_store("ratchet-send");
+    fn establish_session_requires_local_identity() {
+        let (store, path) = temp_store("no-identity");
         let session = MessagingSession::new("local-peer".into(), Arc::clone(&store));
-        let conv = session
-            .create_direct_conversation("remote-peer", "chat")
+        assert!(!session.has_local_identity());
+        let peer = Identity::generate();
+        let err = session
+            .establish_session("remote-peer", &peer.kem_public(), &peer.signing_public())
+            .unwrap_err();
+        assert!(err.to_string().contains("local identity"), "error: {err}");
+        // Installing the identity makes the same call succeed.
+        session.set_local_identity(&Identity::generate()).unwrap();
+        assert!(session.has_local_identity());
+        let frame = session
+            .establish_session("remote-peer", &peer.kem_public(), &peer.signing_public())
             .unwrap();
-        let (a_secret, a_pub, b_secret, b_pub) = dh_pair();
-        session
-            .establish_session("remote-peer", &[7u8; 32], a_secret, b_pub, true)
+        assert!(matches!(frame, HandshakeFrame::Initiate(_)));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn send_text_uses_ratchet_when_session_exists() {
+        let (store_a, path_a) = temp_store("ratchet-send-a");
+        let (store_b, path_b) = temp_store("ratchet-send-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let bytes = session_a
+            .send_text(conv.id, "hi there", &[0u8; 32])
             .unwrap();
-        let bytes = session.send_text(conv.id, "hi there", &[0u8; 32]).unwrap();
-        assert_eq!(session.queued_count(), 1);
-        // The peer side decrypts with its responder ratchet.
-        let mut peer = Ratchet::new_responder(&[7u8; 32], b_secret, a_pub);
-        let plain = peer
-            .decrypt(
-                &RatchetMessage::from_bytes(&bytes).unwrap(),
-                RATCHET_MESSAGE_AAD,
-            )
-            .unwrap();
+        assert_eq!(session_a.queued_count(), 1);
+        // The peer side decrypts the envelope under its ratchet.
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
         let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
         assert_eq!(envelope.message.unwrap().text_body(), Some("hi there"));
-        cleanup(&path);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn session_handshake_completes_via_frames_and_messages_flow() {
+        let (store_a, path_a) = temp_store("hs-flow-a");
+        let (store_b, path_b) = temp_store("hs-flow-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        // Full handshake over HandshakeFrames, then messages both ways.
+        let frame1 = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        assert!(matches!(frame1, HandshakeFrame::Initiate(_)));
+        let frame2 = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        assert!(matches!(frame2, HandshakeFrame::Respond(_)));
+        assert!(
+            !session_a.has_session("bob"),
+            "initiator has no session until completion"
+        );
+        assert!(session_b.has_session("alice"));
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &frame2)
+            .unwrap();
+        assert!(session_a.has_session("bob"));
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let bytes = session_a
+            .send_text(conv.id, "hello via handshake", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(
+            envelope.message.unwrap().text_body(),
+            Some("hello via handshake")
+        );
+        // Reply direction works too.
+        let reply = Envelope::for_message(
+            "bob".to_string(),
+            Message::text(conv.id, "bob".to_string(), "reply".to_string()),
+        );
+        let reply_bytes = session_b
+            .encrypt_envelope_for_peer("alice", &reply)
+            .unwrap();
+        let plain = session_a.decrypt_for_peer("bob", &reply_bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("reply"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn session_keys_differ_per_session() {
+        let (store_a, path_a) = temp_store("keys-differ-a");
+        let (store_b, path_b) = temp_store("keys-differ-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let hash1 = session_a.session_handshake_hash("bob").unwrap();
+        assert_eq!(hash1, session_b.session_handshake_hash("alice").unwrap());
+        // A second handshake between the same identities gives a
+        // different handshake hash: fresh KEM + fresh ephemerals.
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let hash2 = session_a.session_handshake_hash("bob").unwrap();
+        assert_ne!(hash1, hash2);
+        assert_eq!(hash2, session_b.session_handshake_hash("alice").unwrap());
+        // Messages still flow on the second session.
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let bytes = session_a
+            .send_text(conv.id, "second session", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(
+            envelope.message.unwrap().text_body(),
+            Some("second session")
+        );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn old_session_keys_cannot_decrypt_new_session_messages() {
+        let (store_a, path_a) = temp_store("old-keys-a");
+        let (store_b, path_b) = temp_store("old-keys-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        // Capture a message encrypted under the old session.
+        let old_bytes = session_a
+            .send_text(conv.id, "old session", &[0u8; 32])
+            .unwrap();
+        // Full rekey via a fresh handshake.
+        let frame1 = session_a.rekey_via_handshake("bob").unwrap();
+        let frame2 = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &frame2)
+            .unwrap();
+        // The old session's bytes do not decrypt under the new session.
+        assert!(session_b.decrypt_for_peer("alice", &old_bytes).is_err());
+        // Messages under the new session do flow.
+        let new_bytes = session_a
+            .send_text(conv.id, "new session", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &new_bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("new session"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn rekey_rotates_in_place_and_messages_continue() {
+        let (store_a, path_a) = temp_store("rekey-a");
+        let (store_b, path_b) = temp_store("rekey-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        // Rekeying an unknown peer is an error.
+        assert!(session_a.rekey("nobody").is_err());
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let before = session_a
+            .send_text(conv.id, "before rekey", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &before).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("before rekey"));
+        session_a.rekey("bob").unwrap();
+        // Messages after the in-place rekey still flow both ways.
+        let after = session_a
+            .send_text(conv.id, "after rekey", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &after).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("after rekey"));
+        let reply = Envelope::for_message(
+            "bob".to_string(),
+            Message::text(conv.id, "bob".to_string(), "reply after rekey".to_string()),
+        );
+        let reply_bytes = session_b
+            .encrypt_envelope_for_peer("alice", &reply)
+            .unwrap();
+        let plain = session_a.decrypt_for_peer("bob", &reply_bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(
+            envelope.message.unwrap().text_body(),
+            Some("reply after rekey")
+        );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn auto_rekey_after_message_threshold_keeps_working() {
+        let (store_a, path_a) = temp_store("auto-rekey-a");
+        let (store_b, path_b) = temp_store("auto-rekey-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        // Send past the rekey threshold: the ratchet rotates
+        // automatically and the peer keeps decrypting.
+        for i in 0..yzchat_crypto::ratchet::REKEY_AFTER_MESSAGES + 5 {
+            let bytes = session_a
+                .send_text(conv.id, &format!("message {i}"), &[0u8; 32])
+                .unwrap();
+            let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+            let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(
+                envelope.message.unwrap().text_body(),
+                Some(format!("message {i}").as_str())
+            );
+        }
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn out_of_order_delivery_after_handshake() {
+        let (store_a, path_a) = temp_store("ooo-a");
+        let (store_b, path_b) = temp_store("ooo-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let m0 = session_a
+            .send_text(conv.id, "message zero", &[0u8; 32])
+            .unwrap();
+        let m1 = session_a
+            .send_text(conv.id, "message one", &[0u8; 32])
+            .unwrap();
+        let m2 = session_a
+            .send_text(conv.id, "message two", &[0u8; 32])
+            .unwrap();
+        // Deliver 2, then 0, then 1.
+        for (bytes, expected) in [
+            (&m2, "message two"),
+            (&m0, "message zero"),
+            (&m1, "message one"),
+        ] {
+            let plain = session_b.decrypt_for_peer("alice", bytes).unwrap();
+            let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+            assert_eq!(envelope.message.unwrap().text_body(), Some(expected));
+        }
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn accept_session_rejects_wrong_peer_signature() {
+        let (store_a, path_a) = temp_store("wrong-sig-a");
+        let (store_b, path_b) = temp_store("wrong-sig-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let third = Identity::generate();
+        let frame1 = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        // The responder verifies message 1 against the wrong signing
+        // key: the handshake must not complete.
+        assert!(session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &third.signing_public(),
+                &frame1
+            )
+            .is_err());
+        assert!(!session_b.has_session("alice"));
+        // A respond frame offered to accept_session is rejected.
+        let frame2 = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        assert!(session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame2
+            )
+            .is_err());
+        // Completing with the wrong responder signing key is rejected,
+        // and the pending handshake is consumed, so a retry needs a
+        // fresh establish.
+        assert!(session_a
+            .complete_session("bob", &third.signing_public(), &frame2)
+            .is_err());
+        assert!(!session_a.has_session("bob"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn handle_handshake_frame_routes_initiate_and_respond() {
+        let (store_a, path_a) = temp_store("hhf-a");
+        let (store_b, path_b) = temp_store("hhf-b");
+        let alice_endpoint: EndpointId = "11".repeat(32).parse().unwrap();
+        let bob_endpoint: EndpointId = "22".repeat(32).parse().unwrap();
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let identity_a = Identity::generate();
+        let identity_b = Identity::generate();
+        let session_a = MessagingSession::new(alice_id.clone(), Arc::clone(&store_a));
+        let session_b = MessagingSession::new(bob_id.clone(), Arc::clone(&store_b));
+        session_a.set_local_identity(&identity_a).unwrap();
+        session_b.set_local_identity(&identity_b).unwrap();
+        // Alice initiates; the frame is routed as a handshake frame.
+        let frame1 = session_a
+            .establish_session(
+                &bob_id,
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let incoming1 = IncomingFrame {
+            peer: alice_endpoint,
+            payload: frame1.to_bytes(),
+        };
+        // handle_frame rejects handshake frames outright.
+        assert!(session_b.handle_frame(incoming1.clone()).is_err());
+        let reply = session_b
+            .handle_handshake_frame(
+                incoming1,
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+            )
+            .unwrap()
+            .expect("initiate returns a respond frame");
+        assert!(matches!(reply, HandshakeFrame::Respond(_)));
+        assert!(session_b.has_session(&alice_id));
+        // The reply completes Alice's session; handle_handshake_frame
+        // returns None for a respond frame.
+        let incoming2 = IncomingFrame {
+            peer: bob_endpoint,
+            payload: reply.to_bytes(),
+        };
+        assert!(session_a
+            .handle_handshake_frame(
+                incoming2,
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap()
+            .is_none());
+        assert!(session_a.has_session(&bob_id));
+        cleanup(&path_a);
+        cleanup(&path_b);
     }
 
     #[test]
     fn group_send_receive_via_session_ratchets() {
         let (store_a, path_a) = temp_store("group-a");
         let (store_b, path_b) = temp_store("group-b");
-        let session_a = MessagingSession::new("alice".into(), Arc::clone(&store_a));
-        let session_b = MessagingSession::new("bob".into(), Arc::clone(&store_b));
-        // 1:1 ratchets both ways, so the group key can be distributed.
-        let (a_secret, a_pub, b_secret, b_pub) = dh_pair();
-        session_a
-            .establish_session("bob", &[7u8; 32], a_secret, b_pub, true)
-            .unwrap();
-        session_b
-            .establish_session("alice", &[7u8; 32], b_secret, a_pub, false)
-            .unwrap();
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
         let group = session_a.create_group("Team", vec!["bob".into()]).unwrap();
         assert!(session_a
             .group_members(group.id)
@@ -846,20 +1618,6 @@ mod tests {
         cleanup(&path);
     }
 
-    fn establish_pair(
-        a: &MessagingSession,
-        b_id: &str,
-        b: &MessagingSession,
-        a_id: &str,
-        shared: &[u8; 32],
-    ) {
-        let (a_secret, a_pub, b_secret, b_pub) = dh_pair();
-        a.establish_session(b_id, shared, a_secret, b_pub, true)
-            .unwrap();
-        b.establish_session(a_id, shared, b_secret, a_pub, false)
-            .unwrap();
-    }
-
     fn stored_status(session: &MessagingSession, conv: Uuid, id: Uuid) -> String {
         session
             .history(conv)
@@ -871,6 +1629,9 @@ mod tests {
     }
 
     #[tokio::test]
+    // End-to-end test: long by nature (two nodes, handshake,
+    // encrypted message, receipt round-trip).
+    #[allow(clippy::too_many_lines)]
     async fn e2e_encrypted_text_and_receipt_over_two_nodes() {
         let (store_a, path_a) = temp_store("e2e-a");
         let (store_b, path_b) = temp_store("e2e-b");
@@ -878,20 +1639,86 @@ mod tests {
         let mut node_b = Node::bind_local().await.unwrap();
         let a_id = node_a.id().to_string();
         let b_id = node_b.id().to_string();
+        let identity_a = Identity::generate();
+        let identity_b = Identity::generate();
         let session_a = MessagingSession::new(a_id.clone(), Arc::clone(&store_a));
         let session_b = MessagingSession::new(b_id.clone(), Arc::clone(&store_b));
-        let shared = [7u8; 32];
-        establish_pair(&session_a, &b_id, &session_b, &a_id, &shared);
+        session_a.set_local_identity(&identity_a).unwrap();
+        session_b.set_local_identity(&identity_b).unwrap();
+        // Handshake over the real transport first; in environments
+        // where UDP is blocked (this sandbox denies UDP sendto with
+        // EPERM) the dial never completes, so fall back to delivering
+        // the handshake frames directly — the handshake itself is
+        // identical either way.
+        let frame1 = session_a
+            .establish_session(
+                &b_id,
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let frame2 = timeout(
+            Duration::from_secs(10),
+            session_a.send_handshake_via_node(&node_a, node_b.addr(), &frame1),
+        )
+        .await;
+        let frame2 = if let Ok(Ok(())) = frame2 {
+            let incoming = timeout(Duration::from_secs(10), node_b.next_frame())
+                .await
+                .expect("handshake receive timed out")
+                .expect("node closed");
+            session_b
+                .handle_handshake_frame(
+                    incoming,
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                )
+                .unwrap()
+                .expect("initiate returns a respond frame")
+        } else {
+            eprintln!(
+                "real P2P path unavailable (UDP blocked?); handshaking via direct frame delivery"
+            );
+            let incoming = IncomingFrame {
+                peer: node_a.id(),
+                payload: frame1.to_bytes(),
+            };
+            session_b
+                .handle_handshake_frame(
+                    incoming,
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                )
+                .unwrap()
+                .expect("initiate returns a respond frame")
+        };
+        // Complete the handshake on Alice's side: deliver the respond
+        // frame the same way it arrived (directly here, since the
+        // reply path mirrors the initiate path).
+        let incoming2 = IncomingFrame {
+            peer: node_b.id(),
+            payload: frame2.to_bytes(),
+        };
+        assert!(session_a
+            .handle_handshake_frame(
+                incoming2,
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap()
+            .is_none());
+        assert!(session_a.has_session(&b_id));
+        assert!(session_b.has_session(&a_id));
         let conv = session_a
             .create_direct_conversation(&b_id, "e2e")
             .unwrap()
             .id;
         // Try the real P2P path first: send over the node and read
         // the frame from the peer's node. In environments where UDP
-        // is blocked (this sandbox denies UDP sendto with EPERM) the
-        // dial never completes, so fall back to delivering the
-        // ratchet bytes as frames directly — the encryption, receipt
-        // and persistence logic under test is identical either way.
+        // is blocked the dial never completes, so fall back to
+        // delivering the ratchet bytes as frames directly — the
+        // encryption, receipt and persistence logic under test is
+        // identical either way.
         let sent = timeout(
             Duration::from_secs(10),
             session_a.send_via_node(&node_a, node_b.addr(), conv, "hello e2e"),
@@ -910,10 +1737,37 @@ mod tests {
             eprintln!(
                 "real P2P path unavailable (UDP blocked?); verifying via direct frame delivery"
             );
-            // Fresh ratchets: the timed-out attempt already consumed
-            // a sending message number on A, so re-establish both
+            // Fresh handshake: the timed-out attempt already consumed
+            // a sending message number on A, so re-handshake both
             // sides before the fallback.
-            establish_pair(&session_a, &b_id, &session_b, &a_id, &shared);
+            let frame1 = session_a
+                .establish_session(
+                    &b_id,
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                )
+                .unwrap();
+            let frame2 = session_b
+                .handle_handshake_frame(
+                    IncomingFrame {
+                        peer: node_a.id(),
+                        payload: frame1.to_bytes(),
+                    },
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                )
+                .unwrap()
+                .expect("initiate returns a respond frame");
+            session_a
+                .handle_handshake_frame(
+                    IncomingFrame {
+                        peer: node_b.id(),
+                        payload: frame2.to_bytes(),
+                    },
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                )
+                .unwrap();
             let bytes = session_a.send_text(conv, "hello e2e", &[0u8; 32]).unwrap();
             let frame = IncomingFrame {
                 peer: node_a.id(),

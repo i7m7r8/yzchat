@@ -1,0 +1,149 @@
+# yzchat Android packaging
+
+This directory holds everything needed to package the real yzchat Slint
+app as an Android APK — no Gradle, no Kotlin, no Java. The packager is
+[cargo-apk2](https://crates.io/crates/cargo-apk2), which builds the Rust
+cdylib with the NDK toolchain and assembles the APK with `aapt2`.
+
+## Layout
+
+```text
+crates/yzchat-app/android/
+├── AndroidManifest.xml        # authoritative manifest (org.yzchat, 0.1.0)
+├── README.md                  # this file
+├── make_icon.py               # regenerates res/ from assets/stickers/rocket.png
+└── res/
+    └── mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/
+        └── ic_launcher.png    # launcher icon, 48-192 px
+```
+
+The sticker and GIF packs shipped in the APK come from
+`crates/yzchat-app/assets/` (referenced as `assets = "assets"` in
+`[package.metadata.android]` in the crate's `Cargo.toml`).
+
+## Wiring — landed
+
+The packaging files are complete and the app crate exposes its
+Android entry point as a library:
+
+1. `crates/yzchat-app/src/main.rs`: `mod android;` (no `cfg` on the
+   declaration — `src/android.rs` gates its Android-only items itself,
+   and its host-visible helpers and tests compile on desktop too).
+2. `crates/yzchat-app/Cargo.toml`: the cdylib library target
+   cargo-apk2 requires:
+
+   ```toml
+   [lib]
+   name = "yzchat"
+   path = "src/main.rs"
+   crate-type = ["cdylib"]
+   ```
+
+   The library name must stay `yzchat`: the manifest's
+   `android.app.lib_name` metadata (`"yzchat"`) makes NativeActivity
+   load `libyzchat.so`. A `[lib]` sharing `src/main.rs` with the
+   `[[bin]]` also carries the crate's `fn main` as an ordinary
+   function; a future clean-up is to refactor the `fn main` body
+   into a shared `run_app()` called by both `main` and
+   `android_main`, at which point `android_main`'s final
+   `crate::main()` call becomes a `crate::run_app()` call.
+
+`cargo apk2 build` builds the APK from this wiring; the CI job
+(`android-apk`) runs it on every push to the rewrite branch.
+
+## Building locally
+
+Prerequisites: Rust stable with the `aarch64-linux-android` target, an
+Android SDK with NDK 27.2, and `cargo-ndk` + `cargo-apk2`:
+
+```bash
+rustup target add aarch64-linux-android
+cargo install cargo-ndk cargo-apk2
+export ANDROID_HOME="$HOME/Android/Sdk"          # your SDK location
+export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+# point cc-rs at the NDK clang (same as CI):
+export CC_aarch64_linux_android="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+export AR_aarch64_linux_android="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+
+cd crates/yzchat-app
+# Prove the shared library builds (produces libyzchat.so):
+cargo ndk -t aarch64-linux-android build --lib
+# Package the debug APK (signed with the debug keystore):
+cargo apk2 build --target aarch64-linux-android
+```
+
+The APK lands under `target/<triple>/debug/apk/` (cargo-apk2 prints
+the exact path); install it with `adb install <apk>` and watch logs
+with `adb logcat | grep yzchat`.
+
+armv7 (`armv7-linux-androideabi`) is a one-line extension — add the
+rustup target and `"armv7-linux-androideabi"` to `build_targets` in
+`[package.metadata.android]` — but it is not built in CI and has not
+been proven to compile (the media/WebRTC C dependencies are the risk),
+so it stays out until someone verifies it.
+
+## What the APK contains
+
+- The actual yzchat app: `src/android.rs` (`android_main`) prepares
+  the Android environment and then runs the crate's `main`, so the APK
+  runs the same store, identity, P2P node and Slint UI
+  (`ui/app.slint`) as the desktop binary. There is no separate
+  Android app and no hello-world activity.
+- `libyzchat.so` (aarch64) with the Slint UI, crypto, messaging, P2P,
+  store and media layers.
+- The sticker pack (8 PNGs) and GIF pack (2 GIFs) under `assets/`,
+  readable on device through the NDK `AssetManager`
+  (`android::read_asset`).
+- The launcher icon (`@mipmap/ic_launcher`) generated from the
+  shipped rocket sticker by `make_icon.py`; re-run that script after
+  the source sticker changes.
+
+## Permissions
+
+Declared in `AndroidManifest.xml` and mirrored in
+`[package.metadata.android]` in `Cargo.toml`:
+
+- Install-time: `INTERNET`, `ACCESS_NETWORK_STATE`,
+  `ACCESS_WIFI_STATE`, `FOREGROUND_SERVICE`.
+- Runtime (requested from Rust at startup, see `src/android.rs`):
+  `CAMERA`, `RECORD_AUDIO` (calls), `POST_NOTIFICATIONS` (API 33+),
+  `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` / `READ_MEDIA_AUDIO`
+  (API 33+, picking existing media to send) and
+  `READ_EXTERNAL_STORAGE` capped at API 32 as the pre-33 companion.
+
+`FOREGROUND_SERVICE` is declared for a future foreground call service;
+no foreground service is started by the app today. All hardware
+features are `required="false"`: messaging works on devices without a
+camera or microphone, and calls check the runtime grants first.
+
+## Honest limits
+
+- **Not yet proven end to end.** No APK has been built or run yet:
+  this sandbox has no NDK, and the CI `android-apk` job is the first
+  real build. The first install on a device is still untested.
+- **Store key on Android.** keyring 4.2 declares an Android Keystore
+  backend, but it has never been exercised by this app on a device.
+  The guaranteed path is the encrypted-file fallback the app already
+  implements: a fresh random key in `store-key.bin` (0600) in the
+  app-private internal data directory. See `src/android.rs`.
+- **Stickers/GIFs in the UI.** The files are in the APK's `assets/`,
+  but the app's `asset_path` reads them from the crate directory on
+  desktop, which does not exist on a device. Until the app layer uses
+  `android::read_asset`, the sticker/GIF pickers will list nothing on
+  Android even though the files ship in the APK.
+- **Passphrase entry.** On Android there is no terminal, so the
+  stdin passphrase prompt in `main.rs` never fires; first run without
+  `YZCHAT_PASSPHRASE` takes the generated-key path above. Setting a
+  passphrase on Android needs a UI field the app does not have yet.
+- **Camera/mic/screen capture.** The media layer's capture backends
+  are platform traits; the Android capture backend is not built yet,
+  so calls on Android can signal and connect but cannot capture local
+  camera/mic frames until that backend lands. The permission plumbing
+  for it is in place.
+- **Debug manifest.** `AndroidManifest.xml` sets
+  `android:debuggable="true"` for the CI debug APK. A release APK
+  must use a copy with that attribute removed or set to false, plus a
+  release keystore — release signing is not configured.
+- **Single ABI in CI.** The CI job builds aarch64 only; armv7 and
+  x86_64 (emulator) targets are not built.

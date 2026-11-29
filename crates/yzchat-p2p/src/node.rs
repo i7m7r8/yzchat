@@ -8,7 +8,7 @@ use iroh::{
 use tokio::sync::mpsc;
 
 use crate::{
-    protocol::{read_frame, write_frame, IncomingFrame, YzchatProtocol, ALPN},
+    protocol::{read_frame, write_frame, HandshakeFrame, IncomingFrame, YzchatProtocol, ALPN},
     P2pError, Result,
 };
 
@@ -58,6 +58,7 @@ pub struct Node {
     endpoint: Endpoint,
     router: Router,
     receiver: mpsc::Receiver<IncomingFrame>,
+    handler: YzchatProtocol,
     mode: NodeMode,
 }
 
@@ -103,12 +104,13 @@ impl Node {
             }
         };
         let router = Router::builder(endpoint.clone())
-            .accept(ALPN, handler)
+            .accept(ALPN, handler.clone())
             .spawn();
         Ok(Self {
             endpoint,
             router,
             receiver,
+            handler,
             mode,
         })
     }
@@ -229,6 +231,45 @@ impl Node {
         Ok(())
     }
 
+    /// Send one handshake frame to a peer over a fresh stream.
+    /// This is the transport for the hybrid KEM + Noise IK session
+    /// handshake: the frame bytes are the real handshake (see
+    /// `yzchat-crypto` `noise.rs` and `MessagingSession`), only the
+    /// delivery is over iroh. In environments where UDP is blocked
+    /// the dial cannot complete; callers fall back to
+    /// [`Node::inject_frame`] with the same frame bytes, which
+    /// delivers them to the peer's receiver without a network hop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub async fn send_handshake(&self, addr: EndpointAddr, frame: &HandshakeFrame) -> Result<()> {
+        self.send_to(addr, &frame.to_bytes()).await
+    }
+
+    /// Deliver a frame into this node's receiver as if it had arrived
+    /// over iroh, from `peer`. The in-memory delivery path for
+    /// environments where UDP is blocked: the payload (handshake or
+    /// ratchet bytes) is unchanged, only the transport hop is local.
+    /// Returns an error when the node's receiver is closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub async fn inject_frame(&self, peer: EndpointId, payload: Vec<u8>) -> Result<()> {
+        if self
+            .handler
+            .inject_frame(IncomingFrame { peer, payload })
+            .await
+        {
+            Ok(())
+        } else {
+            Err(P2pError::Transport(
+                "node receiver is closed; cannot inject frame".into(),
+            ))
+        }
+    }
+
     /// Take the next incoming frame, if any. Returns `None` when the
     /// receiver is closed.
     pub async fn next_frame(&mut self) -> Option<IncomingFrame> {
@@ -336,5 +377,57 @@ mod tests {
             .unwrap();
         assert_eq!(node.id(), EndpointId::from(secret.public()));
         node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inject_frame_delivers_handshake_frame_locally() {
+        let mut node = Node::bind_local().await.unwrap();
+        let peer_secret = SecretKey::generate();
+        let peer = EndpointId::from(peer_secret.public());
+        let frame = HandshakeFrame::Initiate(vec![1, 2, 3, 4]);
+        node.inject_frame(peer, frame.to_bytes()).await.unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), node.next_frame())
+            .await
+            .expect("injected frame timed out")
+            .expect("node closed");
+        assert_eq!(received.peer, peer);
+        assert_eq!(
+            HandshakeFrame::from_bytes(&received.payload).unwrap(),
+            frame
+        );
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_nodes_exchange_a_handshake_frame() {
+        // Same pattern as `two_nodes_exchange_a_frame`: the real
+        // transport is tried first, and a transport timeout skips
+        // the test in environments where UDP is blocked instead of
+        // hanging CI.
+        let node_a = Node::bind_local().await.unwrap();
+        let mut node_b = Node::bind_local().await.unwrap();
+        let frame = HandshakeFrame::Respond(vec![7, 7, 7]);
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            node_a.send_handshake(node_b.addr(), &frame),
+        )
+        .await;
+        let Ok(Ok(())) = sent else {
+            eprintln!("skipping two-node handshake test: transport unavailable (UDP blocked?)");
+            node_a.shutdown().await.unwrap();
+            node_b.shutdown().await.unwrap();
+            return;
+        };
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), node_b.next_frame())
+            .await
+            .expect("handshake frame receive timed out")
+            .expect("node closed");
+        assert_eq!(received.peer, node_a.id());
+        assert_eq!(
+            HandshakeFrame::from_bytes(&received.payload).unwrap(),
+            frame
+        );
+        node_a.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
     }
 }

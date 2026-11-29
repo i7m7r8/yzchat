@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::media::{
+    decrypt_media_frame, encrypt_media_frame, MediaFrame, MediaKind, MediaReceiver,
+};
 use crate::{MessagingError, Result};
 
 /// Chunk size: 64 KiB.
@@ -93,6 +96,131 @@ impl FileTransfer {
             size_bytes: chunks.iter().map(|c| c.data.len() as u64).sum(),
         })
     }
+}
+
+/// Split media bytes into encrypted chunks.
+///
+/// Each 64 KiB piece of `data` becomes one [`MediaFrame`]
+/// (sequence number = chunk index, timestamp =
+/// `timestamp_millis`), AEAD-encrypted under `media_key` — the
+/// media sub-key from `crate::media::derive_media_key` (1:1) or
+/// `crate::media::derive_group_media_key` (group call) — and the
+/// serialised frame becomes one chunk's payload. Media chunks are
+/// therefore never sent in the clear: a chunk's bytes are
+/// ciphertext plus the authenticated frame header, and only a
+/// holder of the media key can recover the media.
+///
+/// Empty data yields a single chunk carrying one empty frame, so
+/// the transfer still has a well-defined total.
+///
+/// # Errors
+///
+/// Returns an error if frame encryption fails.
+pub fn chunk_media(
+    media_key: &[u8; 32],
+    conversation_id: Uuid,
+    kind: MediaKind,
+    data: &[u8],
+    timestamp_millis: u64,
+) -> Result<Vec<Chunk>> {
+    let transfer_id = Uuid::now_v7();
+    let pieces: Vec<&[u8]> = if data.is_empty() {
+        vec![&[]]
+    } else {
+        data.chunks(CHUNK_SIZE).collect()
+    };
+    let total = u32::try_from(pieces.len())
+        .map_err(|_| MessagingError::Invalid("media transfer too large".into()))?;
+    let mut chunks = Vec::with_capacity(pieces.len());
+    for (index, piece) in pieces.iter().enumerate() {
+        let seq = u64::try_from(index)
+            .map_err(|_| MessagingError::Invalid("media frame index too large".into()))?;
+        let frame = encrypt_media_frame(
+            media_key,
+            conversation_id,
+            kind,
+            seq,
+            timestamp_millis,
+            piece,
+        )?;
+        chunks.push(Chunk {
+            transfer_id,
+            index: u32::try_from(index)
+                .map_err(|_| MessagingError::Invalid("media chunk index too large".into()))?,
+            total,
+            data: frame.to_bytes()?,
+        });
+    }
+    Ok(chunks)
+}
+
+/// Reassemble media chunks produced by [`chunk_media`].
+///
+/// Chunks may arrive out of order and duplicated; every chunk is
+/// decrypted as a media frame (sequence number = chunk index) in
+/// index order, through `receiver` for replay protection, and the
+/// plaintext pieces are concatenated. Unlike
+/// [`Reassembler::reassemble`], the chunk payloads cannot simply
+/// be concatenated first: each payload is a separate serialised
+/// frame, so each frame is parsed and decrypted individually.
+///
+/// # Errors
+///
+/// Returns an error when the chunks disagree about the transfer,
+/// when any index is missing, when a chunk is not a valid frame,
+/// when a frame's sequence number does not match its chunk index,
+/// or when frame decryption (including replay detection) fails.
+pub fn reassemble_media(
+    media_key: &[u8; 32],
+    chunks: &[Chunk],
+    receiver: &mut MediaReceiver,
+) -> Result<Vec<u8>> {
+    let Some(first) = chunks.first() else {
+        return Err(MessagingError::Invalid(
+            "cannot reassemble media with no chunks".into(),
+        ));
+    };
+    if chunks.iter().any(|c| c.transfer_id != first.transfer_id) {
+        return Err(MessagingError::Invalid(
+            "media chunks belong to different transfers".into(),
+        ));
+    }
+    if chunks.iter().any(|c| c.total != first.total) {
+        return Err(MessagingError::Invalid(
+            "media chunks disagree about the total chunk count".into(),
+        ));
+    }
+    let total = first.total;
+    let mut by_index: HashMap<u32, &Chunk> = HashMap::new();
+    for chunk in chunks {
+        if chunk.index >= total {
+            return Err(MessagingError::Invalid(format!(
+                "media chunk index {} out of range for total {}",
+                chunk.index, total
+            )));
+        }
+        by_index.entry(chunk.index).or_insert(chunk);
+    }
+    let missing: Vec<u32> = (0..total).filter(|i| !by_index.contains_key(i)).collect();
+    if !missing.is_empty() {
+        return Err(MessagingError::Invalid(format!(
+            "media transfer incomplete, missing chunks: {missing:?}"
+        )));
+    }
+    let mut out = Vec::new();
+    for index in 0..total {
+        let chunk = by_index[&index];
+        let frame = MediaFrame::from_bytes(&chunk.data)?;
+        if frame.seq != u64::from(index) {
+            return Err(MessagingError::Invalid(format!(
+                "media frame seq {} does not match chunk index {index}",
+                frame.seq
+            )));
+        }
+        let piece = decrypt_media_frame(media_key, &frame, receiver)?;
+        out.extend_from_slice(&piece);
+    }
+    Ok(out)
 }
 
 /// Reassembles chunks into the original bytes.
@@ -280,5 +408,201 @@ mod tests {
         let mut mixed = chunks.clone();
         mixed[1].transfer_id = Uuid::now_v7();
         assert!(FileTransfer::describe(&mixed).is_err());
+    }
+
+    #[test]
+    fn media_chunks_are_encrypted_not_clear() {
+        use crate::media::derive_media_key;
+        let conv = Uuid::now_v7();
+        let key = derive_media_key(&[21u8; 32], conv);
+        let original = data(CHUNK_SIZE * 2 + 123);
+        let mut chunks =
+            chunk_media(&key, conv, MediaKind::Video, &original, 1_700_000_000).unwrap();
+        assert_eq!(chunks.len(), 3);
+        // No chunk payload contains the plaintext: every chunk is
+        // a serialised encrypted frame, not raw media.
+        for chunk in &chunks {
+            assert_ne!(chunk.data.len(), 0);
+            let frame = MediaFrame::from_bytes(&chunk.data).unwrap();
+            assert_eq!(frame.conversation_id, conv);
+            assert_eq!(frame.kind, MediaKind::Video);
+            assert_ne!(frame.payload, original);
+        }
+        // Out-of-order arrival still reassembles, decrypted.
+        chunks.reverse();
+        let mut receiver = MediaReceiver::new();
+        assert_eq!(
+            reassemble_media(&key, &chunks, &mut receiver).unwrap(),
+            original
+        );
+        // Empty media round-trips as one empty frame.
+        let empty = chunk_media(&key, conv, MediaKind::Audio, &[], 100).unwrap();
+        assert_eq!(empty.len(), 1);
+        let mut receiver = MediaReceiver::new();
+        assert_eq!(reassemble_media(&key, &empty, &mut receiver).unwrap(), b"");
+    }
+
+    #[test]
+    fn media_chunk_tamper_and_replay_fail() {
+        use crate::media::derive_media_key;
+        let conv = Uuid::now_v7();
+        let key = derive_media_key(&[22u8; 32], conv);
+        let original = data(1000);
+        let chunks = chunk_media(&key, conv, MediaKind::Audio, &original, 100).unwrap();
+        // Tamper with the frame payload inside chunk 0.
+        let mut tampered = chunks.clone();
+        let mut frame = MediaFrame::from_bytes(&tampered[0].data).unwrap();
+        let last = frame.payload.len() - 1;
+        frame.payload[last] ^= 1;
+        tampered[0].data = frame.to_bytes().unwrap();
+        let mut receiver = MediaReceiver::new();
+        assert!(reassemble_media(&key, &tampered, &mut receiver).is_err());
+        // A wrong media key fails as well.
+        let wrong_key = derive_media_key(&[23u8; 32], conv);
+        let mut receiver = MediaReceiver::new();
+        assert!(reassemble_media(&wrong_key, &chunks, &mut receiver).is_err());
+        // Reassembling the same chunks twice through one receiver
+        // is a replay: the sequence numbers were already seen.
+        let mut receiver = MediaReceiver::new();
+        assert_eq!(
+            reassemble_media(&key, &chunks, &mut receiver).unwrap(),
+            original
+        );
+        assert!(reassemble_media(&key, &chunks, &mut receiver).is_err());
+        // A missing chunk is reported instead of silently truncating.
+        let mut receiver = MediaReceiver::new();
+        assert!(reassemble_media(&key, &chunks[1..], &mut receiver).is_err());
+        assert!(reassemble_media(&key, &[], &mut receiver).is_err());
+    }
+
+    #[test]
+    // End-to-end test: long by nature (send → delivered → read →
+    // search → pagination in one store).
+    #[allow(clippy::too_many_lines)]
+    fn receipts_search_and_pagination_end_to_end() {
+        use crate::types::Message;
+        use yzchat_store::{records::MessageRecord, Store};
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "yzchat-messaging-e2e-{}-{}.redb",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path, [77u8; 32]).unwrap();
+        let conv = Uuid::now_v7();
+        // Send a message: it lands in the store as "sent".
+        let message = Message::text(conv, "peer-a".into(), "hello receipt world".into());
+        let record = MessageRecord {
+            id: message.id.to_string(),
+            conversation_id: conv.to_string(),
+            sender_id: message.sender_id.clone(),
+            kind: "text".into(),
+            body: "hello receipt world".into(),
+            reply_to: None,
+            media_id: None,
+            sent_millis: message.sent_millis,
+            status: "sent".into(),
+        };
+        store.put_message(&record).unwrap();
+        assert_eq!(
+            store
+                .get_message(&message.id.to_string())
+                .unwrap()
+                .unwrap()
+                .status,
+            "sent"
+        );
+        // Delivery receipt, then read receipt: each transition is
+        // persisted and visible on the next read.
+        assert!(store
+            .update_message_status(&message.id.to_string(), "delivered")
+            .unwrap());
+        assert_eq!(
+            store
+                .get_message(&message.id.to_string())
+                .unwrap()
+                .unwrap()
+                .status,
+            "delivered"
+        );
+        assert!(store
+            .update_message_status(&message.id.to_string(), "read")
+            .unwrap());
+        assert_eq!(
+            store
+                .get_message(&message.id.to_string())
+                .unwrap()
+                .unwrap()
+                .status,
+            "read"
+        );
+        // Receipts for unknown messages report "not found" instead
+        // of inventing a record, and bad statuses are refused.
+        assert!(!store
+            .update_message_status(&Uuid::now_v7().to_string(), "read")
+            .unwrap());
+        assert!(!store
+            .update_message_status(&message.id.to_string(), "smoke-signal")
+            .unwrap());
+        // Search finds it by substring, case-insensitively, with
+        // pagination; a page past the end is empty.
+        let hits = store.search_messages_paged("RECEIPT", 0, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, message.id.to_string());
+        assert_eq!(
+            store
+                .search_messages_paged("eceipt wor", 0, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.search_messages_paged("receipt", 1, 10).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.search_messages_paged("missing", 0, 10).unwrap().len(),
+            0
+        );
+        // Conversation pagination by send time: add two more
+        // messages with earlier timestamps and page through them.
+        for (id, body, sent) in [
+            ("m-early", "early note", 10u64),
+            ("m-mid", "middle note", 20u64),
+        ] {
+            store
+                .put_message(&MessageRecord {
+                    id: id.to_string(),
+                    conversation_id: conv.to_string(),
+                    sender_id: "peer-a".into(),
+                    kind: "text".into(),
+                    body: body.into(),
+                    reply_to: None,
+                    media_id: None,
+                    sent_millis: sent,
+                    status: "sent".into(),
+                })
+                .unwrap();
+        }
+        let page0 = store
+            .list_messages_for_paged(&conv.to_string(), 0, 2)
+            .unwrap();
+        assert_eq!(page0.len(), 2);
+        assert_eq!(page0[0].id, "m-early");
+        assert_eq!(page0[1].id, "m-mid");
+        let page1 = store
+            .list_messages_for_paged(&conv.to_string(), 2, 2)
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, message.id.to_string());
+        assert_eq!(
+            store
+                .list_messages_for_paged(&conv.to_string(), 99, 10)
+                .unwrap()
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

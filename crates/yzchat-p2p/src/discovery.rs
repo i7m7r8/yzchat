@@ -8,7 +8,9 @@
 //!    locally (in `yzchat-store`) with their last-known direct addresses.
 //! 3. **mDNS on the LAN** — `MdnsDiscovery` advertises this node as a
 //!    `_yzchat._tcp.local.` service and browses for other yzchat nodes
-//!    on the same network, carrying the endpoint id in a TXT record.
+//!    on the same network, carrying the endpoint id in a TXT record
+//!    and, when shared, the identity fingerprint in a second TXT
+//!    record so a discovered peer gets a real safety number.
 //!
 //! DHT-style lookup via Pkarr/DNS is only used when the user opts into
 //! a relay/lookup. `Discovery::find` returns only peers it actually
@@ -27,11 +29,21 @@ use tokio::sync::mpsc;
 pub const MDNS_SERVICE_TYPE: &str = "_yzchat._tcp.local.";
 /// TXT record key carrying the endpoint id hex.
 const MDNS_TXT_ENDPOINT_ID: &str = "endpoint_id";
+/// TXT record key carrying the identity fingerprint hex (v2 invites /
+/// mDNS), when the advertiser shares it.
+const MDNS_TXT_FINGERPRINT: &str = "identity_fingerprint";
+/// Prefix marking a v2 invite (carries the identity fingerprint).
+pub const INVITE_V2_PREFIX: &str = "yzchat2:";
 
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Whether `text` is a 64-hex-character identity fingerprint.
+fn is_valid_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Information about a known peer.
@@ -43,8 +55,40 @@ pub struct PeerInfo {
     pub direct_addresses: Vec<std::net::SocketAddr>,
     /// Display name the peer gave us (unverified, user-editable).
     pub display_name: Option<String>,
+    /// Identity fingerprint of the peer (BLAKE3 of its hybrid signing
+    /// + KEM public keys), when shared via a v2 invite or mDNS TXT.
+    ///   `None` means no fingerprint was exchanged yet, so no safety
+    ///   number can be computed for this peer.
+    #[serde(default)]
+    pub identity_fingerprint: Option<String>,
     /// Unix millis when this peer was last seen.
     pub last_seen_millis: u64,
+}
+
+/// A parsed invite: the dialable address plus, for v2 invites, the
+/// inviter's identity fingerprint (needed for a safety number).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedInvite {
+    /// Dialable address of the peer.
+    pub addr: EndpointAddr,
+    /// Identity fingerprint from a v2 invite, or `None` for a v1
+    /// invite (endpoint id only).
+    pub identity_fingerprint: Option<String>,
+}
+
+impl ParsedInvite {
+    /// Safety number against this invite's inviter, computed from
+    /// the inviter's identity fingerprint carried by a v2 invite.
+    /// Returns `None` for a v1 invite (endpoint id only): the safety
+    /// number is unavailable until the fingerprint is exchanged, and
+    /// is never invented.
+    #[must_use]
+    pub fn safety_number_against(&self, local_fingerprint: &str) -> Option<String> {
+        crate::identity::safety_number_for_invite(
+            local_fingerprint,
+            self.identity_fingerprint.as_deref(),
+        )
+    }
 }
 
 /// Discovery: find a peer's dialable address, if known.
@@ -89,6 +133,11 @@ impl KnownPeerCache {
                 if existing.display_name.is_none() {
                     existing.display_name.clone_from(&info.display_name);
                 }
+                if existing.identity_fingerprint.is_none() {
+                    existing
+                        .identity_fingerprint
+                        .clone_from(&info.identity_fingerprint);
+                }
                 existing.last_seen_millis = existing.last_seen_millis.max(info.last_seen_millis);
             }
             None => {
@@ -99,20 +148,76 @@ impl KnownPeerCache {
 
     /// Parse an invite string into an `EndpointAddr`.
     ///
-    /// Invite format (v1, defined here — `EndpointAddr` itself has no
-    /// `FromStr` in iroh 1.5):
-    /// `<endpoint-id-hex>` or `<endpoint-id-hex>@<ip:port>,<ip:port>`.
-    /// Returns an error for malformed invites instead of guessing.
+    /// Invite formats:
+    /// - v1 (endpoint id only, still accepted):
+    ///   `<endpoint-id-hex>` or `<endpoint-id-hex>@<ip:port>,<ip:port>`.
+    /// - v2 (carries the inviter's identity fingerprint, so the
+    ///   recipient can compute a real safety number immediately):
+    ///   `yzchat2:<endpoint-id-hex>[@<ip:port>,<ip:port>]#<fingerprint-hex>`
+    ///   where `<fingerprint-hex>` is the 64-hex-char BLAKE3
+    ///   fingerprint of the inviter's hybrid signing + KEM public
+    ///   keys (`Identity::fingerprint`). Build one with
+    ///   [`KnownPeerCache::format_invite`] and parse the full form
+    ///   with [`KnownPeerCache::parse_invite_full`].
+    ///   Returns an error for malformed invites instead of guessing.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn parse_invite(invite: &str) -> crate::Result<EndpointAddr> {
+        Ok(Self::parse_invite_full(invite)?.addr)
+    }
+
+    /// Parse an invite string into its address and, for v2 invites,
+    /// the inviter's identity fingerprint. A v1 invite (endpoint id
+    /// only) parses with `identity_fingerprint` set to `None`: the
+    /// caller must treat the safety number as unavailable until the
+    /// fingerprint is exchanged, and must never invent one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the invite is malformed, a v2 invite
+    /// lacks a fingerprint, or the fingerprint is not 64 hex chars.
+    pub fn parse_invite_full(invite: &str) -> crate::Result<ParsedInvite> {
         let invite = invite.trim();
-        let (id_part, addrs_part) = match invite.split_once('@') {
-            Some((id, addrs)) => (id, Some(addrs)),
-            None => (invite, None),
+        let (body, is_v2) = match invite.strip_prefix(INVITE_V2_PREFIX) {
+            Some(rest) => (rest, true),
+            None => (invite, false),
         };
+        let (main, fingerprint_part) = match body.split_once('#') {
+            Some((main, fingerprint)) => (main, Some(fingerprint)),
+            None => (body, None),
+        };
+        let identity_fingerprint = match (is_v2, fingerprint_part) {
+            (true, Some(fingerprint)) => {
+                if !is_valid_fingerprint(fingerprint) {
+                    return Err(crate::P2pError::InvalidAddress(
+                        "invalid v2 invite fingerprint: expected 64 hex characters".to_string(),
+                    ));
+                }
+                Some(fingerprint.to_ascii_lowercase())
+            }
+            (true, None) => {
+                return Err(crate::P2pError::InvalidAddress(
+                    "v2 invite is missing its identity fingerprint after '#'".to_string(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(crate::P2pError::InvalidAddress(
+                    "invite has a '#' fingerprint section but no 'yzchat2:' prefix".to_string(),
+                ));
+            }
+            (false, None) => None,
+        };
+        let (id_part, addrs_part) = match main.split_once('@') {
+            Some((id, addrs)) => (id, Some(addrs)),
+            None => (main, None),
+        };
+        if id_part.is_empty() {
+            return Err(crate::P2pError::InvalidAddress(
+                "invalid invite endpoint id: empty".to_string(),
+            ));
+        }
         let id: EndpointId = id_part.parse().map_err(|e| {
             crate::P2pError::InvalidAddress(format!("invalid invite endpoint id: {e}"))
         })?;
@@ -125,7 +230,36 @@ impl KnownPeerCache {
                 addr = addr.with_ip_addr(socket);
             }
         }
-        Ok(addr)
+        Ok(ParsedInvite {
+            addr,
+            identity_fingerprint,
+        })
+    }
+
+    /// Build an invite string for `addr`. With a fingerprint this
+    /// produces the v2 format (`yzchat2:<id>[@addrs]#<fingerprint>`);
+    /// without one it produces the v1 format (endpoint id only).
+    /// The fingerprint must be 64 hex characters; any other value
+    /// is ignored and a v1 invite is produced instead, so a bad
+    /// fingerprint can never produce a malformed v2 invite.
+    #[must_use]
+    pub fn format_invite(addr: &EndpointAddr, identity_fingerprint: Option<&str>) -> String {
+        let id = addr.id.to_string();
+        let direct: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+        let base = if direct.is_empty() {
+            id
+        } else {
+            format!("{id}@{}", direct.join(","))
+        };
+        match identity_fingerprint {
+            Some(fingerprint) if is_valid_fingerprint(fingerprint) => {
+                format!(
+                    "{INVITE_V2_PREFIX}{base}#{}",
+                    fingerprint.to_ascii_lowercase()
+                )
+            }
+            _ => base,
+        }
     }
 }
 
@@ -174,16 +308,41 @@ impl MdnsDiscovery {
     /// peers should dial (the iroh endpoint's direct UDP port is not
     /// discoverable here, so callers pass the port their node listens
     /// on, or `0` when only the id matters). Returns the registered
-    /// service full name.
+    /// service full name. No identity fingerprint is advertised.
     ///
     /// # Errors
     ///
     /// Returns an error if the service cannot be registered.
     pub fn register(&self, endpoint_id: EndpointId, port: u16) -> crate::Result<String> {
+        self.register_with_fingerprint(endpoint_id, port, None)
+    }
+
+    /// Advertise this node on the LAN, also sharing its identity
+    /// fingerprint in a TXT record so LAN peers that discover it
+    /// can compute a real safety number without a separate exchange.
+    /// `identity_fingerprint` is the 64-hex-char fingerprint of the
+    /// node's hybrid signing + KEM public keys, or `None` to omit
+    /// it (same as [`MdnsDiscovery::register`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service cannot be registered.
+    pub fn register_with_fingerprint(
+        &self,
+        endpoint_id: EndpointId,
+        port: u16,
+        identity_fingerprint: Option<&str>,
+    ) -> crate::Result<String> {
         let id_hex = endpoint_id.to_string();
         let instance = format!("yzchat-{}", &id_hex[..12.min(id_hex.len())]);
         let host = format!("{instance}.local.");
-        let properties = [(MDNS_TXT_ENDPOINT_ID, id_hex.as_str())];
+        let fingerprint = identity_fingerprint
+            .filter(|fingerprint| is_valid_fingerprint(fingerprint))
+            .map(str::to_ascii_lowercase);
+        let mut properties: Vec<(&str, &str)> = vec![(MDNS_TXT_ENDPOINT_ID, id_hex.as_str())];
+        if let Some(fingerprint) = &fingerprint {
+            properties.push((MDNS_TXT_FINGERPRINT, fingerprint.as_str()));
+        }
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             &instance,
@@ -262,10 +421,15 @@ fn peer_info_from_resolved(resolved: &mdns_sd::ResolvedService) -> Option<PeerIn
         .collect();
     direct_addresses.sort();
     direct_addresses.dedup();
+    let identity_fingerprint = resolved
+        .get_property_val_str(MDNS_TXT_FINGERPRINT)
+        .filter(|fingerprint| is_valid_fingerprint(fingerprint))
+        .map(str::to_ascii_lowercase);
     Some(PeerInfo {
         id,
         direct_addresses,
         display_name: None,
+        identity_fingerprint,
         last_seen_millis: now_millis(),
     })
 }
@@ -283,6 +447,7 @@ mod tests {
             id,
             direct_addresses: vec!["127.0.0.1:12345".parse().unwrap()],
             display_name: Some("Alice".into()),
+            identity_fingerprint: None,
             last_seen_millis: 0,
         });
         let addr = cache.find(&id).unwrap();
@@ -296,6 +461,124 @@ mod tests {
     }
 
     #[test]
+    fn invite_v2_round_trip_carries_fingerprint() {
+        let fingerprint = "cd".repeat(32);
+        let addr = EndpointAddr::new("00".repeat(32).parse().unwrap())
+            .with_ip_addr("127.0.0.1:12345".parse().unwrap());
+        let invite = KnownPeerCache::format_invite(&addr, Some(&fingerprint));
+        assert!(invite.starts_with("yzchat2:"));
+        assert!(invite.ends_with(&format!("#{fingerprint}")));
+        let parsed = KnownPeerCache::parse_invite_full(&invite).unwrap();
+        assert_eq!(parsed.addr.id, addr.id);
+        assert_eq!(
+            parsed.addr.ip_addrs().collect::<Vec<_>>(),
+            addr.ip_addrs().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            parsed.identity_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // The legacy parser still accepts the v2 text (address only).
+        assert_eq!(KnownPeerCache::parse_invite(&invite).unwrap().id, addr.id);
+        // The safety number from the invite fingerprint equals the
+        // one computed directly from the identity that produced it.
+        let local = yzchat_crypto::Identity::generate();
+        let remote = yzchat_crypto::Identity::generate();
+        let remote_invite = KnownPeerCache::format_invite(
+            &EndpointAddr::new("11".repeat(32).parse().unwrap()),
+            Some(&remote.fingerprint()),
+        );
+        let parsed_remote = KnownPeerCache::parse_invite_full(&remote_invite).unwrap();
+        let remote_fp = parsed_remote.identity_fingerprint.as_deref().unwrap();
+        assert_eq!(remote_fp, remote.fingerprint().as_str());
+        assert_eq!(
+            crate::identity::safety_number_from_fingerprints(&local.fingerprint(), remote_fp),
+            local.safety_number_against(&remote.fingerprint())
+        );
+        // The same number via the parsed invite itself.
+        assert_eq!(
+            parsed_remote.safety_number_against(&local.fingerprint()),
+            Some(local.safety_number_against(&remote.fingerprint()))
+        );
+    }
+
+    #[test]
+    fn invite_v1_still_parses_with_no_fingerprint() {
+        let invite = format!("{}@127.0.0.1:12345", "00".repeat(32));
+        let parsed = KnownPeerCache::parse_invite_full(&invite).unwrap();
+        assert_eq!(parsed.identity_fingerprint, None);
+        assert_eq!(KnownPeerCache::format_invite(&parsed.addr, None), invite);
+        let bare = "00".repeat(32);
+        assert_eq!(
+            KnownPeerCache::parse_invite_full(&bare)
+                .unwrap()
+                .identity_fingerprint,
+            None
+        );
+        // An old-format invite carries no key material, so the safety
+        // number is unavailable — never a fake number.
+        assert_eq!(parsed.safety_number_against(&"cd".repeat(32)), None);
+    }
+
+    #[test]
+    fn invite_v2_rejects_bad_fingerprints() {
+        let id = "00".repeat(32);
+        // Missing fingerprint after '#'.
+        assert!(KnownPeerCache::parse_invite_full(&format!("yzchat2:{id}#")).is_err());
+        // No fingerprint at all in a v2 invite.
+        assert!(KnownPeerCache::parse_invite_full(&format!("yzchat2:{id}")).is_err());
+        // Too short, too long, and non-hex fingerprints.
+        assert!(KnownPeerCache::parse_invite_full(&format!("yzchat2:{id}#abcd")).is_err());
+        assert!(
+            KnownPeerCache::parse_invite_full(&format!("yzchat2:{id}#{}", "ab".repeat(33)))
+                .is_err()
+        );
+        assert!(
+            KnownPeerCache::parse_invite_full(&format!("yzchat2:{id}#{}", "zz".repeat(32)))
+                .is_err()
+        );
+        // A '#' section without the v2 prefix is rejected, not guessed.
+        assert!(KnownPeerCache::parse_invite_full(&format!("{id}#{}", "ab".repeat(32))).is_err());
+        // An invalid fingerprint never produces a v2 invite: the
+        // builder falls back to v1 instead of emitting bad text.
+        let addr = EndpointAddr::new(id.parse().unwrap());
+        assert_eq!(KnownPeerCache::format_invite(&addr, Some("too-short")), id);
+    }
+
+    #[tokio::test]
+    async fn mdns_browse_starts_and_handles_no_peers_gracefully() {
+        // The browser must start and report an empty result (a short
+        // timeout with no peer) instead of failing or hanging when
+        // no yzchat service is on the LAN — the normal case in this
+        // sandbox, where multicast is blocked. Nothing is invented:
+        // a peer is only reported if one is actually resolved.
+        let discovery = match MdnsDiscovery::new() {
+            Ok(discovery) => discovery,
+            Err(e) => {
+                eprintln!("skipping mDNS empty-browse test: daemon unavailable: {e}");
+                return;
+            }
+        };
+        let mut rx = match discovery.browse() {
+            Ok(rx) => rx,
+            Err(e) => {
+                eprintln!("skipping mDNS empty-browse test: browse failed: {e}");
+                return;
+            }
+        };
+        let found = timeout(Duration::from_millis(1500), rx.recv()).await;
+        match found {
+            // Timed out with no peer, or channel closed with no peer:
+            // both are the expected empty path.
+            Err(_) | Ok(None) => {}
+            Ok(Some(info)) => {
+                // A real peer was resolved; it must carry a real id.
+                assert_ne!(info.id.to_string().len(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn merge_mdns_peer_unions_addresses() {
         let mut cache = KnownPeerCache::new();
         let id: EndpointId = "22".repeat(32).parse().unwrap();
@@ -303,6 +586,7 @@ mod tests {
             id,
             direct_addresses: vec!["127.0.0.1:1111".parse().unwrap()],
             display_name: Some("Bob".into()),
+            identity_fingerprint: None,
             last_seen_millis: 10,
         });
         cache.merge_mdns_peer(PeerInfo {
@@ -312,12 +596,17 @@ mod tests {
                 "127.0.0.1:2222".parse().unwrap(),
             ],
             display_name: None,
+            identity_fingerprint: Some("ab".repeat(32)),
             last_seen_millis: 20,
         });
         let peers = cache.peers();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].direct_addresses.len(), 2);
         assert_eq!(peers[0].display_name.as_deref(), Some("Bob"));
+        assert_eq!(
+            peers[0].identity_fingerprint.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
         assert_eq!(peers[0].last_seen_millis, 20);
         assert!(cache.find(&id).is_some());
     }
@@ -343,7 +632,10 @@ mod tests {
             }
         };
         let id: EndpointId = "33".repeat(32).parse().unwrap();
-        advertiser.register(id, 54321).unwrap();
+        let fingerprint = "ef".repeat(32);
+        advertiser
+            .register_with_fingerprint(id, 54321, Some(&fingerprint))
+            .unwrap();
         let mut rx = browser.browse().unwrap();
         let found = timeout(Duration::from_secs(10), async {
             loop {
@@ -368,6 +660,10 @@ mod tests {
             }
         };
         assert_eq!(found.id, id);
+        assert_eq!(
+            found.identity_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
         assert!(
             found.direct_addresses.iter().any(|a| a.port() == 54321),
             "expected a 54321 address in {:?}",

@@ -23,6 +23,14 @@
 //!   shared secret mixed into the initial chaining key (see `noise.rs`).
 //!   It is NOT a certified `NoiseSocket` implementation and has not been
 //!   audited.
+//! - Full session handshake (see `noise.rs`): per session, a fresh
+//!   ML-KEM-768 encapsulation to the peer's hybrid KEM public key plus
+//!   fresh ephemeral X25519 keys, Noise IK over the KEM secret, hybrid
+//!   signatures binding each handshake message to the sender's
+//!   long-term signing identity, and a Double Ratchet root key derived
+//!   by HKDF from the handshake hash and the KEM secret
+//!   ([`noise::derive_ratchet_root_key`]). No static shared secret is
+//!   reused across sessions.
 //!
 //! No crypto in this crate is faked: where an operation cannot be done,
 //! the function returns an error, it never returns a constant or a hash
@@ -41,6 +49,11 @@ pub use aead::{decrypt, derive_key, encrypt, AeadError};
 pub use hash::{blake3_hex, fingerprint_hex, safety_number};
 pub use identity::{Identity, PublicIdentity};
 pub use kem::{HybridKemKeypair, HybridKemPublicKey};
+pub use noise::{
+    derive_ratchet_root_key, initiator_begin_session, responder_accept_session, EstablishedSession,
+    HandshakeMessage1, HandshakeMessage2, InitiatorSessionHandshake, SessionHandshakeMessage1,
+    SessionHandshakeMessage2, SessionKeys, SESSION_PROLOGUE,
+};
 pub use persist::IdentityStore;
 pub use ratchet::{MultiDeviceRatchet, Ratchet, RatchetMessage};
 pub use sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};

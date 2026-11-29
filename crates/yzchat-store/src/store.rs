@@ -373,6 +373,41 @@ impl Store {
         self.list(MESSAGES)
     }
 
+    /// Search messages whose body contains `query` as a substring
+    /// (case-insensitive), with pagination (`offset` messages
+    /// skipped, at most `limit` returned), in send order.
+    ///
+    /// This is a substring search, not the word search of
+    /// [`Store::search_messages`]: a query such as `"eceipt"` or
+    /// `"HELLO"` matches `"Hello receipt"` even though it is not a
+    /// whole word. The word index cannot answer substrings, so
+    /// this scans the decrypted bodies — the store is local and
+    /// its values are decrypted in memory anyway — then sorts by
+    /// send time and applies the page. An empty query matches
+    /// nothing; a page past the end is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn search_messages_paged(
+        &self,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut messages: Vec<MessageRecord> = self
+            .list_messages()?
+            .into_iter()
+            .filter(|m| m.body.to_lowercase().contains(&needle))
+            .collect();
+        messages.sort_by_key(|m| (m.sent_millis, m.id.clone()));
+        Ok(messages.into_iter().skip(offset).take(limit).collect())
+    }
+
     /// List messages for one conversation, in send order, via the
     /// `msg_by_conv` index (no scan of the messages table).
     ///
@@ -391,6 +426,63 @@ impl Store {
         }
         messages.sort_by_key(|m| m.sent_millis);
         Ok(messages)
+    }
+
+    /// One page of messages for one conversation, in send order
+    /// (by `sent_millis`), via the `msg_by_conv` index: the index
+    /// keys sort by timestamp, so the page is taken from the index
+    /// itself and only the messages on the page are fetched —
+    /// paging through a long conversation never loads the whole
+    /// history. `offset` messages are skipped, at most `limit`
+    /// returned; a page past the end is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_messages_for_paged(
+        &self,
+        conversation_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{conversation_id}:");
+        let ids = self.index_values_with_prefix(MSG_BY_CONV, &prefix)?;
+        let mut messages = Vec::with_capacity(limit.min(ids.len()));
+        for id in ids.into_iter().skip(offset).take(limit) {
+            let id = String::from_utf8_lossy(&id).into_owned();
+            if let Some(message) = self.get_message(&id)? {
+                messages.push(message);
+            }
+        }
+        messages.sort_by_key(|m| m.sent_millis);
+        Ok(messages)
+    }
+
+    /// Apply a delivery/read receipt: set the stored status of
+    /// message `id` to `status`. Returns `true` when the message
+    /// existed and was updated, `false` when there is no such
+    /// message or `status` is not one of `"queued"`, `"sent"`,
+    /// `"delivered"`, `"read"` or `"failed"` (a receipt for an
+    /// unknown message, or with an unknown status, is dropped, not
+    /// invented). Re-storing the record keeps the conversation and
+    /// word indexes consistent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn update_message_status(&self, id: &str, status: &str) -> Result<bool> {
+        if !matches!(status, "queued" | "sent" | "delivered" | "read" | "failed") {
+            return Ok(false);
+        }
+        let Some(mut record) = self.get_message(id)? else {
+            return Ok(false);
+        };
+        record.status = status.to_string();
+        self.put_message(&record)?;
+        Ok(true)
     }
 
     /// Search messages whose body contains every word in `query`
@@ -663,6 +755,107 @@ mod tests {
         store.put_message(&updated).unwrap();
         assert_eq!(store.search_messages("hello world").unwrap().len(), 0);
         assert_eq!(store.search_messages("different").unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn search_messages_paged_is_substring_case_insensitive() {
+        let path = temp_path("search-paged");
+        let store = Store::open(&path, [5u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
+            .unwrap();
+        store
+            .put_message(&message("m2", "conv-a", "hello again", 2))
+            .unwrap();
+        store
+            .put_message(&message("m3", "conv-a", "something else entirely", 3))
+            .unwrap();
+        // Substring, not whole word: "ell" and "rav" both match m1.
+        let hits = store.search_messages_paged("ELL", 0, 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(store.search_messages_paged("rav", 0, 10).unwrap().len(), 1);
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap().len(),
+            2
+        );
+        // Pagination: first page of 1, then the rest.
+        let page0 = store.search_messages_paged("hello", 0, 1).unwrap();
+        assert_eq!(page0.len(), 1);
+        assert_eq!(page0[0].id, "m1");
+        let page1 = store.search_messages_paged("hello", 1, 1).unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, "m2");
+        assert_eq!(store.search_messages_paged("hello", 2, 1).unwrap().len(), 0);
+        assert_eq!(store.search_messages_paged("hello", 0, 0).unwrap().len(), 0);
+        // Empty query and no match.
+        assert_eq!(store.search_messages_paged("   ", 0, 10).unwrap().len(), 0);
+        assert_eq!(
+            store.search_messages_paged("missing", 0, 10).unwrap().len(),
+            0
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn list_messages_for_paged_pages_by_send_time() {
+        let path = temp_path("conv-paged");
+        let store = Store::open(&path, [6u8; 32]).unwrap();
+        for (id, sent) in [("m1", 300u64), ("m2", 100), ("m3", 200), ("m4", 400)] {
+            store
+                .put_message(&message(id, "conv-a", "body", sent))
+                .unwrap();
+        }
+        store
+            .put_message(&message("m5", "conv-b", "other", 50))
+            .unwrap();
+        let page0 = store.list_messages_for_paged("conv-a", 0, 2).unwrap();
+        assert_eq!(
+            page0.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m2", "m3"]
+        );
+        let page1 = store.list_messages_for_paged("conv-a", 2, 2).unwrap();
+        assert_eq!(
+            page1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m4"]
+        );
+        assert_eq!(
+            store.list_messages_for_paged("conv-a", 4, 2).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.list_messages_for_paged("conv-a", 0, 0).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_messages_for_paged("conv-empty", 0, 10)
+                .unwrap()
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_message_status_receipt_transitions() {
+        let path = temp_path("receipt-status");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "hello", 1))
+            .unwrap();
+        // sent -> delivered -> read, each transition persisted.
+        assert!(store.update_message_status("m1", "delivered").unwrap());
+        assert_eq!(
+            store.get_message("m1").unwrap().unwrap().status,
+            "delivered"
+        );
+        assert!(store.update_message_status("m1", "read").unwrap());
+        assert_eq!(store.get_message("m1").unwrap().unwrap().status, "read");
+        // Unknown message and unknown status are refused, not invented.
+        assert!(!store.update_message_status("nope", "read").unwrap());
+        assert!(!store.update_message_status("m1", "smoke-signal").unwrap());
+        assert_eq!(store.get_message("m1").unwrap().unwrap().status, "read");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -21,6 +21,22 @@
 //! passphrase (for example a keychain became available after the
 //! identity was created), loading falls back to the passphrase, so an
 //! identity created either way stays openable.
+//!
+//! The converse does not hold: a file created with a keychain key
+//! cannot be opened with a passphrase, because the passphrase-derived
+//! key is unrelated to the random key stored in the keychain. Deleting
+//! the keychain entry therefore orphans a keychain-created file. That
+//! is exactly what happened to the passphrase round-trip test on
+//! macOS (CI run #100): on macOS a keychain is available, so the file
+//! was created under a random keychain key, and the test's
+//! `delete_keychain_entry()` then removed the only key that could open
+//! it. On Linux there is no keychain, so the file was created with the
+//! passphrase-derived key all along and the test passed. Tests must
+//! therefore never mix the two key sources in one store: the
+//! passphrase test runs with the keychain disabled outright (see the
+//! test-only `load_or_create_passphrase_only` helper), and
+//! the keychain test uses a unique service name per run so no stale
+//! entry from an earlier run can leak in.
 
 use std::fs;
 use std::path::Path;
@@ -44,6 +60,41 @@ const SALT_LEN: usize = 16;
 /// AAD bound to the encrypted identity bytes.
 const FILE_KEY_AAD: &[u8] = b"yzchat identity v1";
 
+/// Which OS keychain entry, if any, may supply the identity file key.
+///
+/// Production always uses [`KeychainScope::Default`]. The other
+/// variants exist so tests can isolate one key source from the other:
+/// a passphrase test must never see a keychain key (on a machine with
+/// a keychain, a file created under a keychain key cannot be opened
+/// with a passphrase), and a keychain test must never see another
+/// run's entry.
+#[derive(Clone, Copy)]
+// `Disabled` and `Scoped` are only constructed by the `#[cfg(test)]`
+// helpers below, so non-test builds would otherwise warn dead code.
+#[cfg_attr(not(test), allow(dead_code))]
+enum KeychainScope<'a> {
+    /// The production entry: service `"yzchat"`, account
+    /// `"identity-key"`.
+    Default,
+    /// Do not consult the OS keychain at all; the passphrase is the
+    /// only key source.
+    Disabled,
+    /// A caller-supplied service/account pair.
+    Scoped { service: &'a str, account: &'a str },
+}
+
+impl<'a> KeychainScope<'a> {
+    /// The service/account pair to consult, or `None` when the
+    /// keychain is disabled for this operation.
+    fn entry(self) -> Option<(&'a str, &'a str)> {
+        match self {
+            KeychainScope::Default => Some((SERVICE, ACCOUNT)),
+            KeychainScope::Disabled => None,
+            KeychainScope::Scoped { service, account } => Some((service, account)),
+        }
+    }
+}
+
 /// What the OS keychain reported about the identity file key.
 enum Keychain {
     /// A 32-byte file key was read from the OS keychain.
@@ -57,8 +108,11 @@ enum Keychain {
 /// Read the identity file key from the OS keychain, without creating
 /// an entry. Any failure is reported as [`Keychain::Unavailable`],
 /// except a working-but-empty keychain, which is [`Keychain::Empty`].
-fn keychain_status() -> Keychain {
-    let Ok(entry) = keyring::Entry::new(SERVICE, ACCOUNT) else {
+fn keychain_status(scope: KeychainScope<'_>) -> Keychain {
+    let Some((service, account)) = scope.entry() else {
+        return Keychain::Unavailable;
+    };
+    let Ok(entry) = keyring::Entry::new(service, account) else {
         return Keychain::Unavailable;
     };
     match entry.get_password() {
@@ -76,9 +130,14 @@ fn keychain_status() -> Keychain {
 }
 
 /// Store a fresh file key in the OS keychain. Returns whether the
-/// store succeeded.
-fn keychain_store_key(key: &[u8; 32]) -> bool {
-    match keyring::Entry::new(SERVICE, ACCOUNT) {
+/// store succeeded. With a disabled scope there is nowhere to store
+/// the key, so this returns `false` and the caller falls back to the
+/// passphrase-derived key.
+fn keychain_store_key(key: &[u8; 32], scope: KeychainScope<'_>) -> bool {
+    let Some((service, account)) = scope.entry() else {
+        return false;
+    };
+    match keyring::Entry::new(service, account) {
         Ok(entry) => entry.set_password(&hex_encode(key)).is_ok(),
         Err(_) => false,
     }
@@ -187,13 +246,48 @@ impl IdentityStore {
     /// identity cannot be decrypted (wrong passphrase or keychain key,
     /// or a corrupt file), or no key source is available.
     pub fn load_or_create(dir: &Path, passphrase: Option<&str>) -> Result<Identity> {
+        Self::load_or_create_with_scope(dir, passphrase, KeychainScope::Default)
+    }
+
+    /// Test-only passphrase path: load or create an identity using
+    /// only the passphrase-derived key, never consulting the OS
+    /// keychain. This is what makes the passphrase round-trip test
+    /// platform-independent: on a machine with a keychain the
+    /// production path would create the file under a random keychain
+    /// key, which no passphrase can open, so the passphrase path
+    /// cannot be exercised through the production entry point there.
+    /// Production behaviour is unchanged; this helper only exists in
+    /// test builds.
+    #[cfg(test)]
+    fn load_or_create_passphrase_only(dir: &Path, passphrase: Option<&str>) -> Result<Identity> {
+        Self::load_or_create_with_scope(dir, passphrase, KeychainScope::Disabled)
+    }
+
+    /// Test-only keychain path under a caller-supplied service and
+    /// account, so a test can use a unique entry per run and no stale
+    /// entry from an earlier run can leak in.
+    #[cfg(test)]
+    fn load_or_create_scoped(
+        dir: &Path,
+        passphrase: Option<&str>,
+        service: &str,
+        account: &str,
+    ) -> Result<Identity> {
+        Self::load_or_create_with_scope(dir, passphrase, KeychainScope::Scoped { service, account })
+    }
+
+    fn load_or_create_with_scope(
+        dir: &Path,
+        passphrase: Option<&str>,
+        scope: KeychainScope<'_>,
+    ) -> Result<Identity> {
         fs::create_dir_all(dir)
             .map_err(|e| CryptoError::Other(format!("could not create identity directory: {e}")))?;
         let path = dir.join(FILE_NAME);
         match fs::read(&path) {
-            Ok(bytes) => Self::load_existing(&bytes, passphrase),
+            Ok(bytes) => Self::load_existing(&bytes, passphrase, scope),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Self::create_new(&path, passphrase)
+                Self::create_new(&path, passphrase, scope)
             }
             Err(e) => Err(CryptoError::Other(format!(
                 "could not read identity file: {e}"
@@ -201,12 +295,16 @@ impl IdentityStore {
         }
     }
 
-    fn load_existing(bytes: &[u8], passphrase: Option<&str>) -> Result<Identity> {
+    fn load_existing(
+        bytes: &[u8],
+        passphrase: Option<&str>,
+        scope: KeychainScope<'_>,
+    ) -> Result<Identity> {
         let (salt, ciphertext) = parse_file(bytes)?;
         // The keychain key wins when it decrypts the file. When it does
         // not (for example the file was created with a passphrase before
         // a keychain became available), fall back to the passphrase.
-        if let Keychain::Key(key) = keychain_status() {
+        if let Keychain::Key(key) = keychain_status(scope) {
             if let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD) {
                 return Identity::from_bytes(&plain);
             }
@@ -227,15 +325,19 @@ impl IdentityStore {
         Identity::from_bytes(&plain)
     }
 
-    fn create_new(path: &Path, passphrase: Option<&str>) -> Result<Identity> {
+    fn create_new(
+        path: &Path,
+        passphrase: Option<&str>,
+        scope: KeychainScope<'_>,
+    ) -> Result<Identity> {
         let mut salt = [0u8; SALT_LEN];
         rand::rngs::OsRng.fill_bytes(&mut salt);
-        let key = match keychain_status() {
+        let key = match keychain_status(scope) {
             Keychain::Key(key) => key,
             Keychain::Empty => {
                 let mut key = [0u8; 32];
                 rand::rngs::OsRng.fill_bytes(&mut key);
-                if keychain_store_key(&key) {
+                if keychain_store_key(&key, scope) {
                     key
                 } else {
                     Self::passphrase_key(passphrase, &salt)?
@@ -279,10 +381,31 @@ mod tests {
         dir
     }
 
-    fn delete_keychain_entry() {
-        if let Ok(entry) = keyring::Entry::new(SERVICE, ACCOUNT) {
-            let _ = entry.delete_credential();
+    /// Delete one keychain entry, reporting the outcome instead of
+    /// silently ignoring it. A missing entry already counts as
+    /// deleted: the goal is that no entry remains, and `NoEntry`
+    /// already establishes that. Any other failure is returned so a
+    /// test that depends on the entry being gone fails loudly
+    /// instead of passing on Linux and mysteriously failing on macOS
+    /// (or vice versa) when a stale entry leaks into a later run.
+    fn delete_keychain_entry(
+        service: &str,
+        account: &str,
+    ) -> std::result::Result<(), keyring::Error> {
+        let entry = keyring::Entry::new(service, account)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e),
         }
+    }
+
+    /// A suffix unique to this test run (process id plus 64 random
+    /// bits), used to build a keychain service name no earlier run
+    /// could have used.
+    fn unique_suffix() -> String {
+        let mut bytes = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        format!("{}-{}", std::process::id(), hex_encode(&bytes))
     }
 
     fn lock_keychain() -> std::sync::MutexGuard<'static, ()> {
@@ -293,22 +416,30 @@ mod tests {
 
     #[test]
     fn identity_store_passphrase_round_trip() {
-        let _guard = lock_keychain();
-        delete_keychain_entry();
+        // The passphrase path is exercised with the keychain disabled
+        // outright, so this test is identical on Linux and macOS: the
+        // file is created with the passphrase-derived key, and every
+        // reload decrypts with that same key. The old version ran
+        // through the production entry point and deleted the shared
+        // keychain entry midway; on macOS the file had been created
+        // under a random keychain key, so deleting the entry orphaned
+        // it and the next load failed with VerificationFailed.
         let dir = test_dir("round-trip");
         let passphrase = Some("correct horse battery staple");
-        let first = IdentityStore::load_or_create(&dir, passphrase).unwrap();
-        let second = IdentityStore::load_or_create(&dir, passphrase).unwrap();
+        let first = IdentityStore::load_or_create_passphrase_only(&dir, passphrase).unwrap();
+        let second = IdentityStore::load_or_create_passphrase_only(&dir, passphrase).unwrap();
         assert_eq!(first.fingerprint(), second.fingerprint());
         assert_eq!(first.to_bytes(), second.to_bytes());
 
-        // From here the keychain entry is removed, so the passphrase
-        // path is genuinely exercised whatever this machine provides.
-        delete_keychain_entry();
-        let third = IdentityStore::load_or_create(&dir, passphrase).unwrap();
+        // Reloading again still opens with the same passphrase: no
+        // keychain entry is involved at any point, so there is
+        // nothing whose deletion could orphan the file.
+        let third = IdentityStore::load_or_create_passphrase_only(&dir, passphrase).unwrap();
         assert_eq!(third.fingerprint(), first.fingerprint());
-        assert!(IdentityStore::load_or_create(&dir, Some("wrong passphrase")).is_err());
-        assert!(IdentityStore::load_or_create(&dir, None).is_err());
+        assert!(
+            IdentityStore::load_or_create_passphrase_only(&dir, Some("wrong passphrase")).is_err()
+        );
+        assert!(IdentityStore::load_or_create_passphrase_only(&dir, None).is_err());
 
         // A tampered file must not open.
         let path = dir.join(FILE_NAME);
@@ -316,28 +447,68 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
         fs::write(&path, bytes).unwrap();
-        assert!(IdentityStore::load_or_create(&dir, passphrase).is_err());
+        assert!(IdentityStore::load_or_create_passphrase_only(&dir, passphrase).is_err());
 
-        delete_keychain_entry();
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn identity_store_without_key_source_reports_clearly() {
-        let _guard = lock_keychain();
-        delete_keychain_entry();
+        // With the keychain disabled there is no key source at all
+        // when no passphrase is given, on every platform, so this
+        // must report the missing passphrase rather than depending
+        // on whether the host happens to provide a keychain.
         let dir = test_dir("no-key-source");
-        match IdentityStore::load_or_create(&dir, None) {
+        match IdentityStore::load_or_create_passphrase_only(&dir, None) {
             Err(e) => {
                 assert!(
                     e.to_string().contains("passphrase"),
                     "error should tell the caller a passphrase is needed: {e}"
                 );
             }
-            Ok(_) => {
-                // A keychain was available in this environment, so the
-                // identity was created without a passphrase.
-                delete_keychain_entry();
+            Ok(_) => panic!("without a keychain and without a passphrase, creation must fail"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_store_keychain_round_trip_uses_unique_entry() {
+        // The keychain path still works, but under a service name
+        // unique to this run, so a stale entry left behind by an
+        // earlier run (or a failed delete) can never leak into this
+        // test, and this test can never leak into another run.
+        let _guard = lock_keychain();
+        let suffix = unique_suffix();
+        let service = format!("yzchat-test-{suffix}");
+        let account = "identity-key";
+        let dir = test_dir(&format!("keychain-{suffix}"));
+        match IdentityStore::load_or_create_scoped(&dir, None, &service, account) {
+            Ok(first) => {
+                let second =
+                    IdentityStore::load_or_create_scoped(&dir, None, &service, account).unwrap();
+                assert_eq!(first.fingerprint(), second.fingerprint());
+                assert_eq!(first.to_bytes(), second.to_bytes());
+                // Deleting the entry must really remove it: a silent
+                // failure here used to leave a stale key behind for
+                // the next run to pick up.
+                delete_keychain_entry(&service, account)
+                    .expect("the test keychain entry must be deletable");
+                // With the key gone the keychain-created file is
+                // orphaned by design: it was encrypted with the
+                // random keychain key, never with a passphrase, so
+                // it must not open without a keychain key.
+                assert!(
+                    IdentityStore::load_or_create_scoped(&dir, None, &service, account).is_err()
+                );
+            }
+            Err(e) => {
+                // No usable keychain on this machine (for example
+                // Linux CI): creating without a passphrase must say
+                // so instead of silently falling back to anything.
+                assert!(
+                    e.to_string().contains("passphrase"),
+                    "without a usable keychain, creating without a passphrase must say so: {e}"
+                );
             }
         }
         let _ = fs::remove_dir_all(&dir);

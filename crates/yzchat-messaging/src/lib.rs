@@ -26,6 +26,7 @@
 
 pub mod envelope;
 pub mod group;
+pub mod media;
 pub mod queue;
 pub mod session;
 pub mod transfer;
@@ -33,13 +34,22 @@ pub mod types;
 
 pub use envelope::{decrypt_envelope, encrypt_envelope, envelope_aad, Envelope};
 pub use group::GroupSession;
+pub use media::{
+    decrypt_media_frame, derive_group_media_key, derive_media_key, encrypt_media_frame,
+    media_frame_aad, MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW,
+};
 pub use queue::OfflineQueue;
 pub use session::MessagingSession;
-pub use transfer::{Chunk, FileTransfer, Reassembler, CHUNK_SIZE};
+pub use transfer::{chunk_media, reassemble_media, Chunk, FileTransfer, Reassembler, CHUNK_SIZE};
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
     TypingIndicator,
 };
+pub use yzchat_crypto::noise::{
+    EstablishedSession, InitiatorSessionHandshake, SessionHandshakeMessage1,
+    SessionHandshakeMessage2, SESSION_PROLOGUE,
+};
+pub use yzchat_p2p::HandshakeFrame;
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

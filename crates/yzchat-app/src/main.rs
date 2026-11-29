@@ -21,7 +21,7 @@
 //! shown in the UI come from the encrypted store, and the sticker /
 //! GIF pickers list real files shipped under `assets/`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -30,26 +30,37 @@ use std::sync::{Arc, Mutex};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
 use slint::{ModelRc, SharedString, VecModel, Weak};
 use tracing::{error, info, warn};
 use uuid::Uuid;
-use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
-use yzchat_crypto::{safety_number, Identity};
+use yzchat_crypto::{
+    safety_number, HybridKemPublicKey, HybridVerifyingKey, Identity, PublicIdentity,
+};
 use yzchat_media::webrtc::{
     add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
     handle_answer, handle_ice_candidate,
 };
 use yzchat_media::{CallSession, CallSignaling, CallState, MediaKind, PeerConnection};
 use yzchat_messaging::{
-    Chunk, DeliveryStatus, FileTransfer, MessagingSession, Reassembler, Receipt,
+    Chunk, Conversation, DeliveryStatus, FileTransfer, MessagingSession, Reassembler, Receipt,
 };
-use yzchat_p2p::{IncomingFrame, KnownPeerCache, Node};
+use yzchat_p2p::{
+    safety_number_for_invite, safety_number_from_public_identity, HandshakeFrame, IncomingFrame,
+    KnownPeerCache, MdnsDiscovery, Node, PeerInfo,
+};
 use yzchat_store::records::{
     ContactRecord, ConversationRecord, MediaRecord, MessageRecord, SettingsRecord,
 };
 use yzchat_store::Store;
+
+/// Android entry point (`src/android.rs`, wired in per its header
+/// and `android/README.md`). Its Android-only items are live on
+/// Android and unused on host builds by design, so dead-code
+/// warnings for the module are allowed on this declaration rather
+/// than in that file.
+#[allow(dead_code)]
+mod android;
 
 slint::include_modules!();
 
@@ -695,6 +706,15 @@ enum NodeRequest {
         text: String,
         done: tokio::sync::oneshot::Sender<Option<String>>,
     },
+    /// Send a handshake frame to a peer over the node, with the
+    /// node task's send timeout. Fire-and-forget: the UI thread
+    /// must not block on a dial. The node task reports a timeout
+    /// or failure by clearing the peer's in-flight handshake
+    /// marker, so the next send retries with a fresh Initiate.
+    SendHandshake {
+        addr: iroh::EndpointAddr,
+        frame: HandshakeFrame,
+    },
 }
 
 /// Header frame sent before the chunks of a file transfer.
@@ -742,6 +762,37 @@ pub struct AppState {
     call: Mutex<Option<CallSession>>,
     peer_connection: Mutex<Option<std::sync::Arc<dyn PeerConnection>>>,
     known_peers: Mutex<HashMap<String, iroh::EndpointAddr>>,
+    /// Peers' public identities (hybrid signing + KEM public
+    /// keys), learned from the app-layer public-identity exchange
+    /// and persisted in `peer-identities.json`. The real handshake
+    /// needs these keys; an invite carries only the fingerprint,
+    /// never the keys themselves.
+    peer_identities: Mutex<HashMap<String, PublicIdentity>>,
+    /// Identity fingerprints expected for peers, from v2 invites
+    /// and mDNS TXT records. An exchanged identity whose
+    /// fingerprint does not match the expected one is rejected.
+    expected_fingerprints: Mutex<HashMap<String, String>>,
+    /// LAN peers discovered by the mDNS browser, keyed by
+    /// endpoint id hex. Empty when nothing is on the LAN (or when
+    /// mDNS is unavailable); never faked.
+    lan_peers: Mutex<HashMap<String, PeerInfo>>,
+    /// Whether the mDNS browser started successfully.
+    mdns_available: Mutex<bool>,
+    /// Handshake frames that arrived before the sender's public
+    /// identity did, keyed by peer id: processed as soon as the
+    /// identity exchange lands.
+    pending_handshake_frames: Mutex<HashMap<String, Vec<u8>>>,
+    /// Peers with a handshake Initiate sent and a Respond awaited.
+    handshake_inflight: Mutex<HashSet<String>>,
+    /// Group keys waiting for a 1:1 session with the member:
+    /// (group id, member peer id). Flushed when a handshake with
+    /// that member completes.
+    pending_group_keys: Mutex<Vec<(Uuid, String)>>,
+    /// Peer ids picked for the group being created or edited in
+    /// the Create Group screen.
+    group_draft_members: Mutex<Vec<String>>,
+    /// Group being edited, if any (`None` while creating a new one).
+    group_draft_id: Mutex<Option<Uuid>>,
     extra_settings: Mutex<ExtraSettings>,
     /// In-progress incoming file transfers: transfer id ->
     /// (reassembler, header if it has arrived yet). Chunks can
@@ -806,86 +857,1337 @@ impl AppState {
     }
 }
 
-/// Our long-term X25519 secret, derived from the node secret (which
-/// is itself derived from the store key) via the Ed25519 -> X25519
-/// conversion: SHA-512 of the seed, first 32 bytes, clamped.
-fn our_x25519_secret(store_key: &[u8; 32]) -> StaticSecret {
-    let node_secret = derive_key(store_key, b"yzchat node", b"yzchat node secret v1");
-    let mut hasher = Sha512::new();
-    hasher.update(node_secret);
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&digest[..32]);
-    bytes[0] &= 0b1111_1000;
-    bytes[31] &= 0b0111_1111;
-    bytes[31] |= 0b0100_0000;
-    StaticSecret::from(bytes)
+// ---------------------------------------------------------------------------
+// Peer public identities and the real handshake
+// ---------------------------------------------------------------------------
+//
+// The old static-DH adapter is gone: it derived a shared secret from
+// the peers' long-term endpoint keys with no fresh key material and
+// no authentication, and `MessagingSession::establish_session` no
+// longer accepts it. Sessions now start with the real hybrid KEM +
+// Noise handshake (`MessagingSession::establish_session` /
+// `accept_session` / `complete_session`), which needs the peer's
+// hybrid KEM + signing public keys.
+//
+// Those keys do not come from an invite: an invite carries only the
+// endpoint id and, in v2, the identity fingerprint. The keys are
+// exchanged in the clear over P2P first — public keys are public —
+// in a small JSON frame (`IdentityExchangeFrame`); the fingerprint
+// from the v2 invite or the mDNS TXT record is then checked against
+// the exchanged identity, so a key that does not match the
+// fingerprint the user was given is rejected outright. When no
+// fingerprint was ever exchanged (v1 invite), the first exchange is
+// trust-on-first-use and the safety number — computed from the
+// exchanged fingerprint — is what the user verifies out of band.
+// Exchanged identities are persisted in `peer-identities.json`, so
+// a handshake can start immediately on the next launch.
+
+/// App-layer public-identity exchange frame: our public identity
+/// (hybrid signing + KEM public keys, hex of `PublicIdentity`
+/// bytes) so the peer can run the real handshake against our keys —
+/// and we can run it against theirs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct IdentityExchangeFrame {
+    /// Always `"yzchat-public-identity-v1"`.
+    kind: String,
+    /// Sender's endpoint id hex.
+    peer_id: String,
+    /// Hex of `PublicIdentity` bytes (`YZPB01` format).
+    identity_hex: String,
 }
 
-/// A peer endpoint id (an Ed25519 public key) as a Montgomery
-/// (X25519) public key.
+/// App-layer group-key distribution frame: the shared group key,
+/// ratchet-encrypted for one member by the messaging layer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GroupKeyFrame {
+    /// Always `"yzchat-group-key-v1"`.
+    kind: String,
+    /// Group (conversation) id.
+    group_id: String,
+    /// Key epoch the key belongs to.
+    epoch: u32,
+    /// Hex of the ratchet-encrypted group key bytes.
+    key_hex: String,
+    /// Sender's endpoint id hex.
+    sender: String,
+    /// Group title, so the receiver can list the group.
+    title: String,
+    /// Group members (peer ids), so the receiver can list them.
+    members: Vec<String>,
+}
+
+/// App-layer group-message frame: a text message encrypted under
+/// the group's shared key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GroupMessageFrame {
+    /// Always `"yzchat-group-message-v1"`.
+    kind: String,
+    /// Group (conversation) id.
+    group_id: String,
+    /// Key epoch the ciphertext was encrypted under.
+    epoch: u32,
+    /// Hex of the group-encrypted message bytes.
+    ciphertext_hex: String,
+    /// Sender's endpoint id hex.
+    sender: String,
+}
+
+/// Serialised bytes of a public identity, in the same format as
+/// `Identity::public_identity_bytes`: magic `"YZPB01"`, then two
+/// u32 little-endian length-prefixed fields (signing public key,
+/// then KEM public key). Parse with `PublicIdentity::from_bytes`.
+fn public_identity_bytes(identity: &PublicIdentity) -> Vec<u8> {
+    let mut out = b"YZPB01".to_vec();
+    for field in [&identity.signing_public, &identity.kem_public] {
+        out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+/// Load peer id -> public identity mappings from
+/// `peer-identities.json`. Unknown or corrupt entries are skipped,
+/// never guessed.
+fn load_peer_identities(data_dir: &Path) -> HashMap<String, PublicIdentity> {
+    let Ok(json) = std::fs::read(data_dir.join("peer-identities.json")) else {
+        return HashMap::new();
+    };
+    let map: HashMap<String, String> = serde_json::from_slice(&json).unwrap_or_default();
+    map.into_iter()
+        .filter_map(|(peer_id, hex)| {
+            hex_decode(&hex)
+                .ok()
+                .and_then(|bytes| PublicIdentity::from_bytes(&bytes).ok())
+                .map(|identity| (peer_id, identity))
+        })
+        .collect()
+}
+
+/// Save peer id -> public identity mappings to
+/// `peer-identities.json` (hex of `PublicIdentity` bytes).
+fn save_peer_identities(data_dir: &Path, identities: &HashMap<String, PublicIdentity>) {
+    let map: HashMap<String, String> = identities
+        .iter()
+        .map(|(peer_id, identity)| {
+            (
+                peer_id.clone(),
+                hex_encode(&public_identity_bytes(identity)),
+            )
+        })
+        .collect();
+    let result = serde_json::to_vec_pretty(&map)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| {
+            std::fs::write(data_dir.join("peer-identities.json"), json).map_err(anyhow::Error::from)
+        });
+    if let Err(e) = result {
+        warn!("could not persist peer identities: {e}");
+    }
+}
+
+/// Load expected identity fingerprints for peers: from
+/// `peer-fingerprints.json`, plus any v2 invite stored in the
+/// known-peers map.
+fn load_expected_fingerprints(
+    data_dir: &Path,
+    known_peers: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let mut fingerprints: HashMap<String, String> =
+        std::fs::read(data_dir.join("peer-fingerprints.json"))
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default();
+    for (peer_id, invite) in known_peers {
+        if let Ok(parsed) = KnownPeerCache::parse_invite_full(invite) {
+            if let Some(fingerprint) = parsed.identity_fingerprint {
+                fingerprints.insert(peer_id.clone(), fingerprint);
+            }
+        }
+    }
+    fingerprints
+}
+
+/// Save expected identity fingerprints to `peer-fingerprints.json`.
+fn save_expected_fingerprints(data_dir: &Path, fingerprints: &HashMap<String, String>) {
+    let result = serde_json::to_vec_pretty(fingerprints)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| {
+            std::fs::write(data_dir.join("peer-fingerprints.json"), json)
+                .map_err(anyhow::Error::from)
+        });
+    if let Err(e) = result {
+        warn!("could not persist expected fingerprints: {e}");
+    }
+}
+
+/// Record the identity fingerprint expected for a peer (from a v2
+/// invite or an mDNS TXT record) and persist it.
+fn record_expected_fingerprint(state: &AppState, peer_id: &str, fingerprint: &str) {
+    let fingerprint = fingerprint.to_ascii_lowercase();
+    let changed = match state.expected_fingerprints.lock() {
+        Ok(mut guard) => {
+            if guard.get(peer_id).is_some_and(|old| old == &fingerprint) {
+                false
+            } else {
+                guard.insert(peer_id.to_string(), fingerprint);
+                true
+            }
+        }
+        Err(_) => false,
+    };
+    if changed {
+        if let Ok(guard) = state.expected_fingerprints.lock() {
+            save_expected_fingerprints(&state.data_dir, &guard);
+        }
+    }
+}
+
+impl AppState {
+    /// A peer's exchanged public identity, if one has arrived.
+    fn peer_public_identity(&self, peer_id: &str) -> Option<PublicIdentity> {
+        self.peer_identities.lock().ok()?.get(peer_id).cloned()
+    }
+
+    /// The identity fingerprint expected for a peer, if a v2 invite
+    /// or mDNS advertisement supplied one.
+    fn expected_fingerprint(&self, peer_id: &str) -> Option<String> {
+        self.expected_fingerprints
+            .lock()
+            .ok()?
+            .get(peer_id)
+            .cloned()
+    }
+
+    /// Whether a handshake Initiate is already in flight for a peer.
+    fn handshake_inflight(&self, peer_id: &str) -> bool {
+        self.handshake_inflight
+            .lock()
+            .is_ok_and(|guard| guard.contains(peer_id))
+    }
+
+    /// Mark a handshake Initiate as in flight for a peer.
+    fn mark_handshake_inflight(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.handshake_inflight.lock() {
+            guard.insert(peer_id.to_string());
+        }
+    }
+
+    /// Clear a peer's in-flight handshake marker (completed,
+    /// rejected, or timed out and safe to retry).
+    fn clear_handshake_inflight(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.handshake_inflight.lock() {
+            guard.remove(peer_id);
+        }
+    }
+
+    /// Hand a handshake frame to the node task for sending. The
+    /// node task owns the node, so the UI thread never dials.
+    fn send_handshake_via_node_task(
+        &self,
+        addr: &iroh::EndpointAddr,
+        frame: HandshakeFrame,
+    ) -> bool {
+        self.node_tx
+            .blocking_send(NodeRequest::SendHandshake {
+                addr: addr.clone(),
+                frame,
+            })
+            .is_ok()
+    }
+}
+
+/// The peer's KEM + signing public keys, from its exchanged public
+/// identity.
 ///
 /// # Errors
 ///
-/// Returns an error when the id is not a valid Ed25519 public key.
-pub fn peer_montgomery(peer_endpoint_id: &str) -> anyhow::Result<[u8; 32]> {
-    let bytes = hex_decode(peer_endpoint_id)?;
-    let raw =
-        <[u8; 32]>::try_from(bytes).map_err(|_| anyhow::anyhow!("endpoint id is not 32 bytes"))?;
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&raw)
-        .map_err(|e| anyhow::anyhow!("invalid endpoint id: {e}"))?;
-    Ok(key.to_montgomery().to_bytes())
+/// Returns an error when no public identity has been exchanged for
+/// the peer yet, or the stored keys are malformed.
+fn peer_keys(
+    state: &AppState,
+    peer_id: &str,
+) -> anyhow::Result<(HybridKemPublicKey, HybridVerifyingKey)> {
+    let identity = state
+        .peer_public_identity(peer_id)
+        .ok_or_else(|| anyhow::anyhow!("no public identity exchanged for peer {peer_id} yet"))?;
+    let kem = HybridKemPublicKey::from_bytes(&identity.kem_public)
+        .map_err(|e| anyhow::anyhow!("peer's KEM public key is malformed: {e}"))?;
+    let sig = HybridVerifyingKey::from_bytes(&identity.signing_public)
+        .map_err(|e| anyhow::anyhow!("peer's signing public key is malformed: {e}"))?;
+    Ok((kem, sig))
 }
 
-/// Parameters for a ratchet session with a peer: shared secret, our
-/// DH secret, the peer's DH public key, and our initiator role. The
-/// role is decided by comparing endpoint ids, so both sides always
-/// agree on opposite roles.
+/// Begin a session handshake with a peer, as initiator: run the
+/// hybrid KEM + Noise handshake against the peer's exchanged public
+/// keys and return the Initiate frame to send.
 ///
 /// # Errors
 ///
-/// Returns an error when the peer id is not a valid endpoint id.
-pub fn peer_session_params(
-    store_key: &[u8; 32],
-    our_node_id: &str,
-    peer_endpoint_id: &str,
-) -> anyhow::Result<([u8; 32], StaticSecret, [u8; 32], bool)> {
-    let remote_pub = peer_montgomery(peer_endpoint_id)?;
-    let our_secret = our_x25519_secret(store_key);
-    let their_public = X25519PublicKey::from(remote_pub);
-    let shared = *our_secret.diffie_hellman(&their_public).as_bytes();
-    let initiator = our_node_id < peer_endpoint_id;
-    Ok((shared, our_secret, remote_pub, initiator))
+/// Returns an error when the peer's keys are unknown or the
+/// handshake cannot be started.
+fn initiate_handshake(state: &AppState, peer_id: &str) -> anyhow::Result<HandshakeFrame> {
+    let (kem, sig) = peer_keys(state, peer_id)?;
+    state
+        .session
+        .establish_session(peer_id, &kem, &sig)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Establish the Double Ratchet session for a peer if none exists.
-///
-/// The session is established from a static Diffie-Hellman exchange
-/// over the peers' endpoint keys: both sides derive the same shared
-/// secret and opposite initiator roles without any handshake
-/// message. That is an adapter, not a full handshake: it gives
-/// ratchet-encrypted messages now, and a real KEM + Noise handshake
-/// exchanging fresh DH keys is the step that replaces it.
+/// Handle one incoming handshake frame's bytes for a peer: an
+/// Initiate is accepted (returning the Respond frame to send back),
+/// a Respond completes a handshake this side initiated (returning
+/// `None`).
 ///
 /// # Errors
 ///
-/// Returns an error when the peer id is invalid or the session
-/// cannot be established.
+/// Returns an error when the peer's keys are unknown or the
+/// handshake step fails.
+fn handle_handshake_bytes(
+    state: &AppState,
+    peer_id: &str,
+    payload: &[u8],
+) -> anyhow::Result<Option<HandshakeFrame>> {
+    let (kem, sig) = peer_keys(state, peer_id)?;
+    let peer: iroh::EndpointId = peer_id
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid peer id {peer_id}: {e}"))?;
+    let frame = IncomingFrame {
+        peer,
+        payload: payload.to_vec(),
+    };
+    state
+        .session
+        .handle_handshake_frame(frame, &kem, &sig)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Take a handshake frame held for a peer while its public identity
+/// was still missing, if one was stashed.
+fn take_pending_handshake_frame(state: &AppState, peer_id: &str) -> Option<Vec<u8>> {
+    state.pending_handshake_frames.lock().ok()?.remove(peer_id)
+}
+
+/// Record a peer's exchanged public identity, after checking it
+/// against the fingerprint from their v2 invite or LAN
+/// advertisement when one is known. Also fills in the contact's
+/// safety number from the real keys when it is still missing.
+///
+/// # Errors
+///
+/// Returns an error when the identity's fingerprint does not match
+/// the expected fingerprint: the keys are rejected, never stored.
+fn note_peer_identity(
+    state: &AppState,
+    peer_id: &str,
+    identity: &PublicIdentity,
+) -> anyhow::Result<()> {
+    if let Some(expected) = state.expected_fingerprint(peer_id) {
+        if identity.fingerprint() != expected {
+            anyhow::bail!(
+                "identity fingerprint {} does not match the fingerprint from the invite / LAN advertisement ({expected})",
+                identity.fingerprint()
+            );
+        }
+    }
+    let snapshot = match state.peer_identities.lock() {
+        Ok(mut guard) => {
+            if guard.get(peer_id) == Some(identity) {
+                None
+            } else {
+                guard.insert(peer_id.to_string(), identity.clone());
+                Some(guard.clone())
+            }
+        }
+        Err(_) => None,
+    };
+    if let Some(snapshot) = snapshot {
+        save_peer_identities(&state.data_dir, &snapshot);
+    }
+    if let Ok(contacts) = state.store.list_contacts() {
+        for mut contact in contacts {
+            if contact.peer_id == peer_id && contact.safety_number.is_none() {
+                contact.safety_number = Some(safety_number_from_public_identity(
+                    &state.fingerprint,
+                    identity,
+                ));
+                if let Err(e) = state.store.put_contact(&contact) {
+                    warn!("could not store safety number: {e}");
+                }
+            }
+        }
+    }
+    info!("public identity recorded for peer {peer_id}");
+    Ok(())
+}
+
+/// Our public-identity exchange frame, as bytes.
+fn identity_exchange_bytes(state: &AppState) -> anyhow::Result<Vec<u8>> {
+    let identity = state.identity.identity()?;
+    let frame = IdentityExchangeFrame {
+        kind: "yzchat-public-identity-v1".to_string(),
+        peer_id: state.local_peer_id.clone(),
+        identity_hex: hex_encode(&identity.public_identity_bytes()),
+    };
+    Ok(serde_json::to_vec(&frame)?)
+}
+
+/// Send our public identity to a peer from a synchronous context
+/// (the Slint UI thread), via the node task. Returns `true` when
+/// the node task accepted the send.
+fn send_public_identity(state: &AppState, addr: &iroh::EndpointAddr) -> bool {
+    match identity_exchange_bytes(state) {
+        Ok(bytes) => state.send_envelope(addr, &bytes),
+        Err(e) => {
+            warn!("could not build public identity frame: {e}");
+            false
+        }
+    }
+}
+
+/// Send our public identity to a peer from an async context (the
+/// node task). Returns `true` on success.
+async fn send_public_identity_async(state: &AppState, addr: &iroh::EndpointAddr) -> bool {
+    match identity_exchange_bytes(state) {
+        Ok(bytes) => state.send_envelope_async(addr, &bytes).await,
+        Err(e) => {
+            warn!("could not build public identity frame: {e}");
+            false
+        }
+    }
+}
+
+/// Establish the Double Ratchet session for a peer if none exists,
+/// using the real hybrid KEM + Noise handshake.
+///
+/// The peer's public identity goes first (the responder needs our
+/// keys to accept the Initiate frame); then the Initiate frame is
+/// handed to the node task, which sends it with
+/// `send_handshake_via_node`. When the peer's keys have not been
+/// exchanged yet, our identity is sent so the peer can reply with
+/// theirs, and the handshake starts when that reply lands — the
+/// call still succeeds, because the contact itself is usable and
+/// the session completes in the background.
+///
+/// # Errors
+///
+/// Returns an error only when the handshake itself cannot be
+/// started (bad peer keys) or the node task is gone.
 pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyhow::Result<()> {
     if state.session.has_session(peer_endpoint_id) {
         return Ok(());
     }
-    let (shared, our_secret, remote_pub, initiator) =
-        peer_session_params(&state.store_key, &state.local_peer_id, peer_endpoint_id)?;
-    state.session.establish_session(
-        peer_endpoint_id,
-        &shared,
-        our_secret,
-        remote_pub,
-        initiator,
-    )?;
-    info!("ratchet session established for peer {peer_endpoint_id} (initiator={initiator})");
+    if state.handshake_inflight(peer_endpoint_id) {
+        return Ok(());
+    }
+    let Some(addr) = state.peer_addr(peer_endpoint_id) else {
+        // No dialable address yet: nothing to send to. The
+        // handshake starts once an invite or LAN discovery provides one.
+        return Ok(());
+    };
+    // The responder needs our public keys before it can accept the
+    // Initiate frame, so our identity goes first — every time; it
+    // is idempotent and doubles as the request for theirs.
+    send_public_identity(state, &addr);
+    if state.peer_public_identity(peer_endpoint_id).is_none() {
+        info!("waiting for {peer_endpoint_id}'s public identity before handshaking");
+        return Ok(());
+    }
+    let frame = initiate_handshake(state, peer_endpoint_id)?;
+    state.mark_handshake_inflight(peer_endpoint_id);
+    if !state.send_handshake_via_node_task(&addr, frame) {
+        state.clear_handshake_inflight(peer_endpoint_id);
+        anyhow::bail!("P2P node task is not running");
+    }
+    info!("handshake initiated with {peer_endpoint_id}");
     Ok(())
+}
+
+/// Handle one incoming handshake frame from a peer (the node task
+/// owns the node, so replies go out over it directly). An Initiate
+/// is accepted and its Respond frame sent back with
+/// `send_handshake_via_node` under an 8-second dial timeout; a
+/// Respond completes a handshake this side initiated. When the
+/// peer's public identity has not arrived yet, the frame is held
+/// and our identity is sent so the peer can reply with theirs.
+/// Returns `true` when the UI should refresh.
+async fn handle_incoming_handshake(
+    state: &Arc<AppState>,
+    node: &Node,
+    frame: IncomingFrame,
+) -> bool {
+    let peer_id = frame.peer.to_string();
+    if state.peer_public_identity(&peer_id).is_none() {
+        if let Ok(mut pending) = state.pending_handshake_frames.lock() {
+            pending.insert(peer_id.clone(), frame.payload.clone());
+        }
+        if let Some(addr) = state.peer_addr(&peer_id) {
+            send_public_identity_async(state, &addr).await;
+        }
+        warn!("handshake frame from {peer_id} held until their public identity arrives");
+        return false;
+    }
+    match handle_handshake_bytes(state, &peer_id, &frame.payload) {
+        Ok(Some(reply)) => {
+            let addr = state
+                .peer_addr(&peer_id)
+                .unwrap_or_else(|| iroh::EndpointAddr::new(frame.peer));
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                state.session.send_handshake_via_node(node, addr, &reply),
+            )
+            .await
+            {
+                Ok(Ok(())) => {
+                    info!("handshake reply sent to {peer_id}");
+                    flush_pending_group_keys(state, &peer_id);
+                    true
+                }
+                Ok(Err(e)) => {
+                    warn!("could not send handshake reply to {peer_id}: {e}");
+                    false
+                }
+                Err(_) => {
+                    warn!(
+                        "handshake reply to {peer_id} timed out (dial took over 8s); the peer retries when it next sends"
+                    );
+                    false
+                }
+            }
+        }
+        Ok(None) => {
+            // The peer answered a handshake we initiated: our
+            // session is complete.
+            state.clear_handshake_inflight(&peer_id);
+            info!("handshake with {peer_id} complete");
+            flush_pending_group_keys(state, &peer_id);
+            true
+        }
+        Err(e) => {
+            warn!("handshake frame from {peer_id} rejected: {e}");
+            state.clear_handshake_inflight(&peer_id);
+            false
+        }
+    }
+}
+
+/// Handle an incoming public-identity exchange frame: verify and
+/// record the peer's keys, share ours back when theirs is new, and
+/// answer any Initiate frame that arrived before the identity did.
+/// Returns `true` when the UI should refresh.
+async fn handle_identity_exchange(
+    state: &Arc<AppState>,
+    node: &Node,
+    peer: &iroh::EndpointId,
+    exchange: &IdentityExchangeFrame,
+) -> bool {
+    let peer_id = peer.to_string();
+    if exchange.peer_id != peer_id {
+        warn!(
+            "public identity from {peer_id} names a different peer {}",
+            exchange.peer_id
+        );
+        return false;
+    }
+    let Ok(bytes) = hex_decode(&exchange.identity_hex) else {
+        warn!("public identity from {peer_id} is not valid hex");
+        return false;
+    };
+    let Ok(identity) = PublicIdentity::from_bytes(&bytes) else {
+        warn!("public identity from {peer_id} failed to parse");
+        return false;
+    };
+    let is_new = state.peer_public_identity(&peer_id).is_none();
+    if let Err(e) = note_peer_identity(state, &peer_id, &identity) {
+        warn!("rejected public identity from {peer_id}: {e}");
+        return false;
+    }
+    if is_new {
+        if let Some(addr) = state.peer_addr(&peer_id) {
+            send_public_identity_async(state, &addr).await;
+        }
+        if let Some(payload) = take_pending_handshake_frame(state, &peer_id) {
+            return handle_incoming_handshake(
+                state,
+                node,
+                IncomingFrame {
+                    peer: *peer,
+                    payload,
+                },
+            )
+            .await;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Groups (create / add / remove / send)
+// ---------------------------------------------------------------------------
+
+/// The stored conversation record for a conversation id, if any.
+fn conversation_record(state: &AppState, conversation_id: Uuid) -> Option<ConversationRecord> {
+    state
+        .store
+        .list_conversations()
+        .ok()?
+        .into_iter()
+        .find(|conversation| conversation.id == conversation_id.to_string())
+}
+
+/// The kind of a stored conversation (`"direct"`, `"group"` or
+/// `"channel"`), if it exists.
+fn conversation_kind(state: &AppState, conversation_id: Uuid) -> Option<String> {
+    conversation_record(state, conversation_id).map(|record| record.kind)
+}
+
+/// Persist a text message locally as Queued (no ratchet session
+/// exists yet, so nothing can be sent — the message is kept, not
+/// dropped, and shows in the chat history).
+fn queue_text_locally(state: &AppState, conversation_id: Uuid, text: &str) {
+    let record = MessageRecord {
+        id: Uuid::now_v7().to_string(),
+        conversation_id: conversation_id.to_string(),
+        sender_id: state.local_peer_id.clone(),
+        kind: "text".to_string(),
+        body: text.to_string(),
+        reply_to: None,
+        media_id: None,
+        sent_millis: now_millis(),
+        status: "queued".to_string(),
+    };
+    if let Err(e) = state.store.put_message(&record) {
+        warn!("could not queue message locally: {e}");
+    }
+}
+
+/// Send a text message to a group: encrypt it under the group's
+/// shared key, persist the own copy, and fan the ciphertext out to
+/// every member with a dialable address.
+///
+/// # Errors
+///
+/// Returns an error when the group is unknown, the message is too
+/// large, or encryption / persistence fails.
+pub fn send_group_text_message(
+    state: &AppState,
+    conversation_id: Uuid,
+    text: &str,
+) -> anyhow::Result<()> {
+    validate_text_message(text)?;
+    let (epoch, ciphertext) = state
+        .session
+        .encrypt_group_message(conversation_id, text.as_bytes())?;
+    let frame = GroupMessageFrame {
+        kind: "yzchat-group-message-v1".to_string(),
+        group_id: conversation_id.to_string(),
+        epoch,
+        ciphertext_hex: hex_encode(&ciphertext),
+        sender: state.local_peer_id.clone(),
+    };
+    let bytes = serde_json::to_vec(&frame)?;
+    let mut sent_any = false;
+    for member in state.session.group_members(conversation_id)? {
+        if member == state.local_peer_id {
+            continue;
+        }
+        if let Some(addr) = state.peer_addr(&member) {
+            sent_any |= state.send_envelope(&addr, &bytes);
+        }
+    }
+    state.store.put_message(&MessageRecord {
+        id: Uuid::now_v7().to_string(),
+        conversation_id: conversation_id.to_string(),
+        sender_id: state.local_peer_id.clone(),
+        kind: "text".to_string(),
+        body: text.to_string(),
+        reply_to: None,
+        media_id: None,
+        sent_millis: now_millis(),
+        status: if sent_any { "sent" } else { "queued" }.to_string(),
+    })?;
+    touch_conversation(state, conversation_id);
+    Ok(())
+}
+
+/// Keep a stored group conversation record's member list in sync
+/// with the live group session after an add / remove.
+fn sync_group_record_members(state: &AppState, group_id: Uuid, members: &[String]) {
+    let Ok(mut conversations) = state.store.list_conversations() else {
+        return;
+    };
+    for conversation in &mut conversations {
+        if conversation.id == group_id.to_string() {
+            conversation.members = members.to_vec();
+            if let Err(e) = state.store.put_conversation(conversation) {
+                warn!("could not update group record: {e}");
+            }
+        }
+    }
+}
+
+/// Distribute the current group key to one member over their 1:1
+/// ratchet session.
+///
+/// # Errors
+///
+/// Returns an error when the group or the member's ratchet session
+/// is unknown, or the key frame cannot be sent.
+fn distribute_group_key_to_member(
+    state: &AppState,
+    group_id: Uuid,
+    member_id: &str,
+) -> anyhow::Result<()> {
+    let record = conversation_record(state, group_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown group {group_id}"))?;
+    let (epoch, key_bytes) = state.session.distribute_group_key(group_id, member_id)?;
+    let addr = state
+        .peer_addr(member_id)
+        .ok_or_else(|| anyhow::anyhow!("no dialable address for {member_id}"))?;
+    let frame = GroupKeyFrame {
+        kind: "yzchat-group-key-v1".to_string(),
+        group_id: group_id.to_string(),
+        epoch,
+        key_hex: hex_encode(&key_bytes),
+        sender: state.local_peer_id.clone(),
+        title: record.title.clone(),
+        members: record.members.clone(),
+    };
+    let bytes = serde_json::to_vec(&frame)?;
+    if !state.send_envelope(&addr, &bytes) {
+        anyhow::bail!("P2P node task is not running");
+    }
+    Ok(())
+}
+
+/// Distribute the group key to a member when possible; when the
+/// member has no 1:1 session yet, remember the key for delivery
+/// once their handshake completes instead of dropping it.
+fn distribute_group_key_best_effort(state: &AppState, group_id: Uuid, member_id: &str) -> bool {
+    match distribute_group_key_to_member(state, group_id, member_id) {
+        Ok(()) => true,
+        Err(e) => {
+            info!("group key for {member_id} waits for a session: {e}");
+            if let Ok(mut pending) = state.pending_group_keys.lock() {
+                let entry = (group_id, member_id.to_string());
+                if !pending.contains(&entry) {
+                    pending.push(entry);
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Deliver queued group keys to a member now that a handshake with
+/// them has completed.
+fn flush_pending_group_keys(state: &AppState, peer_id: &str) {
+    let pending: Vec<(Uuid, String)> = match state.pending_group_keys.lock() {
+        Ok(mut guard) => {
+            let (ready, rest): (Vec<_>, Vec<_>) =
+                guard.drain(..).partition(|(_, member)| member == peer_id);
+            *guard = rest;
+            ready
+        }
+        Err(_) => return,
+    };
+    for (group_id, member_id) in pending {
+        if !distribute_group_key_best_effort(state, group_id, &member_id) {
+            info!("group key for {member_id} still waiting for a session");
+        }
+    }
+}
+
+/// Create a group with the given members, and distribute the group
+/// key to each member that already has a 1:1 session (the rest get
+/// it when their handshake completes). The new group becomes the
+/// current conversation.
+///
+/// # Errors
+///
+/// Returns an error when the title is empty, no members were
+/// picked, or the group cannot be stored.
+pub fn create_group(
+    state: &AppState,
+    title: &str,
+    members: Vec<String>,
+) -> anyhow::Result<Conversation> {
+    let title = title.trim();
+    if title.is_empty() {
+        anyhow::bail!("enter a group name");
+    }
+    let mut members: Vec<String> = members
+        .into_iter()
+        .filter(|member| member != &state.local_peer_id)
+        .collect();
+    members.sort();
+    members.dedup();
+    if members.is_empty() {
+        anyhow::bail!("pick at least one contact for the group");
+    }
+    let conversation = state.session.create_group(title, members.clone())?;
+    for member in &members {
+        if !state.session.has_session(member) {
+            let _ = establish_peer_session(state, member);
+        }
+        distribute_group_key_best_effort(state, conversation.id, member);
+    }
+    if let Ok(mut current) = state.current_conversation.lock() {
+        *current = Some(conversation.id);
+    }
+    info!("group created: {title} ({} members)", members.len() + 1);
+    Ok(conversation)
+}
+
+/// Add a member to a group: the key rotates (so the new member
+/// cannot read earlier messages) and the new key is distributed to
+/// every member. Returns the new epoch.
+///
+/// # Errors
+///
+/// Returns an error when the group is unknown.
+pub fn add_group_member(state: &AppState, group_id: Uuid, member_id: &str) -> anyhow::Result<u32> {
+    let epoch = state.session.add_group_member(group_id, member_id)?;
+    let members = state.session.group_members(group_id)?;
+    sync_group_record_members(state, group_id, &members);
+    if !state.session.has_session(member_id) {
+        let _ = establish_peer_session(state, member_id);
+    }
+    for member in &members {
+        if member != &state.local_peer_id {
+            distribute_group_key_best_effort(state, group_id, member);
+        }
+    }
+    Ok(epoch)
+}
+
+/// Remove a member from a group: the key rotates (so the removed
+/// member cannot read later messages) and the new key is
+/// distributed to the remaining members. Returns the new epoch.
+///
+/// # Errors
+///
+/// Returns an error when the group is unknown.
+pub fn remove_group_member(
+    state: &AppState,
+    group_id: Uuid,
+    member_id: &str,
+) -> anyhow::Result<u32> {
+    let epoch = state.session.remove_group_member(group_id, member_id)?;
+    let members = state.session.group_members(group_id)?;
+    sync_group_record_members(state, group_id, &members);
+    for member in &members {
+        if member != &state.local_peer_id {
+            distribute_group_key_best_effort(state, group_id, member);
+        }
+    }
+    Ok(epoch)
+}
+
+/// Handle an incoming group-key frame: store the shared key for
+/// the group (creating the group conversation record when this is
+/// the first we hear of it). Returns `true` when the UI should
+/// refresh.
+fn handle_group_key_frame(
+    state: &AppState,
+    peer: &iroh::EndpointId,
+    frame: &GroupKeyFrame,
+) -> bool {
+    if frame.sender != peer.to_string() {
+        warn!("group key frame sender does not match its peer");
+        return false;
+    }
+    let Ok(group_id) = Uuid::parse_str(&frame.group_id) else {
+        return false;
+    };
+    let Ok(key_bytes) = hex_decode(&frame.key_hex) else {
+        return false;
+    };
+    if let Err(e) =
+        state
+            .session
+            .receive_group_key(group_id, frame.epoch, &frame.sender, &key_bytes)
+    {
+        warn!("group key rejected: {e}");
+        return false;
+    }
+    let mut members = frame.members.clone();
+    if !members.contains(&state.local_peer_id) {
+        members.push(state.local_peer_id.clone());
+    }
+    if conversation_record(state, group_id).is_none() {
+        if let Err(e) = state.store.put_conversation(&ConversationRecord {
+            id: group_id.to_string(),
+            kind: "group".to_string(),
+            title: frame.title.clone(),
+            members,
+            last_message_millis: 0,
+            unread_count: 0,
+            muted: false,
+        }) {
+            warn!("could not store group conversation: {e}");
+            return false;
+        }
+    }
+    info!(
+        "received group key for {} from {}",
+        frame.title, frame.sender
+    );
+    true
+}
+
+/// Handle an incoming group-message frame: decrypt it under the
+/// group's shared key and persist it. Returns `true` when the UI
+/// should refresh.
+fn handle_group_message_frame(
+    state: &AppState,
+    peer: &iroh::EndpointId,
+    frame: &GroupMessageFrame,
+) -> bool {
+    if frame.sender != peer.to_string() {
+        warn!("group message sender does not match its peer");
+        return false;
+    }
+    let Ok(group_id) = Uuid::parse_str(&frame.group_id) else {
+        return false;
+    };
+    let Ok(ciphertext) = hex_decode(&frame.ciphertext_hex) else {
+        return false;
+    };
+    let Ok(plaintext) = state
+        .session
+        .decrypt_group_message(group_id, frame.epoch, &ciphertext)
+    else {
+        warn!("group message failed to decrypt (no key, or wrong epoch)");
+        return false;
+    };
+    let Ok(text) = String::from_utf8(plaintext) else {
+        return false;
+    };
+    if conversation_record(state, group_id).is_none() {
+        let short: String = group_id.to_string().chars().take(8).collect();
+        if let Err(e) = state.store.put_conversation(&ConversationRecord {
+            id: group_id.to_string(),
+            kind: "group".to_string(),
+            title: format!("Group {short}"),
+            members: vec![state.local_peer_id.clone(), frame.sender.clone()],
+            last_message_millis: 0,
+            unread_count: 0,
+            muted: false,
+        }) {
+            warn!("could not store group conversation: {e}");
+            return false;
+        }
+    }
+    if state
+        .store
+        .put_message(&MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            conversation_id: group_id.to_string(),
+            sender_id: frame.sender.clone(),
+            kind: "text".to_string(),
+            body: text,
+            reply_to: None,
+            media_id: None,
+            sent_millis: now_millis(),
+            status: "delivered".to_string(),
+        })
+        .is_err()
+    {
+        return false;
+    }
+    touch_conversation(state, group_id);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// mDNS LAN discovery
+// ---------------------------------------------------------------------------
+
+/// Start the mDNS browser and advertise this node on the LAN with
+/// its identity fingerprint, so nearby peers can discover it and
+/// compute a real safety number. Returns the discovery handle (kept
+/// alive by the caller for the life of the app) and the browse
+/// receiver the node task polls. Either is `None` when mDNS is
+/// unavailable — discovery is best-effort and the app works without
+/// it.
+fn start_mdns(
+    state: &Arc<AppState>,
+) -> (
+    Option<MdnsDiscovery>,
+    Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
+) {
+    let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
+        warn!("mDNS discovery skipped: no node endpoint id");
+        return (None, None);
+    };
+    let discovery = match MdnsDiscovery::new() {
+        Ok(discovery) => discovery,
+        Err(e) => {
+            warn!("mDNS discovery unavailable: {e}");
+            return (None, None);
+        }
+    };
+    if let Err(e) = discovery.register_with_fingerprint(endpoint_id, 0, Some(&state.fingerprint)) {
+        warn!("mDNS advertisement failed: {e}");
+        return (None, None);
+    }
+    match discovery.browse() {
+        Ok(receiver) => {
+            if let Ok(mut available) = state.mdns_available.lock() {
+                *available = true;
+            }
+            info!("mDNS browser started; advertising this node on the LAN");
+            (Some(discovery), Some(receiver))
+        }
+        Err(e) => {
+            warn!("mDNS browse failed: {e}");
+            (None, None)
+        }
+    }
+}
+
+/// Merge one discovered LAN peer into state: remember its dialable
+/// address and expected fingerprint, and fill in the safety number
+/// of an existing contact when the fingerprint is new. Returns
+/// `true` when the peer is newly discovered (the UI list changed).
+fn merge_lan_peer(state: &AppState, peer: PeerInfo) -> bool {
+    let peer_id = peer.id.to_string();
+    if peer_id == state.local_peer_id {
+        return false;
+    }
+    if let Some(fingerprint) = &peer.identity_fingerprint {
+        record_expected_fingerprint(state, &peer_id, fingerprint);
+        if let Ok(contacts) = state.store.list_contacts() {
+            for mut contact in contacts {
+                if contact.peer_id == peer_id && contact.safety_number.is_none() {
+                    if let Some(number) =
+                        safety_number_for_invite(&state.fingerprint, Some(fingerprint))
+                    {
+                        contact.safety_number = Some(number);
+                        if let Err(e) = state.store.put_contact(&contact) {
+                            warn!("could not store safety number: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut addr = iroh::EndpointAddr::new(peer.id);
+    for socket in &peer.direct_addresses {
+        addr = addr.with_ip_addr(*socket);
+    }
+    if let Ok(mut known) = state.known_peers.lock() {
+        known.insert(peer_id.clone(), addr);
+    }
+    match state.lan_peers.lock() {
+        Ok(mut guard) => {
+            let is_new = !guard.contains_key(&peer_id);
+            guard.insert(peer_id, peer);
+            is_new
+        }
+        Err(_) => false,
+    }
+}
+
+/// Add a discovered LAN peer as a contact, through the same path as
+/// a pasted invite: the invite is built from the discovered
+/// address, with the fingerprint when the peer advertised one, so
+/// a v2 invite (and its safety number) is what gets stored.
+///
+/// # Errors
+///
+/// Returns an error when the peer is no longer nearby or the
+/// contact cannot be added.
+fn add_lan_peer(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
+    let peer = state
+        .lan_peers
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(peer_id).cloned())
+        .ok_or_else(|| anyhow::anyhow!("LAN peer {peer_id} is no longer nearby"))?;
+    let mut addr = iroh::EndpointAddr::new(peer.id);
+    for socket in &peer.direct_addresses {
+        addr = addr.with_ip_addr(*socket);
+    }
+    let invite = KnownPeerCache::format_invite(&addr, peer.identity_fingerprint.as_deref());
+    add_contact(state, &invite, "")
+}
+
+/// Display name for a peer id: the contact's display name, "Me"
+/// for the local peer, or the first 12 hex chars.
+fn display_name_for(state: &AppState, peer_id: &str) -> String {
+    if peer_id == state.local_peer_id {
+        return "Me".to_string();
+    }
+    state
+        .store
+        .list_contacts()
+        .ok()
+        .and_then(|contacts| {
+            contacts
+                .into_iter()
+                .find(|contact| contact.peer_id == peer_id)
+                .map(|contact| contact.display_name)
+        })
+        .unwrap_or_else(|| peer_id.chars().take(12).collect())
+}
+
+/// Refresh the "Nearby on LAN" list and its status line from the
+/// discovered peers.
+fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
+    let mut peers: Vec<PeerInfo> = state
+        .lan_peers
+        .lock()
+        .map(|guard| guard.values().cloned().collect())
+        .unwrap_or_default();
+    peers.sort_by_key(|peer| peer.id.to_string());
+    let items: Vec<LanPeerItem> = peers
+        .iter()
+        .map(|peer| {
+            let id = peer.id.to_string();
+            let name = peer
+                .display_name
+                .clone()
+                .unwrap_or_else(|| format!("LAN peer {}", id.chars().take(12).collect::<String>()));
+            let safety = peer
+                .identity_fingerprint
+                .as_deref()
+                .and_then(|fingerprint| {
+                    safety_number_for_invite(&state.fingerprint, Some(fingerprint))
+                })
+                .unwrap_or_else(|| {
+                    "No safety number — peer did not share a fingerprint".to_string()
+                });
+            LanPeerItem {
+                name: SharedString::from(name),
+                peer_id: SharedString::from(id),
+                safety_number: SharedString::from(safety),
+            }
+        })
+        .collect();
+    let count = items.len();
+    app.set_lan_peers(ModelRc::new(VecModel::from(items)));
+    let available = state.mdns_available.lock().is_ok_and(|guard| *guard);
+    let status = if !available {
+        "LAN discovery is unavailable on this device — add peers with an invite instead."
+            .to_string()
+    } else if count == 0 {
+        "Searching the LAN for nearby yzchat peers… none found yet.".to_string()
+    } else {
+        format!("{count} nearby peer(s) on the LAN.")
+    };
+    app.set_lan_status(SharedString::from(status));
+}
+
+/// Refresh the Create Group screen: the member picker (contacts
+/// with the draft selection) and the list of existing groups.
+fn refresh_groups(app: &AppWindow, state: &AppState) {
+    let draft: Vec<String> = state
+        .group_draft_members
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let contacts = state.store.list_contacts().unwrap_or_default();
+    let member_items: Vec<GroupMemberItem> = contacts
+        .into_iter()
+        .map(|contact| {
+            let selected = draft.contains(&contact.peer_id);
+            GroupMemberItem {
+                name: SharedString::from(contact.display_name),
+                peer_id: SharedString::from(contact.peer_id),
+                selected,
+            }
+        })
+        .collect();
+    app.set_group_members(ModelRc::new(VecModel::from(member_items)));
+    let conversations = state.store.list_conversations().unwrap_or_default();
+    let group_items: Vec<GroupItem> = conversations
+        .into_iter()
+        .filter(|conversation| conversation.kind == "group")
+        .map(|conversation| {
+            let members = conversation
+                .members
+                .iter()
+                .map(|member| display_name_for(state, member))
+                .collect::<Vec<_>>()
+                .join(", ");
+            GroupItem {
+                id: SharedString::from(conversation.id),
+                name: SharedString::from(conversation.title),
+                members: SharedString::from(members),
+            }
+        })
+        .collect();
+    app.set_groups(ModelRc::new(VecModel::from(group_items)));
+}
+
+/// Wire the Create Group screen, the LAN peer list, and the group
+/// member picker.
+fn wire_groups(app: &AppWindow, state: &Arc<AppState>) {
+    wire_group_form(app, state);
+    wire_group_edit(app, state);
+    wire_lan_peers(app, state);
+}
+
+/// Wire the Create Group form: create, member picker, edit, and
+/// member updates.
+fn wire_group_form(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_create_group(move |name| {
+        let members: Vec<String> = state_clone
+            .group_draft_members
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        match create_group(&state_clone, name.as_str(), members) {
+            Ok(conversation) => {
+                clear_error(&weak);
+                if let Ok(mut draft) = state_clone.group_draft_members.lock() {
+                    draft.clear();
+                }
+                if let Ok(mut draft_id) = state_clone.group_draft_id.lock() {
+                    *draft_id = None;
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.set_group_name_input(SharedString::from(""));
+                    app.set_group_editing_id(SharedString::from(""));
+                    app.set_current_chat(SharedString::from(conversation.title));
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_group_member(move |peer_id| {
+        if let Ok(mut draft) = state_clone.group_draft_members.lock() {
+            if let Some(position) = draft.iter().position(|id| id == peer_id.as_str()) {
+                draft.remove(position);
+            } else {
+                draft.push(peer_id.to_string());
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_groups(&app, &state_clone);
+        }
+    });
+}
+
+/// Wire group editing: load a group into the form, and apply
+/// member changes (adds and removes rotate the group key).
+fn wire_group_edit(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_select_group_for_edit(move |group_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        let title = conversation_record(&state_clone, id)
+            .map(|record| record.title)
+            .unwrap_or_default();
+        let members = state_clone.session.group_members(id).unwrap_or_else(|_| {
+            conversation_record(&state_clone, id)
+                .map(|record| record.members)
+                .unwrap_or_default()
+        });
+        if let Ok(mut draft) = state_clone.group_draft_members.lock() {
+            *draft = members
+                .into_iter()
+                .filter(|member| member != &state_clone.local_peer_id)
+                .collect();
+        }
+        if let Ok(mut draft_id) = state_clone.group_draft_id.lock() {
+            *draft_id = Some(id);
+        }
+        if let Some(app) = weak.upgrade() {
+            clear_error(&weak);
+            app.set_group_name_input(SharedString::from(title));
+            app.set_group_editing_id(SharedString::from(group_id.as_str()));
+            app.set_current_page(SharedString::from("groups"));
+            refresh_groups(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_update_group_members(move |group_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        let draft: Vec<String> = state_clone
+            .group_draft_members
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let current = state_clone.session.group_members(id).unwrap_or_default();
+        let mut result: anyhow::Result<()> = Ok(());
+        for member in current
+            .iter()
+            .filter(|member| *member != &state_clone.local_peer_id)
+        {
+            if !draft.contains(member) {
+                if let Err(e) = remove_group_member(&state_clone, id, member) {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            for member in &draft {
+                if !current.contains(member) {
+                    if let Err(e) = add_group_member(&state_clone, id, member) {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+        match result {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+/// Wire the "Nearby on LAN" list: add a discovered peer, and
+/// refresh the list.
+fn wire_lan_peers(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_add_lan_peer(
+        move |peer_id| match add_lan_peer(&state_clone, peer_id.as_str()) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                    refresh_lan_peers(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        },
+    );
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_refresh_lan_peers(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_lan_peers(&app, &state_clone);
+        }
+    });
 }
 
 /// Show an error in the UI and in the log.
@@ -980,9 +2282,24 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
     };
     let contact_items: Vec<ContactItem> = contacts
         .into_iter()
-        .map(|contact| ContactItem {
-            name: SharedString::from(contact.display_name),
-            peer_id: SharedString::from(contact.peer_id),
+        .map(|contact| {
+            let safety_number = contact.safety_number.clone().unwrap_or_else(|| {
+                // No stored number: a v2 invite or LAN advertisement
+                // may still have supplied the fingerprint.
+                state
+                    .expected_fingerprint(&contact.peer_id)
+                    .and_then(|fingerprint| {
+                        safety_number_for_invite(&state.fingerprint, Some(&fingerprint))
+                    })
+                    .unwrap_or_else(|| {
+                        "No safety number yet — no fingerprint exchanged".to_string()
+                    })
+            });
+            ContactItem {
+                name: SharedString::from(contact.display_name),
+                peer_id: SharedString::from(contact.peer_id),
+                safety_number: SharedString::from(safety_number),
+            }
         })
         .collect();
     app.set_contacts(ModelRc::new(VecModel::from(contact_items)));
@@ -1097,11 +2414,13 @@ fn touch_conversation(state: &AppState, conversation_id: Uuid) {
     }
 }
 
-/// Send a text message in the current conversation: validate the
-/// size, establish the ratchet session for the peer when needed,
-/// and send it through the node task (ratchet encryption, node send,
-/// Sent marking). When no peer address or node is available, the
-/// message is persisted and queued through the session instead.
+/// Send a text message in the current conversation: for a group
+/// conversation the message goes out under the shared group key;
+/// for a 1:1 conversation the ratchet session must exist first —
+/// when it does not, the handshake / identity exchange is kicked
+/// off and the message is kept locally as Queued instead of being
+/// dropped. When no peer address or node is available, the message
+/// is persisted and queued through the session instead.
 ///
 /// # Errors
 ///
@@ -1117,10 +2436,26 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
     else {
         anyhow::bail!("add a contact first, then send a message");
     };
+    if conversation_kind(state, conversation_id).as_deref() == Some("group") {
+        let result = send_group_text_message(state, conversation_id, text);
+        attach_reply(state, conversation_id, text);
+        return result;
+    }
     let Some(peer_id) = current_peer_id(state) else {
         anyhow::bail!("no peer for this conversation");
     };
-    establish_peer_session(state, &peer_id)?;
+    if !state.session.has_session(&peer_id) {
+        // No ratchet session yet: start the handshake / identity
+        // exchange and keep the message locally as Queued. The
+        // ratchet does not exist, so `send_text` would fail before
+        // persisting anything and the message would be lost.
+        establish_peer_session(state, &peer_id)?;
+        queue_text_locally(state, conversation_id, text);
+        touch_conversation(state, conversation_id);
+        attach_reply(state, conversation_id, text);
+        info!("message queued locally; secure session with {peer_id} is being set up");
+        return Ok(());
+    }
     touch_conversation(state, conversation_id);
     if let Some(addr) = state.peer_addr(&peer_id) {
         let outcome = state.send_text_via_node(&addr, conversation_id, text);
@@ -1228,6 +2563,11 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
     else {
         anyhow::bail!("add a contact first, then send media");
     };
+    if conversation_kind(state, conversation_id).as_deref() == Some("group") {
+        anyhow::bail!(
+            "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
+        );
+    }
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1500,18 +2840,22 @@ fn startup() -> anyhow::Result<Startup> {
     let extra = load_extra_settings(&data_dir)?;
     let known_peers_text = load_known_peers(&data_dir);
     let mut known_peers = HashMap::new();
-    for (peer_id, invite) in known_peers_text {
-        if let Ok(addr) = KnownPeerCache::parse_invite(&invite) {
-            known_peers.insert(peer_id, addr);
+    for (peer_id, invite) in &known_peers_text {
+        if let Ok(addr) = KnownPeerCache::parse_invite(invite) {
+            known_peers.insert(peer_id.clone(), addr);
         }
     }
+    let peer_identities = load_peer_identities(&data_dir);
+    let expected_fingerprints = load_expected_fingerprints(&data_dir, &known_peers_text);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let (node, status_text) = bind_node(&runtime, &settings, &extra.relay_url, &store_key);
-    let invite_text = node
-        .as_ref()
-        .map_or_else(String::new, |node| invite_text_for(&node.addr()));
+    // Our own invite is v2: it carries our identity fingerprint,
+    // so a peer adding us gets a real safety number right away.
+    let invite_text = node.as_ref().map_or_else(String::new, |node| {
+        KnownPeerCache::format_invite(&node.addr(), Some(&fingerprint))
+    });
     // The session's local peer id is the node endpoint id. When the
     // node failed to bind, fall back to the fingerprint so messages
     // still queue locally.
@@ -1519,6 +2863,9 @@ fn startup() -> anyhow::Result<Startup> {
         .as_ref()
         .map_or_else(|| fingerprint.clone(), |node| node.addr().id.to_string());
     let session = Arc::new(MessagingSession::new(local_peer_id.clone(), store.clone()));
+    // The handshake needs our key material: install the local
+    // identity once, before any session is established.
+    session.set_local_identity(&identity.identity()?)?;
     let (node_tx, node_rx) = tokio::sync::mpsc::channel(64);
     let state = Arc::new(AppState {
         store,
@@ -1538,6 +2885,15 @@ fn startup() -> anyhow::Result<Startup> {
         call: Mutex::new(None),
         peer_connection: Mutex::new(None),
         known_peers: Mutex::new(known_peers),
+        peer_identities: Mutex::new(peer_identities),
+        expected_fingerprints: Mutex::new(expected_fingerprints),
+        lan_peers: Mutex::new(HashMap::new()),
+        mdns_available: Mutex::new(false),
+        pending_handshake_frames: Mutex::new(HashMap::new()),
+        handshake_inflight: Mutex::new(HashSet::new()),
+        pending_group_keys: Mutex::new(Vec::new()),
+        group_draft_members: Mutex::new(Vec::new()),
+        group_draft_id: Mutex::new(None),
         extra_settings: Mutex::new(extra),
         reassemblers: Mutex::new(HashMap::new()),
     });
@@ -1740,10 +3096,48 @@ async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: Incomi
             return try_finalize_transfer(state, &frame.peer, transfer_id);
         }
     }
-    // A missing ratchet session is established on first contact from
-    // the static-DH adapter, then the frame is retried once.
+    // Handshake frames carry the KEM + Noise handshake: they need
+    // the peer's public keys, so they go to the handshake handler
+    // (which holds the frame when the keys have not arrived yet).
+    if HandshakeFrame::is_handshake_frame(&frame.payload) {
+        return handle_incoming_handshake(state, node, frame).await;
+    }
+    // App-layer JSON frames: public-identity exchange, group-key
+    // distribution and group messages. These are tried after the
+    // call / media JSON parses above, so a frame is never
+    // misread as one of those.
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame.payload) {
+        if let Some(kind) = value.get("kind").and_then(|kind| kind.as_str()) {
+            match kind {
+                "yzchat-public-identity-v1" => {
+                    if let Ok(exchange) = serde_json::from_value::<IdentityExchangeFrame>(value) {
+                        return handle_identity_exchange(state, node, &frame.peer, &exchange).await;
+                    }
+                }
+                "yzchat-group-key-v1" => {
+                    if let Ok(key_frame) = serde_json::from_value::<GroupKeyFrame>(value) {
+                        return handle_group_key_frame(state, &frame.peer, &key_frame);
+                    }
+                }
+                "yzchat-group-message-v1" => {
+                    if let Ok(message_frame) = serde_json::from_value::<GroupMessageFrame>(value) {
+                        return handle_group_message_frame(state, &frame.peer, &message_frame);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Anything else must be a ratchet-encrypted envelope, which
+    // needs an established session. Without one, ask the peer for
+    // its public identity so a handshake can start, and drop the
+    // frame: it cannot be decrypted yet, and the peer retries.
     let peer_id = frame.peer.to_string();
-    if !state.session.has_session(&peer_id) && establish_peer_session(state, &peer_id).is_err() {
+    if !state.session.has_session(&peer_id) {
+        if let Some(addr) = state.peer_addr(&peer_id) {
+            send_public_identity_async(state, &addr).await;
+        }
+        warn!("no session for {peer_id} yet; frame dropped, identity requested");
         return false;
     }
     match state.session.handle_frame(frame) {
@@ -1887,6 +3281,7 @@ async fn node_task(
     mut node: Node,
     mut rx: tokio::sync::mpsc::Receiver<NodeRequest>,
     weak: Weak<AppWindow>,
+    mut mdns_rx: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
 ) {
     loop {
         // Drain pending send requests first.
@@ -1914,6 +3309,49 @@ async fn node_task(
                         .err();
                     let _ = done.send(outcome);
                 }
+                NodeRequest::SendHandshake { addr, frame } => {
+                    // The handshake frame goes out over the node
+                    // with an 8-second dial timeout. On a timeout
+                    // or transport error the pending handshake
+                    // stays in the session, the in-flight marker
+                    // is cleared, and the next send retries with
+                    // a fresh Initiate instead of hanging the UI.
+                    let peer_id = addr.id.to_string();
+                    let sent = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        state.session.send_handshake_via_node(&node, addr, &frame),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok());
+                    if sent {
+                        info!("handshake frame sent to {peer_id}");
+                    } else {
+                        warn!(
+                            "handshake frame to {peer_id} timed out or failed; retry on next send"
+                        );
+                        state.clear_handshake_inflight(&peer_id);
+                    }
+                }
+            }
+        }
+        // Poll the mDNS browser (non-blocking): newly discovered
+        // LAN peers refresh the "Nearby on LAN" list.
+        if let Some(receiver) = mdns_rx.as_mut() {
+            let mut changed = false;
+            while let Ok(peer) = receiver.try_recv() {
+                if merge_lan_peer(&state, peer) {
+                    changed = true;
+                }
+            }
+            if changed {
+                let weak = weak.clone();
+                let state_clone = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        refresh_lan_peers(&app, &state_clone);
+                        refresh_chats(&app, &state_clone);
+                    }
+                });
             }
         }
         match tokio::time::timeout(std::time::Duration::from_millis(50), node.next_frame()).await {
@@ -2108,17 +3546,25 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 /// Add a contact from an invite string and open a conversation.
-/// The ratchet session for the peer is established up front, so
-/// the first message needs no setup round-trip.
+/// A v2 invite carries the peer's identity fingerprint, so the
+/// safety number is computed from it right away and stored with
+/// the contact; a v1 invite has no fingerprint, so the number stays
+/// unavailable until the fingerprint is exchanged (never faked).
+/// The handshake starts in the background once the peer's public
+/// identity arrives.
 ///
 /// # Errors
 ///
 /// Returns an error when the invite is malformed or the store fails.
 fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()> {
-    let addr =
-        KnownPeerCache::parse_invite(invite).map_err(|e| anyhow::anyhow!("invalid invite: {e}"))?;
+    let parsed = KnownPeerCache::parse_invite_full(invite)
+        .map_err(|e| anyhow::anyhow!("invalid invite: {e}"))?;
+    let safety_number = parsed.safety_number_against(&state.fingerprint);
+    let addr = parsed.addr;
     let peer_id = addr.id.to_string();
-    establish_peer_session(state, &peer_id)?;
+    if let Some(fingerprint) = &parsed.identity_fingerprint {
+        record_expected_fingerprint(state, &peer_id, fingerprint);
+    }
     let display_name = if name.is_empty() {
         peer_id.chars().take(12).collect()
     } else {
@@ -2127,7 +3573,7 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     state.store.put_contact(&ContactRecord {
         peer_id: peer_id.clone(),
         display_name: display_name.clone(),
-        safety_number: None,
+        safety_number,
         verified: false,
         created_millis: now_millis(),
     })?;
@@ -2147,6 +3593,9 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
             warn!("could not persist known peers: {e}");
         }
     }
+    // The address is recorded above, so the handshake (and the
+    // identity exchange that precedes it) can start now.
+    establish_peer_session(state, &peer_id)?;
     info!("contact added: {display_name} ({peer_id})");
     Ok(())
 }
@@ -2515,10 +3964,13 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         // A safety number is computed from two identity
-        // fingerprints, but an invite carries only the peer's
-        // endpoint id, not its identity fingerprint — so it cannot
-        // be computed from the invite alone. Show the stored number
-        // when one was exchanged, and say so honestly otherwise.
+        // fingerprints. A v2 invite (or an mDNS advertisement, or
+        // the public-identity exchange) supplies the peer's
+        // fingerprint, so the number is stored with the contact;
+        // a v1 invite carries only the endpoint id, so the number
+        // stays unavailable until the fingerprint is exchanged —
+        // and is never invented. Show the stored number when one
+        // was exchanged, and say so honestly otherwise.
         let stored = state_clone
             .store
             .list_contacts()
@@ -2528,13 +3980,20 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
                     .into_iter()
                     .find(|contact| contact.peer_id == peer)
                     .and_then(|contact| contact.safety_number)
+            })
+            .or_else(|| {
+                state_clone
+                    .expected_fingerprint(&peer)
+                    .and_then(|fingerprint| {
+                        safety_number_for_invite(&state_clone.fingerprint, Some(&fingerprint))
+                    })
             });
         let text = match stored {
             Some(number) => format!(
                 "Safety number with {peer}: {number} — compare it out of band with the peer."
             ),
             None => format!(
-                "No safety number stored for this peer yet: the invite carries only the peer's endpoint id, not its identity fingerprint, so the number cannot be computed until that fingerprint is exchanged. Our fingerprint is {}.",
+                "No safety number stored for this peer yet: the invite carried only the peer's endpoint id, not its identity fingerprint, so the number cannot be computed until that fingerprint is exchanged. Our fingerprint is {}.",
                 state_clone.fingerprint
             ),
         };
@@ -2598,7 +4057,17 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
+/// The app entry point, also called by `android_main` on Android:
+/// it is `pub` so the shared `src/main.rs` stays live in the
+/// cdylib library target too (a private `fn main` would be dead
+/// code in the lib build and silence the whole app behind
+/// dead-code warnings).
+///
+/// # Errors
+///
+/// Returns an error when startup (store, identity, node, or UI)
+/// fails.
+pub fn main() -> anyhow::Result<()> {
     init_logging();
     let startup = startup()?;
     let state = startup.state;
@@ -2637,14 +4106,24 @@ fn main() -> anyhow::Result<()> {
     )));
     refresh_chats(&app, &state);
     refresh_messages(&app, &state);
+    refresh_groups(&app, &state);
+    refresh_lan_peers(&app, &state);
     wire_chat(&app, &state);
     wire_calls(&app, &state);
     wire_settings(&app, &state);
+    wire_groups(&app, &state);
     // Hand the node to its background task: it owns the node,
     // polls for incoming frames, and serves send requests from
     // the UI. Sessions for already-known peers are established
     // eagerly so the first message needs no setup round-trip.
+    // The mDNS browser starts on the same runtime: it advertises
+    // this node on the LAN and feeds discovered peers to the node
+    // task, which polls the browse channel.
     if let Some(node) = startup.node {
+        let (mdns_discovery, mdns_rx) = start_mdns(&state);
+        // The discovery handle must outlive the app: dropping it
+        // unregisters the advertisement and stops browsing.
+        let _mdns_discovery = mdns_discovery;
         let known: Vec<String> = state
             .known_peers
             .lock()
@@ -2660,7 +4139,7 @@ fn main() -> anyhow::Result<()> {
         let weak = app.as_weak();
         state
             .runtime
-            .spawn(node_task(state_clone, node, startup.node_rx, weak));
+            .spawn(node_task(state_clone, node, startup.node_rx, weak, mdns_rx));
     }
     app.run()?;
     Ok(())
@@ -2890,29 +4369,243 @@ mod tests {
         assert_eq!(format_time(3_661_000), "01:01");
     }
 
-    /// Endpoint id hex for a store key: the node secret derived
-    /// from the key, as an Ed25519 public key.
-    fn node_id_hex(store_key: &[u8; 32]) -> String {
-        let node_secret = derive_key(store_key, b"yzchat node", b"yzchat node secret v1");
-        let secret = iroh::SecretKey::from_bytes(&node_secret);
-        hex_encode(secret.public().as_bytes())
+    #[test]
+    fn public_identity_bytes_round_trip() {
+        let identity = Identity::generate();
+        let public = identity.to_public_identity();
+        assert_eq!(
+            PublicIdentity::from_bytes(&public_identity_bytes(&public)).unwrap(),
+            public
+        );
     }
 
     #[test]
-    fn static_dh_session_params_are_symmetric() {
-        // Each side's endpoint id must correspond to its own store
-        // key, exactly as in production (the node secret is derived
-        // from the store key), or the DH exchange cannot agree.
-        let key_a = [11u8; 32];
-        let key_b = [22u8; 32];
-        let id_a = node_id_hex(&key_a);
-        let id_b = node_id_hex(&key_b);
-        assert_ne!(id_a, id_b);
-        let (shared_a, _, _, initiator_a) = peer_session_params(&key_a, &id_a, &id_b).unwrap();
-        let (shared_b, _, _, initiator_b) = peer_session_params(&key_b, &id_b, &id_a).unwrap();
-        assert_eq!(shared_a, shared_b);
-        assert_ne!(initiator_a, initiator_b);
-        assert!(peer_session_params(&key_a, &id_a, "not-hex").is_err());
+    fn peer_identity_fingerprint_mismatch_is_rejected() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer = Identity::generate();
+        let wrong = "00".repeat(32);
+        record_expected_fingerprint(&state, "peer-x", &wrong);
+        assert!(note_peer_identity(&state, "peer-x", &peer.to_public_identity()).is_err());
+        assert!(state.peer_public_identity("peer-x").is_none());
+        // The matching fingerprint is accepted, and the identity
+        // round-trips through the persisted file.
+        record_expected_fingerprint(&state, "peer-x", &peer.fingerprint());
+        note_peer_identity(&state, "peer-x", &peer.to_public_identity()).unwrap();
+        assert_eq!(
+            state.peer_public_identity("peer-x").unwrap(),
+            peer.to_public_identity()
+        );
+        let loaded = load_peer_identities(dir.path());
+        assert_eq!(loaded.get("peer-x").unwrap(), &peer.to_public_identity());
+    }
+
+    /// Two app states with distinct endpoint ids and exchanged
+    /// public identities, ready to handshake. The temp dirs are
+    /// returned so the states' stores stay alive for the test.
+    fn two_handshaking_states() -> (
+        Arc<AppState>,
+        String,
+        Arc<AppState>,
+        String,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let dir_a = temp_dir();
+        let dir_b = temp_dir();
+        let secret_a = iroh::SecretKey::generate();
+        let secret_b = iroh::SecretKey::generate();
+        let id_a = secret_a.public().to_string();
+        let id_b = secret_b.public().to_string();
+        let state_a = test_state_with_id(dir_a.path(), &id_a);
+        let state_b = test_state_with_id(dir_b.path(), &id_b);
+        let identity_a = state_a.identity.identity().unwrap().to_public_identity();
+        let identity_b = state_b.identity.identity().unwrap().to_public_identity();
+        note_peer_identity(&state_a, &id_b, &identity_b).unwrap();
+        note_peer_identity(&state_b, &id_a, &identity_a).unwrap();
+        (state_a, id_a, state_b, id_b, dir_a, dir_b)
+    }
+
+    #[test]
+    fn handshake_via_exchanged_identities_completes_both_sides() {
+        let (state_a, id_a, state_b, id_b, _dir_a, _dir_b) = two_handshaking_states();
+        // No identity, no handshake: the initiator reports the
+        // missing keys instead of inventing them.
+        let dir_c = temp_dir();
+        let state_c = test_state_with_id(dir_c.path(), &id_a);
+        assert!(initiate_handshake(&state_c, &id_b).is_err());
+        // Alice initiates; the frame is delivered in memory (the
+        // same direct-delivery fallback the messaging e2e test uses
+        // when a dial times out), Bob answers, Alice completes.
+        let frame1 = initiate_handshake(&state_a, &id_b).unwrap();
+        assert!(matches!(frame1, HandshakeFrame::Initiate(_)));
+        let reply = handle_handshake_bytes(&state_b, &id_a, &frame1.to_bytes())
+            .unwrap()
+            .expect("initiate returns a respond frame");
+        assert!(matches!(reply, HandshakeFrame::Respond(_)));
+        assert!(state_b.session.has_session(&id_a));
+        assert!(handle_handshake_bytes(&state_a, &id_b, &reply.to_bytes())
+            .unwrap()
+            .is_none());
+        assert!(state_a.session.has_session(&id_b));
+        // The safety number from the exchanged keys matches the
+        // one from the identity fingerprint.
+        let identity_b = state_a.peer_public_identity(&id_b).unwrap();
+        assert_eq!(
+            safety_number_from_public_identity(&state_a.fingerprint, &identity_b),
+            state_a
+                .identity
+                .identity()
+                .unwrap()
+                .safety_number_against(&identity_b.fingerprint())
+        );
+    }
+
+    #[test]
+    fn v2_invite_stores_safety_number_and_v1_does_not() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer = Identity::generate();
+        let peer_secret = iroh::SecretKey::generate();
+        let peer_id = peer_secret.public();
+        let addr =
+            iroh::EndpointAddr::new(peer_id).with_ip_addr("127.0.0.1:12345".parse().unwrap());
+        let invite = KnownPeerCache::format_invite(&addr, Some(&peer.fingerprint()));
+        assert!(invite.starts_with("yzchat2:"));
+        add_contact(&state, &invite, "Bob").unwrap();
+        let contact = state
+            .store
+            .list_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|contact| contact.peer_id == peer_id.to_string())
+            .unwrap();
+        assert_eq!(
+            contact.safety_number,
+            safety_number_for_invite(&state.fingerprint, Some(&peer.fingerprint()))
+        );
+        // A v1 invite carries no fingerprint: the number stays
+        // unavailable and is never faked.
+        let carol_secret = iroh::SecretKey::generate();
+        let carol_id = carol_secret.public();
+        let invite_v1 = KnownPeerCache::format_invite(&iroh::EndpointAddr::new(carol_id), None);
+        add_contact(&state, &invite_v1, "Carol").unwrap();
+        let contact2 = state
+            .store
+            .list_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|contact| contact.peer_id == carol_id.to_string())
+            .unwrap();
+        assert!(contact2.safety_number.is_none());
+    }
+
+    #[test]
+    fn group_create_add_remove_send_and_receive_frames() {
+        let (state_a, id_a, state_b, id_b, _dir_a, _dir_b) = two_handshaking_states();
+        // Handshake first, so the group key can travel over a
+        // ratchet session.
+        let frame1 = initiate_handshake(&state_a, &id_b).unwrap();
+        let reply = handle_handshake_bytes(&state_b, &id_a, &frame1.to_bytes())
+            .unwrap()
+            .expect("initiate returns a respond frame");
+        assert!(handle_handshake_bytes(&state_a, &id_b, &reply.to_bytes())
+            .unwrap()
+            .is_none());
+        let group = create_group(&state_a, "Team", vec![id_b.clone()]).unwrap();
+        assert!(state_a
+            .session
+            .group_members(group.id)
+            .unwrap()
+            .contains(&id_b));
+        // The group key travels in the app-layer frame and Bob can
+        // then read group messages.
+        let peer_a: iroh::EndpointId = id_a.parse().unwrap();
+        let (epoch, key_bytes) = state_a
+            .session
+            .distribute_group_key(group.id, &id_b)
+            .unwrap();
+        let key_frame = GroupKeyFrame {
+            kind: "yzchat-group-key-v1".to_string(),
+            group_id: group.id.to_string(),
+            epoch,
+            key_hex: hex_encode(&key_bytes),
+            sender: id_a.clone(),
+            title: "Team".to_string(),
+            members: vec![id_a.clone(), id_b.clone()],
+        };
+        assert!(handle_group_key_frame(&state_b, &peer_a, &key_frame));
+        // Alice sends a group text; her own copy is persisted, and
+        // the wire frame decrypts on Bob's side.
+        send_group_text_message(&state_a, group.id, "hello group").unwrap();
+        let history = state_a.session.history(group.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].body, "hello group");
+        let (epoch2, ciphertext) = state_a
+            .session
+            .encrypt_group_message(group.id, b"hello group")
+            .unwrap();
+        let message_frame = GroupMessageFrame {
+            kind: "yzchat-group-message-v1".to_string(),
+            group_id: group.id.to_string(),
+            epoch: epoch2,
+            ciphertext_hex: hex_encode(&ciphertext),
+            sender: id_a.clone(),
+        };
+        assert!(handle_group_message_frame(
+            &state_b,
+            &peer_a,
+            &message_frame
+        ));
+        let bob_history = state_b.session.history(group.id).unwrap();
+        assert_eq!(bob_history.len(), 1);
+        assert_eq!(bob_history[0].body, "hello group");
+        assert_eq!(bob_history[0].sender_id, id_a);
+        // Adding and removing a member rotates the key epoch.
+        let epoch_after_add = add_group_member(&state_a, group.id, "carol-peer").unwrap();
+        assert!(epoch_after_add > epoch);
+        let epoch_after_remove = remove_group_member(&state_a, group.id, "carol-peer").unwrap();
+        assert!(epoch_after_remove > epoch_after_add);
+        assert!(!state_a
+            .session
+            .group_members(group.id)
+            .unwrap()
+            .contains(&"carol-peer".to_string()));
+    }
+
+    #[test]
+    fn mdns_peer_merge_and_add() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_identity = Identity::generate();
+        let peer_secret = iroh::SecretKey::generate();
+        let peer_id = peer_secret.public();
+        let peer = PeerInfo {
+            id: peer_id,
+            direct_addresses: vec!["127.0.0.1:12345".parse().unwrap()],
+            display_name: None,
+            identity_fingerprint: Some(peer_identity.fingerprint()),
+            last_seen_millis: 0,
+        };
+        assert!(merge_lan_peer(&state, peer.clone()));
+        assert!(!merge_lan_peer(&state, peer.clone()));
+        assert_eq!(
+            state.expected_fingerprint(&peer_id.to_string()).as_deref(),
+            Some(peer_identity.fingerprint().as_str())
+        );
+        assert!(state.peer_addr(&peer_id.to_string()).is_some());
+        add_lan_peer(&state, &peer_id.to_string()).unwrap();
+        let contact = state
+            .store
+            .list_contacts()
+            .unwrap()
+            .into_iter()
+            .find(|contact| contact.peer_id == peer_id.to_string())
+            .unwrap();
+        assert_eq!(
+            contact.safety_number,
+            safety_number_for_invite(&state.fingerprint, Some(&peer_identity.fingerprint()))
+        );
     }
 
     #[test]
@@ -2985,11 +4678,20 @@ mod tests {
     }
 
     fn test_state(dir: &Path) -> Arc<AppState> {
+        test_state_with_id(dir, "local-peer")
+    }
+
+    fn test_state_with_id(dir: &Path, local_peer_id: &str) -> Arc<AppState> {
         let store = test_store(dir, "state.redb");
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
+        let fingerprint = identity.fingerprint();
         let session = Arc::new(MessagingSession::new(
-            "local-peer".to_string(),
+            local_peer_id.to_string(),
             store.clone(),
         ));
+        session
+            .set_local_identity(&identity.identity().unwrap())
+            .unwrap();
         let (node_tx, _node_rx) = tokio::sync::mpsc::channel(8);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -3002,9 +4704,9 @@ mod tests {
             runtime,
             data_dir: dir.to_path_buf(),
             store_key: [3u8; 32],
-            identity: PersistedIdentity::from_identity(&Identity::generate()),
-            fingerprint: "fingerprint".to_string(),
-            local_peer_id: "local-peer".to_string(),
+            identity,
+            fingerprint,
+            local_peer_id: local_peer_id.to_string(),
             current_conversation: Mutex::new(None),
             chat_peer: Mutex::new(HashMap::new()),
             chat_id: Mutex::new(HashMap::new()),
@@ -3013,6 +4715,15 @@ mod tests {
             call: Mutex::new(None),
             peer_connection: Mutex::new(None),
             known_peers: Mutex::new(HashMap::new()),
+            peer_identities: Mutex::new(HashMap::new()),
+            expected_fingerprints: Mutex::new(HashMap::new()),
+            lan_peers: Mutex::new(HashMap::new()),
+            mdns_available: Mutex::new(false),
+            pending_handshake_frames: Mutex::new(HashMap::new()),
+            handshake_inflight: Mutex::new(HashSet::new()),
+            pending_group_keys: Mutex::new(Vec::new()),
+            group_draft_members: Mutex::new(Vec::new()),
+            group_draft_id: Mutex::new(None),
             extra_settings: Mutex::new(ExtraSettings::default()),
             reassemblers: Mutex::new(HashMap::new()),
         })

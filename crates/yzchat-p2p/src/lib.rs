@@ -25,10 +25,13 @@ pub mod node;
 pub mod protocol;
 
 pub use discovery::{Discovery, KnownPeerCache, MdnsDiscovery, PeerInfo, MDNS_SERVICE_TYPE};
-pub use identity::{fingerprint_of, safety_number_for, PeerId};
+pub use identity::{
+    fingerprint_of, safety_number_for, safety_number_for_invite, safety_number_from_fingerprints,
+    safety_number_from_public_identity, PeerId,
+};
 pub use iroh::{EndpointAddr, EndpointId};
 pub use node::{Node, NodeMode};
-pub use protocol::{IncomingFrame, YzchatProtocol, ALPN};
+pub use protocol::{HandshakeFrame, IncomingFrame, YzchatProtocol, ALPN, HANDSHAKE_FRAME_MAGIC};
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

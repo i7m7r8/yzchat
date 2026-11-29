@@ -89,6 +89,42 @@ impl GroupSession {
             .map_err(MessagingError::Crypto)
     }
 
+    /// Distribute the current group key to every member at once.
+    ///
+    /// `member_ratchets` holds one 1:1 ratchet per remaining
+    /// member, in the same order as the returned messages, so the
+    /// caller can send message `i` to member `i`. The 32-byte key
+    /// payload is built once and reused for every member; the work
+    /// is one ratchet encryption per member (linear in the group
+    /// size), with no per-member re-serialisation of the group
+    /// state and no quadratic scan, so 50-member distribution
+    /// stays fast.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any member's ratchet encryption fails.
+    pub fn distribute_key_to_all(
+        &self,
+        member_ratchets: &mut [Ratchet],
+        aad: &[u8],
+    ) -> Result<Vec<RatchetMessage>> {
+        let mut out = Vec::with_capacity(member_ratchets.len());
+        for ratchet in member_ratchets.iter_mut() {
+            out.push(
+                ratchet
+                    .encrypt(&self.group_key, aad)
+                    .map_err(MessagingError::Crypto)?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Number of members in the group.
+    #[must_use]
+    pub fn member_count(&self) -> usize {
+        self.members.len()
+    }
+
     /// Decrypt a distributed group key with our 1:1 ratchet for the
     /// member who sent it.
     ///
@@ -228,5 +264,106 @@ mod tests {
         // Bob can now decrypt group messages with the received key.
         let ct = group.encrypt_message(b"welcome bob", b"aad").unwrap();
         assert_eq!(decrypt(&received, &ct, b"aad").unwrap(), b"welcome bob");
+    }
+
+    /// Build `n` member ratchet pairs: the sender holds the
+    /// initiator half for each member, the member holds the
+    /// responder half.
+    fn ratchet_pairs(n: usize) -> (Vec<Ratchet>, Vec<Ratchet>) {
+        let mut senders = Vec::with_capacity(n);
+        let mut receivers = Vec::with_capacity(n);
+        for _ in 0..n {
+            let (sender, receiver) = ratchet_pair();
+            senders.push(sender);
+            receivers.push(receiver);
+        }
+        (senders, receivers)
+    }
+
+    fn member_names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("member-{i:02}")).collect()
+    }
+
+    /// Distribute the session key to all members and check every
+    /// member receives the session key and can decrypt a group
+    /// message with it. Returns the received keys, one per member.
+    fn distribute_to_all_and_check(
+        group: &GroupSession,
+        senders: &mut [Ratchet],
+        receivers: &mut [Ratchet],
+    ) -> Vec<[u8; 32]> {
+        let distributed = group.distribute_key_to_all(senders, b"group key").unwrap();
+        assert_eq!(distributed.len(), receivers.len());
+        let mut keys = Vec::with_capacity(receivers.len());
+        for (msg, receiver) in distributed.iter().zip(receivers.iter_mut()) {
+            let key = GroupSession::receive_distributed_key(msg, receiver, b"group key").unwrap();
+            assert_eq!(key, group.group_key);
+            keys.push(key);
+        }
+        let ct = group.encrypt_message(b"hello everyone", b"aad").unwrap();
+        for key in &keys {
+            assert_eq!(decrypt(key, &ct, b"aad").unwrap(), b"hello everyone");
+        }
+        keys
+    }
+
+    #[test]
+    fn ten_member_group_distribute_send_receive_and_removal() {
+        let members = member_names(10);
+        let mut group = GroupSession::new(Uuid::now_v7(), members.clone());
+        assert_eq!(group.member_count(), 10);
+        let (mut senders, mut receivers) = ratchet_pairs(10);
+        let keys = distribute_to_all_and_check(&group, &mut senders, &mut receivers);
+        assert_eq!(keys.len(), 10);
+        // Remove one member: the key rotates, the remaining
+        // members get the new key, and the removed member's old
+        // key cannot decrypt messages sent after the rotation.
+        let removed_key = keys[4];
+        group.remove_member("member-04");
+        assert_eq!(group.member_count(), 9);
+        assert!(!group.members.contains(&"member-04".to_string()));
+        senders.remove(4);
+        receivers.remove(4);
+        let new_keys = distribute_to_all_and_check(&group, &mut senders, &mut receivers);
+        assert_eq!(new_keys.len(), 9);
+        assert!(new_keys.iter().all(|k| *k != removed_key));
+        let after = group.encrypt_message(b"after removal", b"aad").unwrap();
+        assert!(decrypt(&removed_key, &after, b"aad").is_err());
+        assert_eq!(
+            group.decrypt_message(&after, b"aad").unwrap(),
+            b"after removal"
+        );
+    }
+
+    #[test]
+    fn fifty_member_group_key_distribution_stress() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let members = member_names(50);
+        let mut group = GroupSession::new(Uuid::now_v7(), members);
+        assert_eq!(group.member_count(), 50);
+        let (mut senders, mut receivers) = ratchet_pairs(50);
+        let keys = distribute_to_all_and_check(&group, &mut senders, &mut receivers);
+        assert_eq!(keys.len(), 50);
+        // Remove one member and rekey: the other 49 get the new
+        // key and the removed member is locked out of new traffic.
+        let removed_key = keys[25];
+        group.remove_member("member-25");
+        assert_eq!(group.member_count(), 49);
+        senders.remove(25);
+        receivers.remove(25);
+        let new_keys = distribute_to_all_and_check(&group, &mut senders, &mut receivers);
+        assert_eq!(new_keys.len(), 49);
+        let after = group.encrypt_message(b"after removal", b"aad").unwrap();
+        assert!(decrypt(&removed_key, &after, b"aad").is_err());
+        let elapsed = started.elapsed();
+        eprintln!(
+            "50-member group: key distribution to 50 members, group message, \
+             removal + rekey to 49 members took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "50-member group work took {elapsed:?}, over the 30s budget"
+        );
     }
 }
