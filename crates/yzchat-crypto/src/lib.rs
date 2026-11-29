@@ -1,78 +1,66 @@
-//! yzchat-crypto: Hybrid Post-Quantum + Classical Cryptography
+//! Quantum-resistant cryptography for yzchat.
 //!
-//! Implements NIST-standardized hybrid key exchange (ML-KEM-768 + X25519)
-//! and hybrid signatures (ML-DSA-65 + Ed25519) for quantum-resistant E2EE.
+//! Design (v1):
+//! - Hybrid KEM: ML-KEM-768 (FIPS 203, via `pqcrypto-kyber` `kyber768`)
+//!   combined with X25519. A shared secret is `BLAKE3(mlkem_ss || x25519_ss)`.
+//! - Hybrid signatures: ML-DSA-65 (FIPS 204, via `pqcrypto-dilithium`
+//!   `dilithium3`) combined with Ed25519. Both signatures must verify.
+//! - AEAD: ChaCha20-Poly1305, with keys derived by HKDF-SHA-256.
+//! - Hashing / fingerprints: BLAKE3.
+//! - Identity persistence: an identity serialises to bytes
+//!   ([`Identity::to_bytes`]) and restores from them
+//!   ([`Identity::from_bytes`]); [`persist::IdentityStore`] keeps those
+//!   bytes encrypted at rest, preferring the OS keychain and falling back
+//!   to a passphrase-derived key.
+//! - Double Ratchet: a Signal-style X25519 DH ratchet + symmetric ratchet
+//!   over ChaCha20-Poly1305, with encrypted headers, a bounded
+//!   skipped-message store for out-of-order delivery, and
+//!   [`ratchet::MultiDeviceRatchet`] for one session per peer device.
+//!   This is a real, tested construction, but it is NOT an audited Signal
+//!   implementation.
+//! - Noise IK: a 2-message handshake following the IK DH pattern
+//!   (`-> e, es, s, ss` / `<- e, ee, se, s, ss`), with the hybrid KEM
+//!   shared secret mixed into the initial chaining key (see `noise.rs`).
+//!   It is NOT a certified `NoiseSocket` implementation and has not been
+//!   audited.
+//!
+//! No crypto in this crate is faked: where an operation cannot be done,
+//! the function returns an error, it never returns a constant or a hash
+//! of nothing and pretends it is a key.
 
-#![forbid(unsafe_code)]
-#![allow(missing_docs)]
-
-pub mod error;
-pub mod hybrid_kem;
-pub mod hybrid_sign;
+pub mod aead;
+pub mod hash;
+pub mod identity;
+pub mod kem;
 pub mod noise;
+pub mod persist;
 pub mod ratchet;
-pub mod types;
+pub mod sig;
 
-pub use error::{CryptoError, Result};
-pub use hybrid_kem::{
-    HybridKem, HybridKemCiphertext, HybridKemKeypair, HybridKemPublicKey,
-    HybridKemSecretKey, HybridKemSharedSecret,
-};
-pub use hybrid_sign::{HybridSign, HybridSignKeypair, HybridSignature, HybridVerifyKey};
-pub use noise::{NoiseHandshakeState, NoiseSession, NoiseTransport};
-pub use ratchet::{DoubleRatchet, RatchetState};
-pub use types::*;
+pub use aead::{decrypt, derive_key, encrypt, AeadError};
+pub use hash::{blake3_hex, fingerprint_hex, safety_number};
+pub use identity::{Identity, PublicIdentity};
+pub use kem::{HybridKemKeypair, HybridKemPublicKey};
+pub use persist::IdentityStore;
+pub use ratchet::{MultiDeviceRatchet, Ratchet, RatchetMessage};
+pub use sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 
-/// Protocol version for crypto negotiation
-pub const PROTOCOL_VERSION: u8 = 1;
-
-/// Domain separation tags
-pub mod domain {
-    pub const KEY_EXCHANGE: &[u8] = b"yzchat/key-exchange/v1";
-    pub const MESSAGE_ENCRYPTION: &[u8] = b"yzchat/message-encryption/v1";
-    pub const FILE_ENCRYPTION: &[u8] = b"yzchat/file-encryption/v1";
-    pub const CALL_SIGNALING: &[u8] = b"yzchat/call-signaling/v1";
-    pub const IDENTITY_BINDING: &[u8] = b"yzchat/identity-binding/v1";
-    pub const GROUP_HANDSHAKE: &[u8] = b"yzchat/group-handshake/v1";
+/// Errors returned by this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    /// A supplied key, ciphertext or signature had the wrong length/format.
+    #[error("invalid key or ciphertext: {0}")]
+    InvalidInput(String),
+    /// Decryption or signature verification failed.
+    #[error("verification failed: {0}")]
+    VerificationFailed(String),
+    /// The requested operation is not supported by this implementation.
+    #[error("unsupported operation: {0}")]
+    UnsupportedOperation(String),
+    /// An underlying crypto library reported an error.
+    #[error("crypto error: {0}")]
+    Other(String),
 }
 
-/// Key sizes
-pub mod sizes {
-    pub const X25519_PUBLIC: usize = 32;
-    pub const X25519_PRIVATE: usize = 32;
-    pub const X25519_SHARED: usize = 32;
-    pub const ED25519_PUBLIC: usize = 32;
-    pub const ED25519_PRIVATE: usize = 64;
-    pub const ED25519_SIGNATURE: usize = 64;
-    pub const KYBER768_PUBLIC: usize = 1184;
-    pub const KYBER768_PRIVATE: usize = 2400;
-    pub const KYBER768_CIPHERTEXT: usize = 1088;
-    pub const KYBER768_SHARED: usize = 32;
-    pub const DILITHIUM3_PUBLIC: usize = 1952;
-    pub const DILITHIUM3_PRIVATE: usize = 4000;
-    pub const DILITHIUM3_SIGNATURE: usize = 3309;
-    pub const HYBRID_KEM_PUBLIC: usize = KYBER768_PUBLIC + X25519_PUBLIC;
-    pub const HYBRID_KEM_PRIVATE: usize = KYBER768_PRIVATE + X25519_PRIVATE;
-    pub const HYBRID_KEM_CIPHERTEXT: usize = KYBER768_CIPHERTEXT + X25519_PUBLIC;
-    pub const HYBRID_SIGN_PUBLIC: usize = DILITHIUM3_PUBLIC + ED25519_PUBLIC;
-    pub const HYBRID_SIGN_PRIVATE: usize = DILITHIUM3_PRIVATE + ED25519_PRIVATE;
-    pub const HYBRID_SIGNATURE: usize = DILITHIUM3_SIGNATURE + ED25519_SIGNATURE;
-    pub const CHACHA20POLY1305_KEY: usize = 32;
-    pub const CHACHA20POLY1305_NONCE: usize = 12;
-    pub const CHACHA20POLY1305_TAG: usize = 16;
-    pub const AES256GCM_KEY: usize = 32;
-    pub const AES256GCM_NONCE: usize = 12;
-    pub const AES256GCM_TAG: usize = 16;
-}
-
-/// Generate secure random bytes using the OS RNG.
-pub fn random_bytes(buf: &mut [u8]) {
-    use rand::RngCore;
-    rand::rngs::OsRng.fill_bytes(buf);
-}
-
-/// Constant-time equality check.
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use subtle::ConstantTimeEq;
-    a.ct_eq(b).into()
-}
+/// Result type for crypto operations.
+pub type Result<T> = std::result::Result<T, CryptoError>;

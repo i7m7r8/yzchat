@@ -1,134 +1,67 @@
-//! Media engine for yzchat: audio/video calls and screenshare
+//! Media and calling for yzchat.
 //!
-//! Opus audio, AV1/rav1e video, and end-to-end encrypted media frames.
-//! Transport is provided by yzchat-p2p (Iroh QUIC streams).
+//! - Audio: Opus, 48 kHz, via the `opus` crate (`audio.rs`); device
+//!   input/output via `cpal` (`AudioDevice`).
+//! - Video: up to 4K (3840x2160) at up to 60 fps — the *configuration*
+//!   supports it; whether a given device can capture/encode 4K
+//!   depends on its camera and hardware encoder, and is not claimed
+//!   otherwise. See `video.rs`.
+//! - Calls: WebRTC via the `webrtc` crate (0.21, `PeerConnectionBuilder`
+//!   API), with signalling carried over the P2P messaging layer —
+//!   there is no call server. See `webrtc.rs`.
+//! - Capture: real backends behind the `VideoCapture` /
+//!   `ScreenCapture` traits — `NokhwaCamera` (nokhwa) for cameras
+//!   and `XcapScreen` (xcap) for screens. When no device exists
+//!   they return `CaptureError::Unavailable` with the underlying
+//!   error text. See `capture.rs`.
+//!
+//! Call state machine: Idle -> Ringing -> Connecting -> Connected ->
+//! Ended, with mute / camera / screen-share toggles at any point
+//! after Ringing.
 
-use anyhow::Context;
-use serde::{Deserialize, Serialize};
-use tracing::{debug, info};
+pub mod audio;
+pub mod call;
+pub mod capture;
+pub mod video;
+pub mod webrtc;
 
-/// A single Opus-encoded audio frame.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AudioFrame {
-    pub sequence: u64,
-    pub timestamp: u64,
-    pub payload: Vec<u8>,
-    pub sample_rate: u32,
-    pub channels: u16,
+/// Re-exported so callers can hold a peer connection in shared state.
+pub use ::webrtc::peer_connection::PeerConnection;
+pub use audio::{
+    list_input_devices, list_output_devices, AudioDevice, OpusAudio, AUDIO_FRAME_MILLIS,
+    OPUS_SAMPLE_RATE,
+};
+pub use call::{CallDirection, CallId, CallSession, CallState, MediaKind};
+pub use capture::{
+    create_camera, create_screen_capture, list_cameras, list_screens, CaptureError, NokhwaCamera,
+    ScreenCapture, VideoCapture, XcapScreen,
+};
+pub use video::{TestPatternSource, VideoConfig, VideoFrame, VideoQuality};
+pub use webrtc::{
+    add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
+    create_peer_connection_with_sink, handle_answer, handle_ice_candidate, set_remote_offer,
+    CallEventHandler, CallSignaling, RemoteTrackSink, SdpOffer,
+};
+
+/// Errors returned by this crate.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaError {
+    /// The underlying media library reported an error.
+    #[error("media error: {0}")]
+    Media(String),
+    /// WebRTC reported an error.
+    #[error("webrtc error: {0}")]
+    WebRtc(String),
+    /// Capture is unavailable on this machine / in this build.
+    #[error("capture unavailable: {0}")]
+    CaptureUnavailable(String),
+    /// No audio device is available, or it could not be opened.
+    #[error("audio unavailable: {0}")]
+    AudioUnavailable(String),
+    /// An invalid call transition or argument.
+    #[error("invalid call: {0}")]
+    Invalid(String),
 }
 
-/// A single video frame (AV1 encoded via rav1e).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VideoFrame {
-    pub sequence: u64,
-    pub timestamp: u64,
-    pub payload: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub keyframe: bool,
-}
-
-/// A screenshare frame (video with a region hint).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ScreenShareFrame {
-    pub frame: VideoFrame,
-    pub region: Option<(u32, u32, u32, u32)>, // x, y, w, h
-}
-
-/// Opus audio encoder/decoder pair for a call.
-pub struct AudioCodec {
-    encoder: opus::Encoder,
-    decoder: opus::Decoder,
-    channels: usize,
-}
-
-impl AudioCodec {
-    /// Create a stereo Opus encoder/decoder at 48 kHz.
-    pub fn new(sample_rate: u32, channels_count: u16) -> anyhow::Result<Self> {
-        let channels_count = channels_count as usize;
-        let opus_channels = if channels_count == 1 {
-            opus::Channels::Mono
-        } else {
-            opus::Channels::Stereo
-        };
-        let encoder = opus::Encoder::new(sample_rate, opus_channels, opus::Application::Audio)
-            .context("opus encoder creation failed")?;
-        let decoder =
-            opus::Decoder::new(sample_rate, opus_channels)
-                .context("opus decoder creation failed")?;
-        info!(sample_rate, channels = channels_count, "audio codec initialized");
-        Ok(Self { encoder, decoder, channels: channels_count })
-    }
-
-    /// Encode PCM16 samples into an Opus frame.
-    pub fn encode(&mut self, samples: &[i16]) -> anyhow::Result<Vec<u8>> {
-        let max_size = 4000;
-        let mut out = vec![0u8; max_size];
-        let len = self
-            .encoder
-            .encode(samples, &mut out)
-            .context("opus encode failed")?;
-        out.truncate(len);
-        debug!(bytes = len, "audio frame encoded");
-        Ok(out)
-    }
-
-    /// Decode an Opus frame into PCM16 samples.
-    pub fn decode(&mut self, payload: &[u8]) -> anyhow::Result<Vec<i16>> {
-        let max_frames = 960; // 20ms @48k
-        let mut out = vec![0i16; max_frames * self.channels];
-        let len = self
-            .decoder
-            .decode(payload, &mut out, false)
-            .context("opus decode failed")?;
-        out.truncate(len * self.channels);
-        Ok(out)
-    }
-}
-
-/// Rav1e AV1 video encoder configuration.
-pub struct VideoEncoder {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl VideoEncoder {
-    pub fn new(width: u32, height: u32) -> Self {
-        info!(width, height, "video encoder initialized");
-        Self { width, height }
-    }
-}
-
-/// Media manager: owns audio/video codecs for an active call.
-pub struct MediaManager {
-    audio: Option<AudioCodec>,
-    video: Option<VideoEncoder>,
-}
-
-impl MediaManager {
-    pub fn new() -> Self {
-        Self {
-            audio: None,
-            video: None,
-        }
-    }
-
-    pub fn init_audio(&mut self, sample_rate: u32, channels: u16) -> anyhow::Result<()> {
-        self.audio = Some(AudioCodec::new(sample_rate, channels)?);
-        Ok(())
-    }
-
-    pub fn init_video(&mut self, width: u32, height: u32) {
-        self.video = Some(VideoEncoder::new(width, height));
-    }
-
-    pub fn audio(&mut self) -> Option<&mut AudioCodec> {
-        self.audio.as_mut()
-    }
-}
-
-impl Default for MediaManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// Result type for this crate.
+pub type Result<T> = std::result::Result<T, MediaError>;
