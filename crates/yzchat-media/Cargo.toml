@@ -19,6 +19,19 @@ uuid = { workspace = true }
 nokhwa = { version = "0.10", features = ["input-native", "camera-sync-impl"] }
 xcap = "0.9"
 cpal = "0.18"
+# RTP packet payloads (`pipeline.rs`).
+bytes = "1"
+# PNG encoding for the local camera preview (`MediaPipeline::local_preview_png`).
+png = "0.18"
+
+# Android-only backends: AAudio (`android_audio.rs`, via `ndk`) and
+# the native Camera2 NDK API (`android_camera.rs`, via `ndk-sys`).
+# `ndk` 0.9 itself depends on `ndk-sys` 0.6, so the versions agree.
+# The `audio` feature gates `ndk::audio` (AAudio); without it the
+# module is compiled out and `android_audio.rs` cannot build.
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", features = ["audio"] }
+ndk-sys = "0.6"
 
 [lints]
 workspace = true
