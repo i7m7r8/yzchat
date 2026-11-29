@@ -131,6 +131,22 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-34"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          # The Slint Android backend's build script finds android.jar
+          # via android-build, which reads ANDROID_HOME /
+          # ANDROID_SDK_ROOT and then platforms/<version>/android.jar
+          # (or ANDROID_JAR directly). A previous run failed there
+          # with "No Android platforms found" even though the
+          # platform was installed, so pin every path explicitly and
+          # fail loudly here if the platform jar is really missing.
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-34" >> "$GITHUB_ENV"
+          # The runner also ships a preinstalled NDK 27.3; point
+          # ANDROID_NDK_HOME at the 27.2 install this job uses so the
+          # two NDK variables do not disagree.
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          test -f "$ANDROID_HOME/platforms/android-34/android.jar" || { echo "android-34 platform jar missing after sdkmanager install"; ls "$ANDROID_HOME/platforms" || true; exit 1; }
       - name: Point cc-rs at the NDK toolchain
         run: |
           NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
