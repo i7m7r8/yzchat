@@ -30,12 +30,13 @@ Android entry point as a library:
    declaration — `src/android.rs` gates its Android-only items itself,
    and its host-visible helpers and tests compile on desktop too).
    The library holds the whole app, including the shared entry
-   point `run_app()`; the desktop binary (`src/main.rs`) is only a
-   thin shim calling it, and `android_main` calls it on Android.
-   The binary and the library must stay separate files: sharing
-   one file between the `[[bin]]` and the cdylib `[lib]` broke
-   cargo-apk2's packaging step (run #119: "Bin is not compatible
-   with Cdylib").
+   point `run_app()`; the desktop binary
+   (`crates/yzchat-desktop/src/main.rs`) is only a thin shim
+   calling it, and `android_main` calls it on Android. The binary
+   lives in its own package on purpose: `cargo apk2 build` iterates
+   every artifact in the app package and resolves each one as a
+   cdylib, so a `[[bin]]` in this package panics with "Bin is not
+   compatible with Cdylib" (runs #119 and #125).
 2. `crates/yzchat-app/Cargo.toml`: the cdylib library target
    cargo-apk2 requires:
 
@@ -46,9 +47,9 @@ Android entry point as a library:
    crate-type = ["cdylib", "rlib"]
    ```
 
-   The `rlib` is there only so the desktop binary can link the
-   library as an ordinary Rust crate; cargo-apk2 still packages
-   the cdylib, and the rlib is never shipped.
+   The `rlib` is there only so the separate `yzchat-desktop`
+   binary crate can link the library as an ordinary Rust crate;
+   cargo-apk2 still packages the cdylib, and the rlib is never shipped.
 
    The library name must stay `yzchat`: the manifest's
    `android.app.lib_name` metadata (`"yzchat"`) makes NativeActivity
@@ -139,7 +140,7 @@ camera or microphone, and calls check the runtime grants first.
 - **Stickers/GIFs in the UI.** The files are in the APK's `assets/`,
   and the app reads them on Android through the NDK `AssetManager`
   (`android::read_asset` / `list_asset_dir`, via `asset_bytes` /
-  `asset_names` in `main.rs`), so the sticker/GIF pickers list the
+  `asset_names` in `lib.rs`), so the sticker/GIF pickers list the
   8 stickers + 2 GIFs on a device; on desktop the same helpers read
   from the crate directory. The Android path itself is only proven
   by a real APK build / device run.
@@ -154,7 +155,7 @@ camera or microphone, and calls check the runtime grants first.
   Android picker is proven only by running the APK on a device; it
   has not been exercised here.
 - **Passphrase entry.** On Android there is no terminal, so the
-  stdin passphrase prompt in `main.rs` never fires. Instead the
+  stdin passphrase prompt in `lib.rs` never fires. Instead the
   Settings page has an identity passphrase field (set/change; the
   current passphrase is verified before a change, a wrong one is an
   honest error and nothing is re-keyed), and a locked store shows an
