@@ -19,6 +19,18 @@ const GROUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("groups");
 const SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
 const MEDIA: TableDefinition<&str, &[u8]> = TableDefinition::new("media");
 const REACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("reactions");
+/// The value tables (AEAD-encrypted records) re-encrypted by
+/// [`Store::rekey`]. Index tables hold only plaintext ids, so they
+/// are not in this list.
+const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 7] = [
+    CONTACTS,
+    CONVERSATIONS,
+    MESSAGES,
+    GROUPS,
+    SETTINGS,
+    MEDIA,
+    REACTIONS,
+];
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
 const MSG_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("msg_by_conv");
@@ -69,17 +81,30 @@ fn word_index_keys(message: &MessageRecord) -> Vec<String> {
 /// The AAD for each value is `table_name || ":" || key`, so a value
 /// cannot be moved between tables/keys without detection.
 ///
+/// The key lives behind a `Mutex`: every read/write holds it for
+/// the whole operation, and [`Store::rekey`] holds it for the whole
+/// migration, so a value is never encrypted with a key that a
+/// concurrent rekey has already replaced.
+///
 /// Index tables (`msg_by_conv`, `word_index`, `media_by_conv`) hold
 /// only ids, timestamps and hashes of words — never message text —
 /// so lookups by conversation, word and media do not scan whole tables.
 pub struct Store {
     db: Database,
-    key: [u8; 32],
+    key: std::sync::Mutex<[u8; 32]>,
     #[allow(dead_code)]
     path: PathBuf,
 }
 
 impl Store {
+    /// Lock the store key for the duration of one operation,
+    /// recovering the value if a previous holder panicked.
+    fn lock_key(&self) -> std::sync::MutexGuard<'_, [u8; 32]> {
+        self.key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Open (or create) a store at `path` with an explicit 32-byte key.
     ///
     /// # Errors
@@ -93,7 +118,11 @@ impl Store {
             }
         }
         let db = Database::create(&path)?;
-        let store = Self { db, key, path };
+        let store = Self {
+            db,
+            key: std::sync::Mutex::new(key),
+            path,
+        };
         store.init_tables()?;
         Ok(store)
     }
@@ -132,17 +161,35 @@ impl Store {
         Ok(())
     }
 
+    /// Write one value, encrypted with the current store key. The
+    /// key lock is held for the whole write, so a concurrent
+    /// [`Store::rekey`] cannot swap the key between encryption and
+    /// commit.
     fn put<T: Serialize>(
         &self,
         table: TableDefinition<&str, &[u8]>,
         key: &str,
         value: &T,
     ) -> Result<()> {
+        let guard = self.lock_key();
+        self.put_with_key(table, key, value, &guard)
+    }
+
+    /// [`put`] with the key supplied by the caller (used by
+    /// [`Store::rekey`] and by multi-step writes that must hold one
+    /// key for the whole operation).
+    fn put_with_key<T: Serialize>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        value: &T,
+        store_key: &[u8; 32],
+    ) -> Result<()> {
         let json = serde_json::to_vec(value)?;
         let mut aad = table.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(key.as_bytes());
-        let ciphertext = encrypt(&self.key, &json, &aad)?;
+        let ciphertext = encrypt(store_key, &json, &aad)?;
         let txn = self.db.begin_write()?;
         {
             let mut t = txn.open_table(table)?;
@@ -157,6 +204,17 @@ impl Store {
         table: TableDefinition<&str, &[u8]>,
         key: &str,
     ) -> Result<Option<T>> {
+        let guard = self.lock_key();
+        self.get_with_key(table, key, &guard)
+    }
+
+    /// [`get`] with the key supplied by the caller.
+    fn get_with_key<T: DeserializeOwned>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        store_key: &[u8; 32],
+    ) -> Result<Option<T>> {
         let txn = self.db.begin_read()?;
         let ciphertext = {
             let t = txn.open_table(table)?;
@@ -168,11 +226,37 @@ impl Store {
         let mut aad = table.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(key.as_bytes());
-        let json = decrypt(&self.key, &ciphertext, &aad)?;
+        let json = decrypt(store_key, &ciphertext, &aad)?;
         Ok(Some(serde_json::from_slice(&json)?))
     }
 
     fn list<T: DeserializeOwned>(&self, table: TableDefinition<&str, &[u8]>) -> Result<Vec<T>> {
+        let guard = self.lock_key();
+        self.list_with_key(table, &guard)
+    }
+
+    /// [`list`] with the key supplied by the caller.
+    fn list_with_key<T: DeserializeOwned>(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        store_key: &[u8; 32],
+    ) -> Result<Vec<T>> {
+        let raw = self.list_raw(table, store_key)?;
+        let mut result = Vec::with_capacity(raw.len());
+        for (_, json) in raw {
+            result.push(serde_json::from_slice(&json)?);
+        }
+        Ok(result)
+    }
+
+    /// Every (key, decrypted JSON) pair in a value table, decrypted
+    /// with the given key. Used by [`list_with_key`] and by
+    /// [`Store::rekey`], which needs the plaintext to re-encrypt it.
+    fn list_raw(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        store_key: &[u8; 32],
+    ) -> Result<Vec<(String, Vec<u8>)>> {
         let txn = self.db.begin_read()?;
         let entries: Vec<(String, Vec<u8>)> = {
             let t = txn.open_table(table)?;
@@ -188,10 +272,55 @@ impl Store {
             let mut aad = table.name().as_bytes().to_vec();
             aad.push(b':');
             aad.extend_from_slice(key.as_bytes());
-            let json = decrypt(&self.key, &ciphertext, &aad)?;
-            result.push(serde_json::from_slice(&json)?);
+            let json = decrypt(store_key, &ciphertext, &aad)?;
+            result.push((key, json));
         }
         Ok(result)
+    }
+
+    /// Re-encrypt every stored value under `new_key` (for example
+    /// when the user sets a passphrase on a store that was created
+    /// with a generated key).
+    ///
+    /// All values are decrypted with the old key first — a failure
+    /// there leaves the store untouched — then rewritten in a single
+    /// write transaction, so a failure during the rewrite rolls the
+    /// whole migration back instead of leaving a half-rekeyed
+    /// store. The in-memory key is swapped only after the commit
+    /// succeeds. Index tables hold only plaintext ids, so they need
+    /// no re-encryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any value cannot be decrypted with the
+    /// current key or the rewrite fails.
+    pub fn rekey(&self, new_key: [u8; 32]) -> Result<()> {
+        let mut guard = self.lock_key();
+        let old_key = *guard;
+        if old_key == new_key {
+            return Ok(());
+        }
+        let mut plaintext = Vec::with_capacity(VALUE_TABLES.len());
+        for table in VALUE_TABLES {
+            let entries = self.list_raw(table, &old_key)?;
+            plaintext.push((table, entries));
+        }
+        let txn = self.db.begin_write()?;
+        {
+            for (table, entries) in &plaintext {
+                let mut t = txn.open_table(*table)?;
+                for (key, json) in entries {
+                    let mut aad = table.name().as_bytes().to_vec();
+                    aad.push(b':');
+                    aad.extend_from_slice(key.as_bytes());
+                    let ciphertext = encrypt(&new_key, json, &aad)?;
+                    t.insert(key.as_str(), ciphertext.as_slice())?;
+                }
+            }
+        }
+        txn.commit()?;
+        *guard = new_key;
+        Ok(())
     }
 
     /// All values stored under keys starting with `prefix` in an
@@ -334,12 +463,17 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn put_message(&self, message: &MessageRecord) -> Result<()> {
-        let old = self.get_message(&message.id)?;
+        // Hold the key for the whole read-encrypt-write: the old
+        // message is looked up with the same key the new ciphertext
+        // is written with, so a concurrent `rekey` cannot slip
+        // between the two.
+        let guard = self.lock_key();
+        let old = self.get_with_key::<MessageRecord>(MESSAGES, &message.id, &guard)?;
         let json = serde_json::to_vec(message)?;
         let mut aad = MESSAGES.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(message.id.as_bytes());
-        let ciphertext = encrypt(&self.key, &json, &aad)?;
+        let ciphertext = encrypt(&guard, &json, &aad)?;
         let txn = self.db.begin_write()?;
         {
             if let Some(old) = &old {
@@ -658,14 +792,21 @@ mod tests {
     use super::*;
     use crate::records::ContactRecord;
 
-    fn temp_path(name: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "yzchat-store-test-{name}-{}.redb",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&p);
-        p
+    /// A fresh, unique directory for one test's database file, plus
+    /// the path of the file inside it.
+    ///
+    /// Unique per test — never a fixed or process-id-only path in the
+    /// shared temp dir. redb takes an exclusive byte-range lock on
+    /// the database file (on Windows, `LockFile` over the whole
+    /// file), so two tests must never share a path, and a stale file
+    /// from an earlier run must never be reused. The directory is
+    /// removed when the guard drops; declare the guard before the
+    /// `Store`, so the store — which releases the lock on drop — is
+    /// dropped first.
+    fn temp_db(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir for store test");
+        let path = dir.path().join(format!("{name}.redb"));
+        (dir, path)
     }
 
     fn message(id: &str, conv: &str, body: &str, sent_millis: u64) -> MessageRecord {
@@ -684,7 +825,7 @@ mod tests {
 
     #[test]
     fn contacts_round_trip_and_encryption_at_rest() {
-        let path = temp_path("contacts");
+        let (_dir, path) = temp_db("contacts");
         let store = Store::open(&path, [42u8; 32]).unwrap();
         let contact = ContactRecord {
             peer_id: "peer-1".into(),
@@ -697,14 +838,73 @@ mod tests {
         assert_eq!(store.get_contact("peer-1").unwrap(), Some(contact));
         assert!(store.get_contact("nobody").unwrap().is_none());
         // The file on disk must not contain the plaintext name.
+        // Close the store first: redb holds an exclusive byte-range
+        // lock on the database file, and on Windows reading the
+        // locked region through another handle fails with
+        // ERROR_LOCK_VIOLATION (33). On Unix the lock is advisory,
+        // which is why this only failed on Windows.
+        drop(store);
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(5).any(|w| w == b"Alice"));
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rekey_moves_all_records_to_the_new_key() {
+        let (_dir, path) = temp_db("rekey");
+        let store = Store::open(&path, [11u8; 32]).unwrap();
+        let contact = ContactRecord {
+            peer_id: "peer-1".into(),
+            display_name: "Alice".into(),
+            safety_number: None,
+            verified: false,
+            created_millis: 1,
+        };
+        store.put_contact(&contact).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "secret body", 100))
+            .unwrap();
+        store.put_settings(&SettingsRecord::default()).unwrap();
+        // Re-key to a different key: every record must survive, and
+        // the old key must no longer open the store.
+        store.rekey([22u8; 32]).unwrap();
+        assert_eq!(store.get_contact("peer-1").unwrap(), Some(contact));
+        assert_eq!(
+            store.get_message("m1").unwrap().unwrap().body,
+            "secret body"
+        );
+        // Writes after the rekey use the new key too.
+        store
+            .put_message(&message("m2", "conv-a", "after rekey", 200))
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(&path, [22u8; 32]).unwrap();
+        assert_eq!(
+            reopened.get_message("m2").unwrap().unwrap().body,
+            "after rekey"
+        );
+        assert_eq!(
+            reopened.get_message("m1").unwrap().unwrap().body,
+            "secret body"
+        );
+        drop(reopened);
+        let wrong_key = Store::open(&path, [11u8; 32]).unwrap();
+        assert!(wrong_key.get_message("m1").is_err());
+    }
+
+    #[test]
+    fn rekey_to_the_same_key_is_a_noop() {
+        let (_dir, path) = temp_db("rekey-noop");
+        let store = Store::open(&path, [11u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "unchanged", 100))
+            .unwrap();
+        store.rekey([11u8; 32]).unwrap();
+        assert_eq!(store.get_message("m1").unwrap().unwrap().body, "unchanged");
     }
 
     #[test]
     fn list_messages_for_uses_conversation_index() {
-        let path = temp_path("conv-index");
+        let (_dir, path) = temp_db("conv-index");
         let store = Store::open(&path, [1u8; 32]).unwrap();
         store
             .put_message(&message("m1", "conv-a", "first", 300))
@@ -722,12 +922,11 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m3", "m4", "m1"]);
         assert_eq!(store.list_messages_for("conv-empty").unwrap().len(), 0);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn search_messages_uses_word_index() {
-        let path = temp_path("word-index");
+        let (_dir, path) = temp_db("word-index");
         let store = Store::open(&path, [2u8; 32]).unwrap();
         store
             .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
@@ -755,12 +954,11 @@ mod tests {
         store.put_message(&updated).unwrap();
         assert_eq!(store.search_messages("hello world").unwrap().len(), 0);
         assert_eq!(store.search_messages("different").unwrap().len(), 1);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn search_messages_paged_is_substring_case_insensitive() {
-        let path = temp_path("search-paged");
+        let (_dir, path) = temp_db("search-paged");
         let store = Store::open(&path, [5u8; 32]).unwrap();
         store
             .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
@@ -794,12 +992,11 @@ mod tests {
             store.search_messages_paged("missing", 0, 10).unwrap().len(),
             0
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn list_messages_for_paged_pages_by_send_time() {
-        let path = temp_path("conv-paged");
+        let (_dir, path) = temp_db("conv-paged");
         let store = Store::open(&path, [6u8; 32]).unwrap();
         for (id, sent) in [("m1", 300u64), ("m2", 100), ("m3", 200), ("m4", 400)] {
             store
@@ -834,12 +1031,11 @@ mod tests {
                 .len(),
             0
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn update_message_status_receipt_transitions() {
-        let path = temp_path("receipt-status");
+        let (_dir, path) = temp_db("receipt-status");
         let store = Store::open(&path, [7u8; 32]).unwrap();
         store
             .put_message(&message("m1", "conv-a", "hello", 1))
@@ -856,12 +1052,11 @@ mod tests {
         assert!(!store.update_message_status("nope", "read").unwrap());
         assert!(!store.update_message_status("m1", "smoke-signal").unwrap());
         assert_eq!(store.get_message("m1").unwrap().unwrap().status, "read");
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn list_media_for_uses_media_index() {
-        let path = temp_path("media-index");
+        let (_dir, path) = temp_db("media-index");
         let store = Store::open(&path, [3u8; 32]).unwrap();
         let media = MediaRecord {
             id: "media-1".into(),
@@ -883,12 +1078,11 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "media-1");
         assert_eq!(store.list_media_for("conv-b").unwrap().len(), 0);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn reactions_round_trip() {
-        let path = temp_path("reactions");
+        let (_dir, path) = temp_db("reactions");
         let store = Store::open(&path, [4u8; 32]).unwrap();
         let r1 = ReactionRecord {
             message_id: "m1".into(),
@@ -921,6 +1115,5 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].peer_id, "peer-b");
         assert_eq!(store.get_reactions_for("nope").unwrap().len(), 0);
-        let _ = std::fs::remove_file(&path);
     }
 }
