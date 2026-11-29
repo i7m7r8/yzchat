@@ -90,17 +90,27 @@ assets = "assets"
 apk_name = "yzchat"
 # The Slint Android renderer is Skia, which is C++: the `cc` crate
 # links `c++_shared` by default on Android (cc 1.12,
-# `get_cpp_link_stdlib`), so libyzchat.so needs libc++_shared.so at
-# runtime. libc++ is NOT a system library — the NDK's copy is not the
-# OS copy, and it must ship inside the APK. Run #132's APK had no
-# libc++_shared.so, so on the user's Android 16 device the loader
-# fell back to the platform copy, which lacks
-# `std::__ndk1::__hash_memory`, and the app died at load with
-# `UnsatisfiedLinkError: dlopen failed: cannot locate symbol
-# "_ZNSt6__ndk113__hash_memoryEPKvm"`. cargo-apk2 copies
+# `get_cpp_link_stdlib`), so libyzchat.so may need libc++_shared.so
+# at runtime. libc++ is NOT a system library — the NDK's copy is not
+# the OS copy, and it must ship inside the APK. cargo-apk2 copies
 # `runtime_libs/<android-abi>/*.so` into `lib/<abi>/` of the APK;
 # CI stages the exact NDK 27.2 copy the library was linked against
 # into this folder before the packaging step (see ci.yml).
+#
+# The staged copy is NOT the launch-crash fix, and must never be
+# checked for the missing symbol: run #132's APK crashed at load
+# with `UnsatisfiedLinkError: dlopen failed: cannot locate symbol
+# "_ZNSt6__ndk113__hash_memoryEPKvm"`, and run #136 proved NDK 27.2's
+# libc++_shared.so does not export that symbol at all — the prebuilt
+# Skia binary (skia-bindings 0.157.0 `binary-cache`) was compiled
+# with AOSP clang 21 against 2026-era libc++ headers, in which
+# `std::hash` calls the external `std::__ndk1::__hash_memory`, while
+# NDK 27.2's libc++ (LLVM 18) has no such symbol (it left libc++
+# years before LLVM 17 and only came back in LLVM 21/AOSP). The fix
+# is in Rust: `src/libcxx_hash_memory.rs` defines the symbol itself
+# (CityHash64, the algorithm libc++'s `__hash_memory` computes) and
+# exports it from `libyzchat.so` on Android. CI proves it with
+# `llvm-nm -D` on the built library and again on the APK's copy.
 runtime_libs = "android/runtime-libs"
 
 [package.metadata.android.sdk]
