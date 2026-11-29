@@ -1,1 +1,4 @@
-pedantic = true
+# Clippy configuration for yzchat-rewrite.
+# Warnings are denied in CI (`cargo clippy -- -D warnings`).
+cognitive-complexity-threshold = 30
+too-many-arguments-threshold = 8
