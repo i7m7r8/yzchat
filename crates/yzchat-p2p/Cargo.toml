@@ -1,15 +1,23 @@
 [package]
 name = "yzchat-p2p"
-version = "0.1.0"
-edition = "2021"
-description = "P2P networking layer for yzchat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Peer-to-peer transport for yzchat: iroh QUIC, direct connections, local discovery, optional user-run relay"
 
 [dependencies]
-anyhow = { workspace = true }
+yzchat-crypto = { path = "../yzchat-crypto" }
+thiserror = { workspace = true }
 serde = { workspace = true }
-dashmap = { workspace = true }
-rand = { workspace = true }
+tokio = { workspace = true }
+iroh = "1.5"
+mdns-sd = "0.22"
+url = "2"
+futures = "0.3"
 
-[features]
-default = ["std"]
-std = []
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

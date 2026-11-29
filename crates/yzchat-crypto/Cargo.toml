@@ -1,32 +1,31 @@
 [package]
 name = "yzchat-crypto"
-version = "0.1.0"
-edition = "2021"
-description = "Quantum-resistant hybrid cryptography for yzchat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Quantum-resistant cryptography for yzchat: hybrid ML-KEM-768 + X25519, hybrid ML-DSA-65 + Ed25519, Double Ratchet, Noise IK"
 
 [dependencies]
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-hex = { workspace = true }
-uuid = { workspace = true }
+rand = { workspace = true }
 zeroize = { workspace = true }
 subtle = { workspace = true }
-rand = { workspace = true }
+blake3 = { workspace = true }
+sha2 = { workspace = true }
+hkdf = { workspace = true }
+chacha20poly1305 = { workspace = true }
 x25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
-chacha20poly1305 = { workspace = true }
-hkdf = { workspace = true }
-sha2 = { workspace = true }
-blake3 = { workspace = true }
 pqcrypto-kyber = { workspace = true }
 pqcrypto-dilithium = { workspace = true }
 pqcrypto-traits = { workspace = true }
+keyring = "4"
+argon2 = "0.6"
 
-# Noise protocol framework
-snow = { version = "0.9" }
+[dev-dependencies]
+rand = { workspace = true }
 
-[features]
-default = ["std"]
-std = []
+[lints]
+workspace = true

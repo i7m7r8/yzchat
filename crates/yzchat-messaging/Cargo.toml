@@ -1,0 +1,22 @@
+[package]
+name = "yzchat-messaging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Messaging for yzchat: message types, groups/channels, receipts, typing, offline queue, over P2P + crypto"
+
+[dependencies]
+yzchat-crypto = { path = "../yzchat-crypto" }
+yzchat-p2p = { path = "../yzchat-p2p" }
+yzchat-store = { path = "../yzchat-store" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }
+rand = { workspace = true }
+x25519-dalek = { workspace = true }
+
+[lints]
+workspace = true
