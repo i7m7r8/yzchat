@@ -67,8 +67,11 @@ export AR_aarch64_linux_android="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linu
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 
 cd crates/yzchat-app
-# Prove the shared library builds (produces libyzchat.so):
-cargo ndk -t aarch64-linux-android build --lib
+# Prove the shared library builds (produces libyzchat.so).
+# `--platform 26` is required, not optional: cpal links AAudio
+# (`-laaudio`), which only exists in the NDK from API 26, while
+# cargo-ndk defaults to platform 21 and the link fails there.
+cargo ndk --platform 26 -t aarch64-linux-android build --lib
 # Package the debug APK (signed with the debug keystore):
 cargo apk2 build --target aarch64-linux-android
 ```
@@ -128,10 +131,12 @@ camera or microphone, and calls check the runtime grants first.
   implements: a fresh random key in `store-key.bin` (0600) in the
   app-private internal data directory. See `src/android.rs`.
 - **Stickers/GIFs in the UI.** The files are in the APK's `assets/`,
-  but the app's `asset_path` reads them from the crate directory on
-  desktop, which does not exist on a device. Until the app layer uses
-  `android::read_asset`, the sticker/GIF pickers will list nothing on
-  Android even though the files ship in the APK.
+  and the app reads them on Android through the NDK `AssetManager`
+  (`android::read_asset` / `list_asset_dir`, via `asset_bytes` /
+  `asset_names` in `main.rs`), so the sticker/GIF pickers list the
+  8 stickers + 2 GIFs on a device; on desktop the same helpers read
+  from the crate directory. The Android path itself is only proven
+  by a real APK build / device run.
 - **File picker.** Attaching files and backup export/import use the
   real system picker via `robius-file-picker`: the document picker
   (`ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`) on Android 8/9,
@@ -143,9 +148,14 @@ camera or microphone, and calls check the runtime grants first.
   Android picker is proven only by running the APK on a device; it
   has not been exercised here.
 - **Passphrase entry.** On Android there is no terminal, so the
-  stdin passphrase prompt in `main.rs` never fires; first run without
-  `YZCHAT_PASSPHRASE` takes the generated-key path above. Setting a
-  passphrase on Android needs a UI field the app does not have yet.
+  stdin passphrase prompt in `main.rs` never fires. Instead the
+  Settings page has an identity passphrase field (set/change; the
+  current passphrase is verified before a change, a wrong one is an
+  honest error and nothing is re-keyed), and a locked store shows an
+  unlock screen in the app. Both feed the same Argon2id-wrapped
+  store key (`key-wrap.bin`) the command-line prompt uses, so the
+  identity, endpoint id and invite never change. The unlock screen
+  itself is only proven by a real APK build / device run.
 - **Camera/mic/screen capture.** The media layer's capture backends
   are platform traits; the Android capture backend is not built yet,
   so calls on Android can signal and connect but cannot capture local
