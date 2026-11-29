@@ -24,7 +24,9 @@ pub mod identity;
 pub mod node;
 pub mod protocol;
 
-pub use discovery::{Discovery, KnownPeerCache, MdnsDiscovery, PeerInfo, MDNS_SERVICE_TYPE};
+pub use discovery::{
+    advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, PeerInfo, MDNS_SERVICE_TYPE,
+};
 pub use identity::{
     fingerprint_of, safety_number_for, safety_number_for_invite, safety_number_from_fingerprints,
     safety_number_from_public_identity, PeerId,

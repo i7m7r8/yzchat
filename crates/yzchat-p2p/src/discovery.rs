@@ -17,13 +17,14 @@
 //! knows about; nothing here is faked.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iroh::{EndpointAddr, EndpointId};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use tracing::{info, warn};
 
 /// mDNS service type advertised and browsed for yzchat nodes.
 pub const MDNS_SERVICE_TYPE: &str = "_yzchat._tcp.local.";
@@ -44,6 +45,98 @@ fn now_millis() -> u64 {
 /// Whether `text` is a 64-hex-character identity fingerprint.
 fn is_valid_fingerprint(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// List this device's non-loopback IPv4 addresses from the OS
+/// interface table (`getifaddrs` on Unix/Android, the adapter list
+/// on Windows — the same mechanism on every platform, Android
+/// included). Returns an empty list when the table cannot be read
+/// or no usable interface exists.
+pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            .filter(|iface| !iface.is_loopback())
+            .filter_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) => Some(v4.ip),
+                if_addrs::IfAddr::V6(_) => None,
+            })
+            .collect(),
+        Err(e) => {
+            warn!("could not list local interfaces: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// Pick the address to advertise in the mDNS service record from a
+/// list of local IPv4 addresses. Private LAN ranges win, in the
+/// order 192.168/16, 10/8, 172.16/12; then any other non-loopback
+/// address (a public address is still dialable from the LAN);
+/// link-local 169.254/16 after that; loopback only when the list
+/// has nothing else. Kept separate from [`local_ipv4_addrs`] so
+/// the choice is unit-testable with a fake interface list.
+#[must_use]
+pub fn pick_advertise_addr(addrs: &[Ipv4Addr]) -> Ipv4Addr {
+    fn score(addr: Ipv4Addr) -> u8 {
+        let o = addr.octets();
+        if o[0] == 192 && o[1] == 168 {
+            0
+        } else if o[0] == 10 {
+            1
+        } else if o[0] == 172 && (16..32).contains(&o[1]) {
+            2
+        } else if addr.is_loopback() {
+            5
+        } else if addr.is_link_local() {
+            4
+        } else {
+            3
+        }
+    }
+    addrs
+        .iter()
+        .min_by_key(|addr| score(**addr))
+        .copied()
+        .unwrap_or(Ipv4Addr::LOCALHOST)
+}
+
+/// The IPv4 address to advertise in the mDNS service record: the
+/// device's real LAN address when one exists, so LAN peers dial a
+/// reachable address instead of loopback. Falls back to 127.0.0.1
+/// only when no LAN address exists, and logs that fallback so a
+/// loopback-only advertisement is visible instead of silently
+/// unreachable.
+pub fn advertise_addr() -> Ipv4Addr {
+    let addr = pick_advertise_addr(&local_ipv4_addrs());
+    if addr.is_loopback() {
+        warn!(
+            "no LAN IPv4 address found; advertising loopback 127.0.0.1 — LAN peers will not be able to dial this node"
+        );
+    } else {
+        info!("advertising LAN address {addr} in mDNS");
+    }
+    addr
+}
+
+/// The UDP port to advertise in the mDNS service record: the port
+/// of the first IPv4 direct address in the node's endpoint address.
+/// A node binds one UDP socket, so every direct address carries the
+/// same port — the first IPv4 one is enough, and it pairs with the
+/// LAN address from [`advertise_addr`] so LAN peers learn a
+/// dialable `LAN_IP:port` instead of `LAN_IP:0`. Returns `0` when
+/// the endpoint has no IPv4 direct address yet (its direct
+/// addresses are populated asynchronously after bind, so this can
+/// happen at startup in relay mode); the caller logs that fallback
+/// instead of inventing a port. Kept separate from [`Node::addr`]
+/// so the choice is unit-testable with a fake endpoint address.
+#[must_use]
+pub fn advertise_port(addr: &EndpointAddr) -> u16 {
+    addr.ip_addrs()
+        .filter(|socket| socket.is_ipv4())
+        .map(SocketAddr::port)
+        .next()
+        .unwrap_or(0)
 }
 
 /// Information about a known peer.
@@ -305,10 +398,12 @@ impl MdnsDiscovery {
     /// Advertise this node on the LAN.
     ///
     /// `endpoint_id` is this node's endpoint id; `port` is the port
-    /// peers should dial (the iroh endpoint's direct UDP port is not
-    /// discoverable here, so callers pass the port their node listens
-    /// on, or `0` when only the id matters). Returns the registered
-    /// service full name. No identity fingerprint is advertised.
+    /// peers should dial — callers pass
+    /// [`advertise_port`](crate::discovery::advertise_port) of their
+    /// node's [`EndpointAddr`](crate::EndpointAddr), or `0` when the
+    /// endpoint has no direct address yet and only the id matters.
+    /// Returns the registered service full name. No identity
+    /// fingerprint is advertised.
     ///
     /// # Errors
     ///
@@ -347,7 +442,7 @@ impl MdnsDiscovery {
             MDNS_SERVICE_TYPE,
             &instance,
             &host,
-            "127.0.0.1",
+            advertise_addr().to_string(),
             port,
             &properties[..],
         )
@@ -500,6 +595,68 @@ mod tests {
             parsed_remote.safety_number_against(&local.fingerprint()),
             Some(local.safety_number_against(&remote.fingerprint()))
         );
+    }
+
+    #[test]
+    fn pick_advertise_addr_prefers_lan_ranges() {
+        // A fake interface list: public, 10/8, 172.16/12,
+        // 192.168/16 and loopback. 192.168/16 wins.
+        let addrs: Vec<Ipv4Addr> = [
+            "8.8.8.8",
+            "10.0.0.5",
+            "172.16.0.9",
+            "192.168.1.2",
+            "127.0.0.1",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        assert_eq!(pick_advertise_addr(&addrs).to_string(), "192.168.1.2");
+        // Without 192.168, 10/8 wins over 172.16/12.
+        let addrs: Vec<Ipv4Addr> = ["172.16.0.9", "10.0.0.5"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pick_advertise_addr(&addrs).to_string(), "10.0.0.5");
+        // A public address is still dialable, so it beats loopback.
+        let addrs: Vec<Ipv4Addr> = ["127.0.0.1", "8.8.8.8"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pick_advertise_addr(&addrs).to_string(), "8.8.8.8");
+    }
+
+    #[test]
+    fn pick_advertise_addr_falls_back_to_loopback() {
+        assert_eq!(pick_advertise_addr(&[]).to_string(), "127.0.0.1");
+        let addrs: Vec<Ipv4Addr> = ["127.0.0.1", "127.0.0.2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pick_advertise_addr(&addrs).to_string(), "127.0.0.1");
+    }
+
+    #[test]
+    fn advertise_port_comes_from_first_ipv4_direct_address() {
+        let id: EndpointId = "00".repeat(32).parse().unwrap();
+        // The first IPv4 direct address wins; the port is the same
+        // bound UDP port on every address, so order does not matter
+        // for the value, only that an IPv4 address is used.
+        let addr = EndpointAddr::from_parts(
+            id,
+            [
+                iroh::TransportAddr::Ip("192.168.1.2:54321".parse().unwrap()),
+                iroh::TransportAddr::Ip("[::1]:9999".parse().unwrap()),
+            ],
+        );
+        assert_eq!(advertise_port(&addr), 54321);
+        // IPv6-only direct addresses carry no IPv4 port to advertise.
+        let addr =
+            EndpointAddr::from_parts(id, [iroh::TransportAddr::Ip("[::1]:9999".parse().unwrap())]);
+        assert_eq!(advertise_port(&addr), 0);
+        // No direct addresses yet (endpoint still binding): 0, never
+        // an invented port — the caller logs the fallback.
+        assert_eq!(advertise_port(&EndpointAddr::new(id)), 0);
     }
 
     #[test]
