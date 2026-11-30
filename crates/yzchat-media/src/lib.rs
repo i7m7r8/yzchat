@@ -25,23 +25,34 @@
 //!   the microphone (Opus encode -> audio RTP track), the remote
 //!   track sink (Opus decode -> speaker), the camera / screen
 //!   capture (local preview) and the remote video payloads into
-//!   one start/stop unit. Video over the VP8 track is the one
-//!   gap: there is no VP8 encoder/decoder in pure Rust in this
-//!   tree (no `libvpx` headers on the build machine, no
-//!   pure-Rust VP8 codec), so camera frames are captured and
-//!   previewed but not yet VP8-encoded onto the track, and remote
-//!   VP8 payloads are received and counted but not decoded.
+//!   one start/stop unit. Video over the VP8 track is real on
+//!   desktop: captured frames are VP8-encoded (`vp8.rs`, pure
+//!   Rust, no system library) and sent on the video track as
+//!   RFC 7741 packets, and remote VP8 payloads are reassembled
+//!   and decoded into frames for the UI. On Android the encoder
+//!   is the `MediaCodec` hardware encoder (`android_vp8.rs`) and
+//!   the decoder is the `MediaCodec` hardware decoder, wired into
+//!   the same pipeline sender / remote-video branch; until a
+//!   device proves otherwise in the capability probe, Android
+//!   video falls back to capture/preview only. No PLI / FIR
+//!   signalling yet: a lost keyframe is recovered by the
+//!   encoder's periodic keyframe (every 5 s on desktop, every
+//!   1 s on Android), not by asking the sender for one.
 //!
 //! Call state machine: Idle -> Ringing -> Connecting -> Connected ->
 //! Ended, with mute / camera / screen-share toggles at any point
 //! after Ringing. A call that stays Ringing or Connecting past
 //! `RING_TIMEOUT_MILLIS` (45 s) must be failed by the app.
 
+pub mod android_vp8;
 pub mod audio;
 pub mod call;
 pub mod capture;
 pub mod pipeline;
 pub mod video;
+pub mod video_send;
+#[cfg(not(target_os = "android"))]
+pub mod vp8;
 pub mod webrtc;
 
 #[cfg(target_os = "android")]
@@ -53,6 +64,12 @@ pub mod android_camera;
 pub use ::webrtc::peer_connection::PeerConnection;
 #[cfg(target_os = "android")]
 pub use android_camera::AndroidCamera;
+#[cfg(target_os = "android")]
+pub use android_vp8::{
+    max_supported_resolution, parse_vp8_keyframe_dimensions, vp8_encoder_supported, DecodedFrame,
+    EncodedFrame, Vp8Decoder, Vp8Encoder, Vp8Error, Vp8FrameAssembler, VP8_CLOCK_RATE,
+    VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+};
 pub use audio::{
     create_mic, create_speaker, list_input_devices, list_output_devices, AudioDevice, AudioInput,
     AudioOutput, MicSource, OpusAudio, SpeakerSink, AUDIO_FRAME_MILLIS, OPUS_SAMPLE_RATE,
@@ -67,6 +84,15 @@ pub use capture::{NokhwaCamera, XcapScreen};
 pub use pipeline::{MediaPipeline, PipelineConfig, ScreenCaptureFactory};
 pub use video::{
     yuv420_to_rgba, TestPatternSource, VideoConfig, VideoFrame, VideoQuality, YuvPlane,
+};
+pub use video_send::{
+    active_video_source, platform_video_caps, resolve_video_tier, tier_for_quality,
+    video_config_for_tier, ResolvedTier, VideoCaps, VideoContent, VideoTier,
+};
+#[cfg(not(target_os = "android"))]
+pub use vp8::{
+    rgba_to_i420, EncodedVp8Frame, Vp8DecodeError, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler,
+    VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
 };
 pub use webrtc::{
     add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
