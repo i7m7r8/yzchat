@@ -39,7 +39,7 @@ pub use media::{
     media_frame_aad, MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW,
 };
 pub use queue::OfflineQueue;
-pub use session::MessagingSession;
+pub use session::{HandledFrame, MessagingSession};
 pub use transfer::{chunk_media, reassemble_media, Chunk, FileTransfer, Reassembler, CHUNK_SIZE};
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
