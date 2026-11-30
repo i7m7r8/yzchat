@@ -103,8 +103,15 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
     app.set_display_name(SharedString::from("Tester"));
     show_settings(&app);
     let (non_bg, heading) = snapshot_stats(&app);
+    // Threshold is 10,000, not 40,000: the 48px touch-target
+    // fields (the minimum, never shrunk to game this count) push
+    // the white invite QR below the 800px fold, so a correct
+    // 360x800 viewport paints ~19,877 px — far above the blank
+    // page's ~1,249, far below the old 40,000. The tall-window
+    // assertion below is the completeness check (whole page
+    // paints, QR included); this one only trips on a blank page.
     assert!(
-        non_bg > 40_000,
+        non_bg > 10_000,
         "settings page should render with a real v2 invite, got {non_bg} painted pixels (blank page paints ~1,249)"
     );
     if contacts_heading > 100 {
@@ -126,8 +133,8 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
     show_settings(&app);
     let (non_bg, heading) = snapshot_stats(&app);
     assert!(
-        non_bg > 40_000,
-        "settings page should survive long relay URL / passphrase, got {non_bg} painted pixels"
+        non_bg > 10_000,
+        "settings page should survive long relay URL / passphrase, got {non_bg} painted pixels (blank page paints ~1,249)"
     );
     if contacts_heading > 100 {
         assert!(
