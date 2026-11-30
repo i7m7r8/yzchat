@@ -569,6 +569,133 @@ mod tests {
     }
 
     #[test]
+    fn vp8_decoder_survives_mid_stream_size_change() {
+        // Screen share (and camera renegotiation) changes the
+        // frame size mid-call: the sender forces a keyframe at
+        // the new size, and the decoder must take it — not keep
+        // decoding at the old size or fail forever. One decoder,
+        // two encoders: 320x240, then a fresh 160x120 encoder
+        // (a new stream, so its first frame is a keyframe).
+        let mut decoder = Vp8Decoder::new();
+        let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
+        let frame = gradient_i420(320, 240, 0);
+        let big = encoder.encode(&frame).unwrap().unwrap();
+        let picture = decoder.decode(&big.data).unwrap().unwrap();
+        assert_eq!((picture.width, picture.height), (320, 240));
+        let mut small_encoder = Vp8Encoder::new(160, 120, 30, 500_000).unwrap();
+        let small = gradient_i420(160, 120, 0);
+        let small_frame = small_encoder.encode(&small).unwrap().unwrap();
+        assert!(small_frame.keyframe);
+        let picture = decoder.decode(&small_frame.data).unwrap();
+        assert!(picture.is_some(), "decoder must take the new-size keyframe");
+        let picture = picture.unwrap();
+        assert_eq!((picture.width, picture.height), (160, 120));
+        // And back to the big size: the decoder follows each
+        // keyframe's size, it is not stuck on the last one.
+        encoder.request_keyframe();
+        let frame = gradient_i420(320, 240, 9);
+        let big2 = encoder.encode(&frame).unwrap().unwrap();
+        assert!(big2.keyframe, "requested keyframe after the size switch");
+        let picture = decoder.decode(&big2.data).unwrap().unwrap();
+        assert_eq!((picture.width, picture.height), (320, 240));
+    }
+
+    #[test]
+    fn vp8_assembler_reassembles_picture_id_frames() {
+        // Production config: the pipeline's VideoTrackSender
+        // enables picture IDs (`enable_picture_id = true`), so
+        // every packet carries a 2- or 3-byte picture-ID
+        // extension after the descriptor. The assembler must
+        // strip it exactly like the no-picture-ID case — the
+        // existing reassemble test only covers the default
+        // payloader (picture IDs off), so a depacketiser slip
+        // here would break every real call while all tests
+        // stayed green.
+        let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
+        let frame = gradient_i420(320, 240, 0);
+        let vp8_frame = encoder.encode(&frame).unwrap().unwrap();
+        let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
+        payloader.enable_picture_id = true;
+        let fragments = payloader
+            .payload(VP8_RTP_MTU, &bytes::Bytes::from(vp8_frame.data.clone()))
+            .unwrap();
+        assert_ne!(fragments, [] as [bytes::Bytes; 0]);
+        let mut assembler = Vp8FrameAssembler::new();
+        for fragment in &fragments {
+            assert!(assembler.feed(fragment).is_none());
+        }
+        let second = gradient_i420(320, 240, 7);
+        let vp8_frame2 = encoder.encode(&second).unwrap().unwrap();
+        let fragments2 = payloader
+            .payload(VP8_RTP_MTU, &bytes::Bytes::from(vp8_frame2.data.clone()))
+            .unwrap();
+        let mut completed = None;
+        for fragment in &fragments2 {
+            if let Some(done) = assembler.feed(fragment) {
+                completed = Some(done);
+                break;
+            }
+        }
+        let done = completed.expect("first frame completes on second frame start (picture-ID on)");
+        assert_eq!(
+            done, vp8_frame.data,
+            "reassembled bytes equal the encoded frame"
+        );
+        let mut decoder = Vp8Decoder::new();
+        assert!(decoder.decode(&done).unwrap().is_some());
+    }
+
+    #[test]
+    fn vp8_assembler_survives_picture_id_wrapping_past_127() {
+        // The picture ID is 7-bit below 128 (2-byte header) and
+        // 15-bit at 128 and above (3-byte header): the
+        // depacketiser must keep stripping the descriptor
+        // correctly across that boundary, or every frame after
+        // the 128th in a call reassembles as garbage.
+        let mut encoder = Vp8Encoder::new(64, 48, 30, 500_000).unwrap();
+        let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
+        payloader.enable_picture_id = true;
+        let mut assembler = Vp8FrameAssembler::new();
+        let mut decoder = Vp8Decoder::new();
+        let mut source = TestPatternSource::new(64, 48);
+        let mut completed_frames = 0;
+        let mut decoded_frames = 0;
+        // One frame of delay (S-bit framing): the frame that
+        // completes while feeding frame `i` is frame `i - 1`.
+        let mut previous: Option<Vec<u8>> = None;
+        for i in 0..140u32 {
+            let frame = source.next_frame();
+            let Some(vp8_frame) = encoder.encode(&frame).unwrap() else {
+                continue;
+            };
+            let fragments = payloader
+                .payload(VP8_RTP_MTU, &bytes::Bytes::from(vp8_frame.data.clone()))
+                .unwrap();
+            for fragment in &fragments {
+                if let Some(done) = assembler.feed(fragment) {
+                    completed_frames += 1;
+                    let expected = previous
+                        .as_ref()
+                        .expect("a frame completes only after a previous frame was fed");
+                    assert_eq!(done, *expected, "frame {i} reassembles whole");
+                    if decoder.decode(&done).unwrap().is_some() {
+                        decoded_frames += 1;
+                    }
+                }
+            }
+            previous = Some(vp8_frame.data);
+        }
+        assert!(
+            completed_frames >= 130,
+            "frames complete across the picture-ID boundary: {completed_frames}"
+        );
+        assert!(
+            decoded_frames >= 130,
+            "frames decode across the picture-ID boundary: {decoded_frames}"
+        );
+    }
+
+    #[test]
     fn vp8_assembler_reassembles_packetized_frames() {
         let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
         let frame = gradient_i420(320, 240, 0);
