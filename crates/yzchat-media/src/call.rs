@@ -41,6 +41,24 @@ pub enum CallState {
     Failed,
 }
 
+impl CallState {
+    /// The exact text the call screen shows for this state.
+    /// One source of truth: the app's `sync_call_ui` and the
+    /// call-status text both use this, so the screen can never
+    /// show a state the state machine does not have.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Ringing => "Ringing",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Ended => "Ended",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
 /// How long a call may stay Ringing (no answer) or Connecting
 /// (ICE never completing) before the app must fail it instead of
 /// showing "Ringing" forever: 45 seconds. The node task polls
