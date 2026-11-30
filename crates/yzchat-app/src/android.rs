@@ -330,6 +330,17 @@ pub fn runtime_permission_granted(app: &slint::android::AndroidApp, permission: 
     permission_granted(&vm, activity_raw, permission)
 }
 
+/// The runtime permissions an audio-only call needs, and whether
+/// they are all granted right now: only the microphone. An audio
+/// call must not demand the camera — a user who granted the mic
+/// but not the camera could otherwise never call at all. (Video
+/// calls use [`call_permissions_granted`], which needs both.)
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn audio_permissions_granted(app: &slint::android::AndroidApp) -> bool {
+    runtime_permission_granted(app, "android.permission.RECORD_AUDIO")
+}
+
 /// The runtime permissions a call needs, and whether they are all
 /// granted right now. The app calls this before starting a call
 /// (or a screen share) and refuses with a clear error when one is
