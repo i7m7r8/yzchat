@@ -16,14 +16,27 @@
 //! - **Discovery is local first.** `Discovery` is a trait: the v1
 //!   implementation is manual peer exchange + a local known-peer cache,
 //!   plus mDNS discovery on the LAN via `MdnsDiscovery`.
+//! - **Worldwide discovery is DHT, not a server.** `NodeMode::WithDht`
+//!   (see `dht`) publishes our direct addresses as a signed pkarr
+//!   record to the `BitTorrent` mainline DHT and resolves peers by
+//!   endpoint id from it — no relay, no n0 servers, no central
+//!   directory. The only well-known hosts are the four public DHT
+//!   bootstrap nodes (`dht::DHT_BOOTSTRAP_NODES`), ordinary DHT
+//!   peers used solely to join the network. DHT discovery is
+//!   opt-in; the default `Local` mode publishes nothing anywhere.
 //! - **Identity = public key.** `PeerId` is the iroh endpoint id hex.
 //!   Safety numbers come from `yzchat-crypto`.
 
+pub mod dht;
 pub mod discovery;
 pub mod identity;
 pub mod node;
 pub mod protocol;
 
+pub use dht::{
+    endpoint_data_for, DhtDiscovery, DhtLookup, DhtStatus, DEFAULT_DHT_LOOKUP_TIMEOUT,
+    DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS,
+};
 pub use discovery::{
     advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, MdnsStatus, PeerInfo,
     MDNS_SERVICE_TYPE,
