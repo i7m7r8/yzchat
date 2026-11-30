@@ -561,12 +561,6 @@ pub struct InitiatorSessionHandshake {
 }
 
 impl InitiatorSessionHandshake {
-    /// The message 1 this handshake sent.
-    #[must_use]
-    pub fn message1(&self) -> &SessionHandshakeMessage1 {
-        &self.msg1
-    }
-
     /// Process message 2 and establish the session: verify the
     /// responder's hybrid signature against `responder_sig_pub`,
     /// check the authenticated responder static key matches the
