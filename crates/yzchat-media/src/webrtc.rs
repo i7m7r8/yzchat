@@ -2,14 +2,19 @@
 //!
 //! Signalling (offer / answer / ICE exchange) is carried over the
 //! P2P messaging layer — there is no call server. ICE uses the
-//! servers in [`IceConfig`]: by default the public Google STUN
+//! servers in [`IceConfig`]: by default there are none at all —
+//! calls gather host candidates (direct and LAN addresses, plus
+//! addresses learned from the peer via invite / DHT exchange) and
+//! contact no third-party server. STUN is strictly opt-in: when
+//! the user turns it on, ICE also asks the public Google STUN
 //! server `stun:stun.l.google.com:19302`, which only ever learns
 //! the peers' public addresses for NAT discovery — no media is
 //! relayed through it and no account or registration is involved.
 //! A TURN server is used only when the user configures one
 //! (URL + username + credential in the encrypted settings); with
 //! `relay_only` the connection is forced through that TURN relay.
-//! With no TURN configured, calls are direct + STUN only.
+//! With no TURN configured, calls are direct only (plus opt-in
+//! STUN when the user enables it).
 //!
 //! `CallEventHandler` forwards every gathered ICE candidate over
 //! the signalling channel as `CallSignaling::IceCandidate`, and
@@ -43,12 +48,13 @@ use webrtc::runtime::TokioRuntime;
 
 use crate::{MediaError, Result};
 
-/// The public STUN server used by default for NAT discovery only.
-/// It learns the peers' public addresses while gathering
-/// candidates; no media is relayed through it, and it needs no
-/// account. The app never contacts any other third-party server
-/// for calls unless the user configures a TURN server.
-pub const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
+/// The public STUN server used ONLY when the user explicitly opts
+/// into STUN in Settings (off by default). It learns the peers'
+/// public addresses while gathering candidates; no media is
+/// relayed through it, and it needs no account. The app never
+/// contacts it — or any other third-party server — for calls
+/// unless the user turns STUN on or configures a TURN server.
+pub const OPT_IN_STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 /// A user-configured TURN server (relay). All three fields come
 /// from the encrypted settings store; an empty URL means "no
@@ -72,7 +78,12 @@ impl TurnConfig {
 }
 
 /// ICE server configuration for one peer connection.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Zero server contact by default: `stun_urls` is empty (no
+/// STUN, no TURN) — calls gather host candidates only (direct +
+/// LAN addresses, plus addresses learned from the peer). STUN is
+/// opt-in only — see [`IceConfig::with_opt_in_stun`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IceConfig {
     /// STUN server URLs used for NAT discovery. Empty means
     /// "direct (host candidates) only".
@@ -85,23 +96,24 @@ pub struct IceConfig {
     pub relay_only: bool,
 }
 
-impl Default for IceConfig {
-    fn default() -> Self {
-        Self {
-            stun_urls: vec![DEFAULT_STUN_URL.to_string()],
-            turn: TurnConfig::default(),
-            relay_only: false,
-        }
-    }
-}
-
 impl IceConfig {
     /// ICE configuration with no servers at all: direct
     /// host-candidate connections only, no third-party contact.
+    /// This is the default; kept as an explicit name so call
+    /// sites can say they mean "direct only" on purpose.
     #[must_use]
     pub fn direct_only() -> Self {
+        Self::default()
+    }
+
+    /// ICE configuration with the opt-in public STUN server
+    /// ([`OPT_IN_STUN_URL`]) for NAT discovery, and nothing else.
+    /// Use only when the user explicitly turned STUN on in
+    /// Settings; never as a default.
+    #[must_use]
+    pub fn with_opt_in_stun() -> Self {
         Self {
-            stun_urls: Vec::new(),
+            stun_urls: vec![OPT_IN_STUN_URL.to_string()],
             turn: TurnConfig::default(),
             relay_only: false,
         }
@@ -438,8 +450,9 @@ fn local_track(
 }
 
 /// Create a WebRTC peer connection with the default ICE
-/// configuration (public STUN for NAT discovery, no TURN).
-/// `signalling` receives every gathered ICE candidate as
+/// configuration (direct host candidates only — no STUN, no
+/// TURN, no third-party server contacted). `signalling`
+/// receives every gathered ICE candidate as
 /// `CallSignaling::IceCandidate`; pass `None` to gather without
 /// forwarding. Returns an `Arc<dyn PeerConnection>` so the initiator
 /// can share it across tasks.
@@ -813,28 +826,59 @@ mod tests {
         let packet = opus.encode_pcm(&pcm).unwrap();
         assert!(!packet.is_empty(), "Opus encoded an empty packet");
         let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
-        let rtp = RtpPacket {
-            header: RtpHeader {
-                version: 2,
-                padding: false,
-                extension: false,
-                marker: false,
-                payload_type: crate::pipeline::OPUS_PAYLOAD_TYPE,
-                sequence_number: 1,
-                timestamp: 0,
-                ssrc,
-                csrc: Vec::new(),
-                extension_profile: 0,
-                extensions: Vec::new(),
-                extensions_padding: 0,
-            },
-            payload: Bytes::from(packet.clone()),
+        // Send the frame repeatedly until one lands, or the
+        // deadline passes — a single RTP packet is not a reliable
+        // probe of the media path. ICE Connected fires before the
+        // DTLS handshake finishes, and until it does the SRTP
+        // layer has no keys: the stack drops the packet with only
+        // a log line (`local_srtp_context is not set yet`), and
+        // `write_rtp` still returns Ok — it only queues the packet
+        // to the driver. On an idle host DTLS finishes within
+        // milliseconds of ICE Connected so the first packet lands;
+        // on a loaded host (CI run #206) the gap is wide enough
+        // that the one packet is lost and the 10 s wait expires
+        // with nothing ever re-sent. Real media is a continuous
+        // stream, so re-sending the same 20 ms frame — with fresh
+        // sequence numbers / timestamps, as the pipeline does —
+        // until one arrives models the real path. The assertions
+        // below are unchanged, so a genuinely broken track still
+        // delivers nothing within the deadline and fails here.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sequence_number: u16 = 1;
+        let mut timestamp: u32 = 0;
+        let (kind, payload) = loop {
+            let rtp = RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    padding: false,
+                    extension: false,
+                    marker: false,
+                    payload_type: crate::pipeline::OPUS_PAYLOAD_TYPE,
+                    sequence_number,
+                    timestamp,
+                    ssrc,
+                    csrc: Vec::new(),
+                    extension_profile: 0,
+                    extensions: Vec::new(),
+                    extensions_padding: 0,
+                },
+                payload: Bytes::from(packet.clone()),
+            };
+            track.write_rtp(rtp).await.unwrap();
+            sequence_number = sequence_number.wrapping_add(1);
+            timestamp = timestamp.wrapping_add(960);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no remote-track payload arrived within 10s"
+            );
+            tokio::select! {
+                received = sink.recv() => {
+                    break received.expect("remote-track sink closed");
+                }
+                () = tokio::time::sleep(Duration::from_millis(250).min(remaining)) => {}
+            }
         };
-        track.write_rtp(rtp).await.unwrap();
-        let (kind, payload) = timeout(Duration::from_secs(10), sink.recv())
-            .await
-            .expect("no remote-track payload arrived within 10s")
-            .expect("remote-track sink closed");
         assert_eq!(kind, "audio");
         assert_eq!(payload, packet, "Opus payload changed in transit");
         let mut decoder = crate::audio::OpusAudio::new().unwrap();
@@ -1220,6 +1264,24 @@ mod tests {
     /// blocks them (see `udp_unconnected_send_blocked`), the
     /// test skips: the mock-network tests above prove the same
     /// chain there instead.
+    ///
+    /// No STUN is involved: `make_live_pair` uses the direct-only
+    /// ICE config (host candidates on loopback), so this test
+    /// proves the loopback path with zero server contact.
+    ///
+    /// CI run #206 failed this test once at the sink wait ("no
+    /// remote-track payload arrived within 10s") after ICE
+    /// Connected had already passed — a load flake, not a wiring
+    /// bug: the offer/answer, ICE, and candidate exchange had all
+    /// succeeded, and the mock-network tests prove the same
+    /// track wiring end to end. The flake is the DTLS window:
+    /// ICE Connected fires before the DTLS handshake finishes,
+    /// and a packet sent in that window is silently dropped by
+    /// the SRTP layer (no keys yet). `opus_round_trip` therefore
+    /// re-sends the frame until one lands instead of betting the
+    /// test on a single packet; the 10 s deadline and the
+    /// byte-exact / decodes assertions are unchanged, so a
+    /// genuinely broken track still fails here.
     #[tokio::test]
     #[allow(clippy::large_futures)]
     async fn real_udp_audio_offer_video_answer_connects_and_carries_opus() {
@@ -1374,14 +1436,33 @@ mod tests {
     }
 
     #[test]
-    fn ice_config_defaults_to_public_stun_only() {
+    fn ice_config_defaults_to_no_servers() {
+        // Zero server contact by default: no STUN, no TURN.
+        // Calls gather host candidates only.
         let config = IceConfig::default();
-        assert_eq!(config.stun_urls, vec![DEFAULT_STUN_URL.to_string()]);
+        assert_eq!(config.stun_urls, Vec::<String>::new());
+        assert!(!config.turn.is_configured());
+        assert!(!config.use_relay_only());
+        assert_eq!(
+            config.ice_servers(),
+            [] as [webrtc::peer_connection::RTCIceServer; 0]
+        );
+        // `direct_only` is the same configuration, spelled out.
+        assert_eq!(IceConfig::direct_only(), config);
+    }
+
+    #[test]
+    fn ice_config_opt_in_stun_uses_public_stun() {
+        // STUN is available when explicitly opted into — and
+        // only then. The opt-in server is the public Google
+        // STUN server, used for NAT discovery only.
+        let config = IceConfig::with_opt_in_stun();
+        assert_eq!(config.stun_urls, vec![OPT_IN_STUN_URL.to_string()]);
         assert!(!config.turn.is_configured());
         assert!(!config.use_relay_only());
         let servers = config.ice_servers();
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].urls, vec![DEFAULT_STUN_URL.to_string()]);
+        assert_eq!(servers[0].urls, vec![OPT_IN_STUN_URL.to_string()]);
         assert_eq!(servers[0].username, "");
     }
 
@@ -1413,11 +1494,11 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::large_futures)]
-    async fn peer_connection_with_stun_config_still_exchanges_offers() {
+    async fn peer_connection_with_opt_in_stun_still_exchanges_offers() {
         // A STUN server that cannot be reached (no network in
         // this sandbox) must not break offer/answer: host
         // candidates are still gathered and the exchange works.
-        let ice = IceConfig::default();
+        let ice = IceConfig::with_opt_in_stun();
         let (initiator_tx, _initiator_rx) = mpsc::channel(64);
         let (responder_tx, _responder_rx) = mpsc::channel(64);
         let initiator = create_peer_connection_configured(Some(initiator_tx), None, None, &ice)
