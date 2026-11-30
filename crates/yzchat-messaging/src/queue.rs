@@ -60,21 +60,6 @@ impl OfflineQueue {
     pub fn snapshot(&self) -> Vec<Message> {
         self.pending.iter().cloned().collect()
     }
-
-    /// Re-queue a message that failed to send (at the front, so it is
-    /// retried first).
-    pub fn requeue_front(&mut self, message: Message) {
-        self.pending.push_front(message);
-    }
-
-    /// Pending messages for one conversation, in order.
-    #[must_use]
-    pub fn for_conversation(&self, conversation_id: Uuid) -> Vec<&Message> {
-        self.pending
-            .iter()
-            .filter(|m| m.conversation_id == conversation_id)
-            .collect()
-    }
 }
 
 #[cfg(test)]
