@@ -11,7 +11,12 @@
 //!   microphone so un-muting is instant.
 //! - Remote-audio task: the [`RemoteTrackSink`] receiver ->
 //!   Opus decode -> resample to the speaker's negotiated format
-//!   -> [`SpeakerSink::play_pcm`].
+//!   -> [`SpeakerSink::play_pcm`]. The same task reassembles the
+//!   sink's `"video"` payloads into VP8 frames, but the frames
+//!   are decoded on a separate video decode task (see
+//!   [`remote_video_decode_loop`]) — a slow video decode must
+//!   never stall the 20 ms audio frames this task is draining,
+//!   or a video call's audio starves behind its own video.
 //! - Camera thread: [`VideoCapture`] (or [`ScreenCapture`] while
 //!   screen sharing) -> the latest frame is kept as the local
 //!   preview ([`MediaPipeline::local_preview_png`], RGBA PNG for
@@ -23,7 +28,8 @@
 //!   Camera-off stops the source; toggling screen share
 //!   switches the source (and forces a keyframe).
 //! - Remote video: the sink's `"video"` payloads are reassembled
-//!   into VP8 frames and decoded
+//!   into VP8 frames (in the remote-audio task, in packet order)
+//!   and decoded on the video decode task
 //!   ([`MediaPipeline::remote_video_frame`], I420 on desktop,
 //!   RGBA on Android, for the UI); a frame that arrives before
 //!   any keyframe is counted as needs-keyframe and dropped; a
@@ -144,6 +150,28 @@ pub struct PipelineStats {
     pub remote_video_errors: u64,
     /// Remote VP8 interframes dropped for want of a keyframe.
     pub remote_video_needs_keyframe: u64,
+    /// Microphone `capture_frame` failures. The mic loop
+    /// retries after each one; a call with these and zero sent
+    /// packets never produced outbound audio.
+    pub mic_capture_errors: u64,
+    /// Opus encode failures in the mic loop. The resampler's
+    /// integer frame count is not always a valid Opus frame
+    /// size, so frames are normalised to 20 ms before encoding
+    /// (see [`opus_frame_20ms`]); this should stay 0.
+    pub mic_encode_errors: u64,
+    /// Remote Opus payloads that failed to decode.
+    pub remote_audio_decode_errors: u64,
+    /// Remote audio frames actually handed to the speaker.
+    /// `remote_audio_frames` counts arrival + decode; this
+    /// counts playback — the two differ when the speaker is
+    /// missing or its writes fail.
+    pub remote_audio_played: u64,
+    /// Speaker `play_pcm` failures.
+    pub speaker_playback_errors: u64,
+    /// Completed remote VP8 frames dropped because the video
+    /// decode task's queue was full. Video may drop frames;
+    /// audio never waits on video.
+    pub remote_video_decode_dropped: u64,
     /// Whether a microphone was opened.
     pub has_mic: bool,
     /// Whether a speaker was opened.
@@ -155,10 +183,26 @@ pub struct PipelineStats {
 pub struct MediaPipeline {
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    /// Serialises the mute flag with the mic loop's send: the
+    /// loop holds this across mute-check → encode → `write_rtp`
+    /// → sent-count, and [`Self::set_muted`] takes it to flip
+    /// the flag. Without it a mute landing between the check and
+    /// the send lets one last packet out after mute (and the
+    /// sent-packet count can still move after `set_muted`
+    /// returns). The capture itself stays outside the lock, so
+    /// muting never stops the mic being drained.
+    mute_lock: std::sync::Mutex<()>,
     camera_off: Arc<AtomicBool>,
     screen_sharing: Arc<AtomicBool>,
     local_preview: Arc<Mutex<Option<VideoFrame>>>,
     remote_video: Arc<Mutex<Option<VideoFrame>>>,
+    /// Generation counter for the remote video frame: bumped
+    /// every time a decoded remote frame is stored. The app's
+    /// call-screen refresh watches it so the remote image is
+    /// repainted the moment a new frame arrives, instead of at
+    /// the fixed 500 ms poll (2 fps) that used to cap remote
+    /// video.
+    remote_video_seq: AtomicU64,
     sent_audio_packets: AtomicU64,
     sent_video_packets: AtomicU64,
     sent_video_frames: AtomicU64,
@@ -169,6 +213,12 @@ pub struct MediaPipeline {
     remote_video_decoded: AtomicU64,
     remote_video_errors: AtomicU64,
     remote_video_needs_keyframe: AtomicU64,
+    mic_capture_errors: AtomicU64,
+    mic_encode_errors: AtomicU64,
+    remote_audio_decode_errors: AtomicU64,
+    remote_audio_played: AtomicU64,
+    speaker_playback_errors: AtomicU64,
+    remote_video_decode_dropped: AtomicU64,
     has_mic: AtomicBool,
     has_speaker: AtomicBool,
     last_error: Mutex<Option<String>>,
@@ -179,6 +229,10 @@ pub struct MediaPipeline {
     /// app shows this on the call screen while sharing.
     screen_error: Mutex<Option<String>>,
     remote_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Abort handle for the remote-video decode task (see
+    /// [`remote_video_decode_loop`]); aborted together with
+    /// `remote_task` by [`Self::stop`].
+    remote_video_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl MediaPipeline {
@@ -197,10 +251,12 @@ impl MediaPipeline {
         let pipeline = Arc::new(Self {
             stop: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
+            mute_lock: std::sync::Mutex::new(()),
             camera_off: Arc::new(AtomicBool::new(false)),
             screen_sharing: Arc::new(AtomicBool::new(false)),
             local_preview: Arc::new(Mutex::new(None)),
             remote_video: Arc::new(Mutex::new(None)),
+            remote_video_seq: AtomicU64::new(0),
             sent_audio_packets: AtomicU64::new(0),
             sent_video_packets: AtomicU64::new(0),
             sent_video_frames: AtomicU64::new(0),
@@ -211,11 +267,18 @@ impl MediaPipeline {
             remote_video_decoded: AtomicU64::new(0),
             remote_video_errors: AtomicU64::new(0),
             remote_video_needs_keyframe: AtomicU64::new(0),
+            mic_capture_errors: AtomicU64::new(0),
+            mic_encode_errors: AtomicU64::new(0),
+            remote_audio_decode_errors: AtomicU64::new(0),
+            remote_audio_played: AtomicU64::new(0),
+            speaker_playback_errors: AtomicU64::new(0),
+            remote_video_decode_dropped: AtomicU64::new(0),
             has_mic: AtomicBool::new(false),
             has_speaker: AtomicBool::new(false),
             last_error: Mutex::new(None),
             screen_error: Mutex::new(None),
             remote_task: Mutex::new(None),
+            remote_video_task: Mutex::new(None),
         });
         let speaker: Option<Arc<dyn SpeakerSink>> = match create_speaker() {
             Ok(speaker) => {
@@ -227,14 +290,33 @@ impl MediaPipeline {
                 None
             }
         };
+        // Remote-video decode task: VP8 decode runs there, never
+        // in the remote-audio loop — a slow video decode must not
+        // stall the 20 ms audio frames that loop is draining (a
+        // MediaCodec input wait is up to 10 ms per frame on
+        // Android, a software decode far more on desktop). The
+        // channel holds 2 completed frames; the loop drops (and
+        // counts) a frame when it is full — video may drop
+        // frames, audio never waits on video.
+        let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        {
+            let pipeline = Arc::clone(&pipeline);
+            let pipeline_for_task = Arc::clone(&pipeline);
+            let handle = runtime.spawn(async move {
+                remote_video_decode_loop(pipeline_for_task, video_frame_rx).await;
+            });
+            if let Ok(mut guard) = pipeline.remote_video_task.lock() {
+                *guard = Some(handle.abort_handle());
+            };
+        }
         // Remote-media task: sink -> Opus decode -> speaker, and
-        // sink -> VP8 reassemble -> decode -> remote video frame.
+        // sink -> VP8 reassemble -> decode task -> remote video frame.
         {
             let pipeline = Arc::clone(&pipeline);
             let pipeline_for_task = Arc::clone(&pipeline);
             let speaker = speaker.clone();
             let handle = runtime.spawn(async move {
-                remote_media_loop(pipeline_for_task, sink, speaker).await;
+                remote_media_loop(pipeline_for_task, sink, speaker, video_frame_tx).await;
             });
             if let Ok(mut guard) = pipeline.remote_task.lock() {
                 *guard = Some(handle.abort_handle());
@@ -270,11 +352,57 @@ impl MediaPipeline {
         pipeline
     }
 
-    /// Stop the pipeline: threads and the remote task exit on
+    /// Test-only pipeline with no threads or tasks: the
+    /// end-to-end audio tests drive [`mic_loop`] /
+    /// [`remote_media_loop`] against it directly, so they can
+    /// inject a fake microphone / speaker instead of the real
+    /// backends `start` opens. Production code never uses this.
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Arc<Self> {
+        Arc::new(Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            muted: Arc::new(AtomicBool::new(false)),
+            mute_lock: std::sync::Mutex::new(()),
+            camera_off: Arc::new(AtomicBool::new(false)),
+            screen_sharing: Arc::new(AtomicBool::new(false)),
+            local_preview: Arc::new(Mutex::new(None)),
+            remote_video: Arc::new(Mutex::new(None)),
+            remote_video_seq: AtomicU64::new(0),
+            sent_audio_packets: AtomicU64::new(0),
+            sent_video_packets: AtomicU64::new(0),
+            sent_video_frames: AtomicU64::new(0),
+            video_frames_dropped: AtomicU64::new(0),
+            remote_audio_frames: AtomicU64::new(0),
+            remote_video_frames: AtomicU64::new(0),
+            remote_video_bytes: AtomicU64::new(0),
+            remote_video_decoded: AtomicU64::new(0),
+            remote_video_errors: AtomicU64::new(0),
+            remote_video_needs_keyframe: AtomicU64::new(0),
+            mic_capture_errors: AtomicU64::new(0),
+            mic_encode_errors: AtomicU64::new(0),
+            remote_audio_decode_errors: AtomicU64::new(0),
+            remote_audio_played: AtomicU64::new(0),
+            speaker_playback_errors: AtomicU64::new(0),
+            remote_video_decode_dropped: AtomicU64::new(0),
+            has_mic: AtomicBool::new(false),
+            has_speaker: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            screen_error: Mutex::new(None),
+            remote_task: Mutex::new(None),
+            remote_video_task: Mutex::new(None),
+        })
+    }
+
+    /// Stop the pipeline: threads and the remote tasks exit on
     /// their own; idempotent.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Ok(guard) = self.remote_task.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.abort();
+            }
+        }
+        if let Ok(guard) = self.remote_video_task.lock() {
             if let Some(handle) = guard.as_ref() {
                 handle.abort();
             }
@@ -288,8 +416,14 @@ impl MediaPipeline {
     }
 
     /// Mute / unmute the microphone (the mic thread checks this
-    /// every frame).
+    /// every frame). Takes the mute lock, so a mute can never
+    /// land mid-send: once this returns, no packet can be sent
+    /// while muted and the sent-packet count is stable.
     pub fn set_muted(&self, muted: bool) {
+        let _gate = self
+            .mute_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.muted.store(muted, Ordering::Release);
     }
 
@@ -334,6 +468,14 @@ impl MediaPipeline {
     #[must_use]
     pub fn remote_video_frame(&self) -> Option<VideoFrame> {
         self.remote_video.lock().ok()?.clone()
+    }
+
+    /// Generation counter for the latest decoded remote video
+    /// frame: bumped every time a frame is stored, so the UI can
+    /// repaint on arrival instead of polling on a timer.
+    #[must_use]
+    pub fn remote_video_seq(&self) -> u64 {
+        self.remote_video_seq.load(Ordering::Acquire)
     }
 
     /// The latest local frame as a PNG (RGBA8), for the UI's
@@ -398,9 +540,84 @@ impl MediaPipeline {
             remote_video_decoded: self.remote_video_decoded.load(Ordering::Acquire),
             remote_video_errors: self.remote_video_errors.load(Ordering::Acquire),
             remote_video_needs_keyframe: self.remote_video_needs_keyframe.load(Ordering::Acquire),
+            mic_capture_errors: self.mic_capture_errors.load(Ordering::Acquire),
+            mic_encode_errors: self.mic_encode_errors.load(Ordering::Acquire),
+            remote_audio_decode_errors: self.remote_audio_decode_errors.load(Ordering::Acquire),
+            remote_audio_played: self.remote_audio_played.load(Ordering::Acquire),
+            speaker_playback_errors: self.speaker_playback_errors.load(Ordering::Acquire),
+            remote_video_decode_dropped: self.remote_video_decode_dropped.load(Ordering::Acquire),
             has_mic: self.has_mic.load(Ordering::Acquire),
             has_speaker: self.has_speaker.load(Ordering::Acquire),
         }
+    }
+
+    /// One-line audio diagnosis for the call screen, from live
+    /// counters — never invented: every clause reads a value the
+    /// pipeline measured. The app shows this while a call is
+    /// live so a silent audio failure is visible instead of a
+    /// bare "Connected". Counter meanings: `sent_audio_packets`
+    /// proves the mic / encode / track-write path works locally
+    /// (packets handed to the driver before DTLS finishes are
+    /// counted too — they prove nothing about delivery);
+    /// `remote_audio_frames` proves the peer's audio arrived and
+    /// decoded; `remote_audio_played` proves it reached the
+    /// speaker. Examples: "Mic on · sent 120 pkts · Heard 90
+    /// frames, played 90", "No microphone · No audio heard from
+    /// peer yet", "Peer audio arrived (40 frames) but the
+    /// speaker never played it (3 playback errors)". The
+    /// pipeline's `last_error` is deliberately not appended: it
+    /// may hold a video warning, and the audio line stays audio.
+    #[must_use]
+    pub fn audio_status_text(&self) -> String {
+        let stats = self.stats();
+        let mut parts: Vec<String> = Vec::new();
+        if stats.has_mic {
+            if stats.sent_audio_packets == 0 {
+                if stats.mic_capture_errors > 0 || stats.mic_encode_errors > 0 {
+                    parts.push(format!(
+                        "Microphone failing ({} capture, {} encode errors) — nothing sent",
+                        stats.mic_capture_errors, stats.mic_encode_errors
+                    ));
+                } else {
+                    parts.push("Mic on · nothing sent yet".to_string());
+                }
+            } else {
+                parts.push(format!("Mic on · sent {} pkts", stats.sent_audio_packets));
+            }
+        } else {
+            parts.push("No microphone".to_string());
+        }
+        if self.is_muted() {
+            parts.push("Muted".to_string());
+        }
+        if stats.remote_audio_frames == 0 {
+            if stats.remote_audio_decode_errors > 0 {
+                parts.push(format!(
+                    "Peer audio arriving but failing to decode ({} errors)",
+                    stats.remote_audio_decode_errors
+                ));
+            } else {
+                parts.push("No audio heard from peer yet".to_string());
+            }
+        } else if stats.remote_audio_played == 0 {
+            if stats.has_speaker {
+                parts.push(format!(
+                    "Peer audio arrived ({} frames) but the speaker never played it ({} playback errors)",
+                    stats.remote_audio_frames, stats.speaker_playback_errors
+                ));
+            } else {
+                parts.push(format!(
+                    "No speaker — peer audio arrived ({} frames) but cannot play",
+                    stats.remote_audio_frames
+                ));
+            }
+        } else {
+            parts.push(format!(
+                "Heard {} frames, played {}",
+                stats.remote_audio_frames, stats.remote_audio_played
+            ));
+        }
+        parts.join(" · ")
     }
 
     /// The latest backend warning, if any (e.g. no microphone).
@@ -475,8 +692,10 @@ fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 // The loop owns the mic and the audio track for the thread's
 // lifetime (they are moved into the spawned thread), so passing
 // them by value is the point, not a needless copy.
+// `pub(crate)`: the end-to-end audio tests in `webrtc.rs` drive
+// this loop directly with a fake microphone.
 #[allow(clippy::needless_pass_by_value)]
-fn mic_loop(
+pub(crate) fn mic_loop(
     pipeline: Arc<MediaPipeline>,
     mut mic: Box<dyn MicSource>,
     audio_track: Arc<TrackLocalStaticRTP>,
@@ -493,14 +712,36 @@ fn mic_loop(
     let mut timestamp: u32 = 0;
     while !pipeline.is_stopped() {
         let Ok(frame) = mic.capture_frame() else {
+            // A failing microphone must be counted, not spun on
+            // silently: repeated capture errors with zero sent
+            // packets is the "call connects, nobody hears me"
+            // failure, and the counters are what prove it.
+            pipeline.mic_capture_errors.fetch_add(1, Ordering::Release);
             std::thread::sleep(std::time::Duration::from_millis(20));
             continue;
         };
+        // The mute gate spans the mute check, the encode and the
+        // send: `set_muted` takes the same lock, so a mute can
+        // never land between the check and the send and let one
+        // last packet out after mute. The capture above stays
+        // outside the lock, so a muted mic keeps being drained.
+        let _gate = pipeline
+            .mute_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pipeline.is_muted() {
             continue;
         }
         let pcm = resample_to_48k_stereo(&frame, in_rate, in_channels);
+        // Normalise to exactly one 20 ms Opus frame first: the
+        // resampler's integer frame count is not always a valid
+        // Opus frame size (a 22 050 Hz mic resamples to 957
+        // frames), and `encode_pcm` rejects those — without this
+        // a device that always resamples short loses every
+        // outbound frame with no error anywhere.
+        let pcm = opus_frame_20ms(pcm);
         let Ok(packet) = opus.encode_pcm(&pcm) else {
+            pipeline.mic_encode_errors.fetch_add(1, Ordering::Release);
             continue;
         };
         let rtp = RtpPacket {
@@ -534,19 +775,28 @@ fn mic_loop(
 }
 
 /// Remote-media loop: sink payloads -> Opus decode -> speaker
-/// for audio, and sink payloads -> VP8 reassemble -> decode ->
-/// latest remote frame for video (desktop only; on Android video
-/// payloads are counted, not decoded). Runs on the runtime until
-/// `stop` is set or the sink closes.
+/// for audio, and sink payloads -> VP8 reassemble -> the video
+/// decode task ([`remote_video_decode_loop`]) for video. Audio
+/// is the priority here: VP8 decode runs on its own task
+/// because a decode that stalls this loop stalls the 20 ms
+/// audio frames behind it in the sink (a `MediaCodec` input wait
+/// is up to 10 ms per frame on Android, a software decode far
+/// more on desktop — enough, in a video call, to fill the
+/// 128-message sink, block the audio pump, and drop remote
+/// audio). Runs on the runtime until `stop` is set or the sink
+/// closes.
 //
 // The task owns the sink and the speaker for its lifetime (they
 // are moved into the spawned task), so passing them by value is
 // the point, not a needless copy.
+// `pub(crate)`: the end-to-end audio tests in `webrtc.rs` drive
+// this loop directly with a fake speaker.
 #[allow(clippy::needless_pass_by_value)]
-async fn remote_media_loop(
+pub(crate) async fn remote_media_loop(
     pipeline: Arc<MediaPipeline>,
     sink: RemoteTrackSink,
     speaker: Option<Arc<dyn SpeakerSink>>,
+    video_frame_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
     let Ok(mut opus) = OpusAudio::new() else {
         pipeline.set_error("Opus decoder could not be created".to_string());
@@ -554,18 +804,8 @@ async fn remote_media_loop(
     };
     #[cfg(not(target_os = "android"))]
     let mut assembler = Vp8FrameAssembler::new();
-    #[cfg(not(target_os = "android"))]
-    let mut vp8_decoder = Vp8Decoder::new();
     #[cfg(target_os = "android")]
     let mut assembler = Vp8FrameAssembler::new();
-    #[cfg(target_os = "android")]
-    let mut vp8_decoder = match Vp8Decoder::new() {
-        Ok(decoder) => Some(decoder),
-        Err(error) => {
-            pipeline.set_error(format!("VP8 decoder unavailable: {error}"));
-            None
-        }
-    };
     let (speaker_rate, speaker_channels) = speaker.as_ref().map_or((OPUS_SAMPLE_RATE, 2), |s| {
         (s.output_sample_rate(), s.output_channels())
     });
@@ -578,47 +818,30 @@ async fn remote_media_loop(
             pipeline
                 .remote_video_bytes
                 .fetch_add(payload.len() as u64, Ordering::Release);
-            #[cfg(not(target_os = "android"))]
+            // Reassembly is cheap (one depacketise per packet)
+            // and stays here, in packet order; the completed
+            // frame goes to the decode task. A full decode queue
+            // drops the frame and counts it — video may drop
+            // frames, audio never waits on video.
             if let Some(frame) = assembler.feed(&payload) {
-                match vp8_decoder.decode(&frame) {
-                    Ok(Some(decoded)) => {
+                match video_frame_tx.try_send(frame) {
+                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                         pipeline
-                            .remote_video_decoded
+                            .remote_video_decode_dropped
                             .fetch_add(1, Ordering::Release);
-                        if let Ok(mut guard) = pipeline.remote_video.lock() {
-                            *guard = Some(decoded);
-                        }
-                    }
-                    // An invisible alt-ref update: references
-                    // moved, nothing to show — still decoded.
-                    Ok(None) => {
-                        pipeline
-                            .remote_video_decoded
-                            .fetch_add(1, Ordering::Release);
-                    }
-                    Err(Vp8DecodeError::NeedKeyframe) => {
-                        pipeline
-                            .remote_video_needs_keyframe
-                            .fetch_add(1, Ordering::Release);
-                    }
-                    Err(_) => {
-                        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
                     }
                 }
             }
-            #[cfg(target_os = "android")]
-            handle_remote_video_frame_android(
-                &pipeline,
-                &mut assembler,
-                &mut vp8_decoder,
-                &payload,
-            );
             continue;
         }
         if kind != "audio" {
             continue;
         }
         let Ok(pcm) = opus.decode_frame(&payload) else {
+            pipeline
+                .remote_audio_decode_errors
+                .fetch_add(1, Ordering::Release);
             continue;
         };
         pipeline.remote_audio_frames.fetch_add(1, Ordering::Release);
@@ -626,32 +849,104 @@ async fn remote_media_loop(
             continue;
         };
         let pcm = resample_from_48k_stereo(&pcm, speaker_rate, speaker_channels);
-        if let Err(error) = speaker.play_pcm(&pcm) {
-            pipeline.set_error(format!("speaker playback failed: {error}"));
+        match speaker.play_pcm(&pcm) {
+            Ok(()) => {
+                pipeline.remote_audio_played.fetch_add(1, Ordering::Release);
+            }
+            Err(error) => {
+                pipeline
+                    .speaker_playback_errors
+                    .fetch_add(1, Ordering::Release);
+                pipeline.set_error(format!("speaker playback failed: {error}"));
+            }
         }
     }
 }
 
-/// Handle one reassembled remote VP8 frame on Android: decode
-/// it with the MediaCodec decoder and store the latest RGBA
-/// frame for the UI. `decoder` is `None` when the device has no
+/// Remote-video decode task: reassembled VP8 frames arrive on
+/// `rx` from [`remote_media_loop`] and are decoded here, so a
+/// slow decode never stalls the audio frames that loop is also
+/// draining. Owns the VP8 decoder for the call's lifetime;
+/// exits when the channel closes (the loop task ending) or the
+/// pipeline stops. A frame that arrives before any keyframe is
+/// counted as needs-keyframe and dropped; a corrupt frame is
+/// counted and dropped — neither ever produces a fake frame.
+async fn remote_video_decode_loop(
+    pipeline: Arc<MediaPipeline>,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    #[cfg(not(target_os = "android"))]
+    let mut vp8_decoder = Vp8Decoder::new();
+    #[cfg(target_os = "android")]
+    let mut vp8_decoder = match Vp8Decoder::new() {
+        Ok(decoder) => Some(decoder),
+        Err(error) => {
+            pipeline.set_error(format!("VP8 decoder unavailable: {error}"));
+            None
+        }
+    };
+    while !pipeline.is_stopped() {
+        let Some(frame) = rx.recv().await else {
+            return;
+        };
+        #[cfg(not(target_os = "android"))]
+        match vp8_decoder.decode(&frame) {
+            Ok(Some(decoded)) => {
+                pipeline
+                    .remote_video_decoded
+                    .fetch_add(1, Ordering::Release);
+                if let Ok(mut guard) = pipeline.remote_video.lock() {
+                    *guard = Some(decoded);
+                }
+                pipeline.remote_video_seq.fetch_add(1, Ordering::Release);
+            }
+            // An invisible alt-ref update: references moved,
+            // nothing to show — still decoded.
+            Ok(None) => {
+                pipeline
+                    .remote_video_decoded
+                    .fetch_add(1, Ordering::Release);
+            }
+            Err(Vp8DecodeError::NeedKeyframe) => {
+                pipeline
+                    .remote_video_needs_keyframe
+                    .fetch_add(1, Ordering::Release);
+            }
+            Err(_) => {
+                pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+            }
+        }
+        #[cfg(target_os = "android")]
+        handle_remote_video_frame_android(&pipeline, &mut vp8_decoder, &frame);
+    }
+}
+
+/// Decode one reassembled remote VP8 frame on Android with the
+/// MediaCodec decoder and store the latest RGBA frame for the
+/// UI. Called from the video decode task (see
+/// [`remote_video_decode_loop`]), not the audio loop, so the
+/// codec's input wait (up to 10 ms per frame) never stalls
+/// remote audio. `decoder` is `None` when the device has no
 /// VP8 decoder (every frame then counts as an error, never a
-/// fake frame).
+/// fake frame). Only a frame that is actually stored counts as
+/// decoded: `Ok(None)` means the decoder has not produced
+/// output for this frame yet (normal one-frame latency), not a
+/// decoded frame — counting it used to make the status line say
+/// "Peer video is live" while no frame had ever been displayed.
+/// Output buffers the decoder produced but could not convert
+/// (unknown colour format) are counted as errors, so a black
+/// remote video shows up in the counters instead of vanishing.
 #[cfg(target_os = "android")]
 fn handle_remote_video_frame_android(
     pipeline: &MediaPipeline,
-    assembler: &mut Vp8FrameAssembler,
     decoder: &mut Option<Vp8Decoder>,
-    payload: &[u8],
+    frame: &[u8],
 ) {
-    let Some(frame) = assembler.feed(payload) else {
-        return;
-    };
     // Whether the decoder has seen a keyframe yet, read before
     // decoding (the decode below may configure it).
     let had_keyframe = decoder.as_ref().is_some_and(|codec| codec.is_configured());
-    let is_keyframe = parse_vp8_keyframe_dimensions(&frame).is_some();
-    match decoder.as_mut().map(|codec| codec.decode(&frame)) {
+    let is_keyframe = parse_vp8_keyframe_dimensions(frame).is_some();
+    match decoder.as_mut().map(|codec| codec.decode(frame)) {
         Some(Ok(Some(decoded))) => {
             pipeline
                 .remote_video_decoded
@@ -664,25 +959,35 @@ fn handle_remote_video_frame_android(
                     data: decoded.rgba,
                 });
             }
+            pipeline.remote_video_seq.fetch_add(1, Ordering::Release);
         }
         Some(Ok(None)) => {
             // No output yet: an interframe before any keyframe
             // is a missing keyframe; a configured decoder that
-            // has not produced output yet is still a decode in
-            // progress.
+            // has not produced output yet is a decode still in
+            // progress — it counts as neither decoded nor an
+            // error, or the status line claims live video for a
+            // frame that was never displayed.
             if !is_keyframe && !had_keyframe {
                 pipeline
                     .remote_video_needs_keyframe
-                    .fetch_add(1, Ordering::Release);
-            } else {
-                pipeline
-                    .remote_video_decoded
                     .fetch_add(1, Ordering::Release);
             }
         }
         Some(Err(_)) | None => {
             pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
         }
+    }
+    // Frames the decoder produced but could not convert (see
+    // `Vp8Decoder::take_dropped_outputs`): errors, never
+    // silent.
+    let dropped = decoder
+        .as_mut()
+        .map_or(0, |codec| codec.take_dropped_outputs());
+    if dropped > 0 {
+        pipeline
+            .remote_video_errors
+            .fetch_add(dropped, Ordering::Release);
     }
 }
 
@@ -1179,6 +1484,30 @@ pub fn resample_from_48k_stereo(pcm: &[i16], out_rate: u32, out_channels: u16) -
     resample_pcm(pcm, OPUS_SAMPLE_RATE, 2, out_rate, out_channels)
 }
 
+/// Interleaved i16 samples in one 20 ms Opus frame: 960
+/// samples per channel at 48 kHz stereo.
+pub const OPUS_FRAME_SAMPLES_STEREO: usize = 960 * 2;
+
+/// Normalise resampled PCM to exactly one 20 ms Opus frame:
+/// truncate a longer frame, pad a shorter one with silence.
+/// The resampler's integer frame count is not always a valid
+/// Opus frame size — a 22 050 Hz mic resamples 20 ms to 957
+/// frames, and Opus only accepts 120/240/480/960/1920/2880
+/// samples per channel — so `OpusAudio::encode_pcm` rejects
+/// those frames outright. Without this, a device whose mic
+/// always resamples short loses every outbound frame with no
+/// error anywhere. Padding with silence keeps the stream
+/// continuous and the sequence / timestamps aligned.
+#[must_use]
+pub fn opus_frame_20ms(pcm: Vec<i16>) -> Vec<i16> {
+    if pcm.len() == OPUS_FRAME_SAMPLES_STEREO {
+        return pcm;
+    }
+    let mut pcm = pcm;
+    pcm.resize(OPUS_FRAME_SAMPLES_STEREO, 0);
+    pcm
+}
+
 /// Resample interleaved PCM between two rates / channel counts.
 /// Linear interpolation on fixed-point positions.
 fn resample_pcm(
@@ -1308,6 +1637,178 @@ mod tests {
         assert_eq!(resample_from_48k_stereo(&[], 48_000, 1), [] as [i16; 0]);
     }
 
+    #[test]
+    fn opus_frame_20ms_pads_short_resampled_frame() {
+        // A 22 050 Hz mic resamples 20 ms to 957 frames — not
+        // a valid Opus frame size, so the un-normalised frame
+        // would fail every encode and the call would send
+        // nothing. The helper pads it to 960 frames of which
+        // the tail is silence, and the padded frame encodes.
+        let pcm = resample_to_48k_stereo(&vec![1000i16; 440], 22_050, 1);
+        assert_eq!(pcm.len(), 957 * 2);
+        let framed = opus_frame_20ms(pcm);
+        assert_eq!(framed.len(), 960 * 2);
+        assert!(framed[957 * 2..].iter().all(|&s| s == 0));
+        let mut opus = OpusAudio::new().unwrap();
+        let encoded = opus.encode_pcm(&framed).unwrap();
+        assert_ne!(encoded.len(), 0);
+    }
+
+    #[test]
+    fn opus_frame_20ms_truncates_long_frames() {
+        let pcm = vec![7i16; 2000];
+        let framed = opus_frame_20ms(pcm);
+        assert_eq!(framed.len(), 960 * 2);
+        assert!(framed.iter().all(|&s| s == 7));
+    }
+
+    #[test]
+    fn opus_frame_20ms_leaves_exact_frames_alone() {
+        let pcm = vec![3i16; 960 * 2];
+        assert_eq!(opus_frame_20ms(pcm.clone()), pcm);
+    }
+
+    #[tokio::test]
+    async fn pipeline_counts_audio_decode_errors_and_played() {
+        let runtime = tokio::runtime::Handle::current();
+        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+        let audio_track = add_audio_track(&pc).await.unwrap();
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let config = PipelineConfig {
+            video_enabled: false,
+            ..PipelineConfig::default()
+        };
+        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
+        // One valid Opus packet: it decodes, but the sandbox
+        // has no speaker, so it counts as arrived, never as
+        // played — the two counters must not be conflated.
+        let mut opus = OpusAudio::new().unwrap();
+        let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        sender.send(("audio".to_string(), packet)).await.unwrap();
+        // One undecodable payload (invalid Opus TOC byte):
+        // counted as a decode error, never as a frame.
+        sender
+            .send(("audio".to_string(), vec![0xFF]))
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let stats = pipeline.stats();
+            if stats.remote_audio_frames >= 1 && stats.remote_audio_decode_errors >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let stats = pipeline.stats();
+        assert_eq!(stats.remote_audio_frames, 1, "stats: {stats:?}");
+        assert_eq!(stats.remote_audio_decode_errors, 1, "stats: {stats:?}");
+        assert_eq!(stats.remote_audio_played, 0, "stats: {stats:?}");
+        pipeline.stop();
+        pc.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipeline_audio_status_text_names_the_broken_leg() {
+        let runtime = tokio::runtime::Handle::current();
+        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+        let audio_track = add_audio_track(&pc).await.unwrap();
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let config = PipelineConfig {
+            video_enabled: false,
+            ..PipelineConfig::default()
+        };
+        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
+        // Headless sandbox: no mic, no speaker. Feed one valid
+        // Opus packet so the "arrived" branch is exercised: the
+        // text must name both missing legs and the arrival,
+        // instead of saying nothing while the call is silent.
+        let mut opus = OpusAudio::new().unwrap();
+        let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        sender.send(("audio".to_string(), packet)).await.unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if pipeline.stats().remote_audio_frames >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let text = pipeline.audio_status_text();
+        assert!(text.contains("No microphone"), "status: {text}");
+        assert!(text.contains("No speaker"), "status: {text}");
+        assert!(text.contains("arrived"), "status: {text}");
+        pipeline.stop();
+        pc.close().await.unwrap();
+    }
+
+    /// Audio frames keep flowing while remote video decodes:
+    /// the audio loop and the video decode task are separate,
+    /// so a video call's audio is never queued behind a VP8
+    /// decode. Six Opus packets and two VP8 frames are fed
+    /// interleaved; all six audio frames must be counted and
+    /// the first VP8 frame must decode.
+    #[tokio::test]
+    #[cfg(not(target_os = "android"))]
+    async fn pipeline_audio_flows_while_video_decodes() {
+        let runtime = tokio::runtime::Handle::current();
+        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+        let audio_track = add_audio_track(&pc).await.unwrap();
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let config = PipelineConfig {
+            video_enabled: false,
+            ..PipelineConfig::default()
+        };
+        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
+        let mut opus = OpusAudio::new().unwrap();
+        let audio_packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
+        let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
+        let mut source = TestPatternSource::new(320, 240);
+        sender
+            .send(("audio".to_string(), audio_packet.clone()))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let frame = source.next_frame();
+            let vp8_frame = encoder.encode(&frame).unwrap().unwrap();
+            let fragments = payloader
+                .payload(VP8_RTP_MTU, &Bytes::from(vp8_frame.data))
+                .unwrap();
+            for fragment in fragments {
+                sender
+                    .send(("video".to_string(), fragment.to_vec()))
+                    .await
+                    .unwrap();
+            }
+            sender
+                .send(("audio".to_string(), audio_packet.clone()))
+                .await
+                .unwrap();
+        }
+        for _ in 0..3 {
+            sender
+                .send(("audio".to_string(), audio_packet.clone()))
+                .await
+                .unwrap();
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let stats = pipeline.stats();
+            if stats.remote_audio_frames >= 6 && stats.remote_video_decoded >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let stats = pipeline.stats();
+        assert_eq!(stats.remote_audio_frames, 6, "stats: {stats:?}");
+        assert_eq!(stats.remote_video_decoded, 1, "stats: {stats:?}");
+        assert!(pipeline.remote_video_frame().is_some());
+        pipeline.stop();
+        pc.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn pipeline_starts_and_stops_without_devices() {
         // Headless sandbox: no mic/speaker/camera. The pipeline
@@ -1432,6 +1933,194 @@ mod tests {
         assert_eq!(stats.remote_video_decoded, 1);
         assert_eq!(stats.remote_video_errors, 0);
         assert_eq!(stats.remote_video_needs_keyframe, 0);
+        pipeline.stop();
+        pc.close().await.unwrap();
+    }
+
+    /// Remote VP8 in the production configuration: the sender's
+    /// `VideoTrackSender` enables picture IDs, so every packet
+    /// carries the extension — the earlier test only covered the
+    /// default payloader (picture IDs off), so a depacketiser
+    /// slip in the production config would break every real call
+    /// while the tests stayed green. Two picture-ID frames in,
+    /// one decoded frame out, plus the PNG the call screen
+    /// actually paints and a bumped frame sequence.
+    #[tokio::test]
+    #[cfg(not(target_os = "android"))]
+    async fn pipeline_decodes_picture_id_remote_vp8() {
+        let runtime = tokio::runtime::Handle::current();
+        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+        let audio_track = add_audio_track(&pc).await.unwrap();
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let config = PipelineConfig {
+            video_enabled: false,
+            ..PipelineConfig::default()
+        };
+        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
+        assert_eq!(pipeline.remote_video_seq(), 0);
+        let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
+        let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
+        payloader.enable_picture_id = true;
+        let mut source = TestPatternSource::new(320, 240);
+        for _ in 0..2 {
+            let frame = source.next_frame();
+            let vp8_frame = encoder.encode(&frame).unwrap().unwrap();
+            let fragments = payloader
+                .payload(VP8_RTP_MTU, &Bytes::from(vp8_frame.data))
+                .unwrap();
+            for fragment in fragments {
+                sender
+                    .send(("video".to_string(), fragment.to_vec()))
+                    .await
+                    .unwrap();
+            }
+        }
+        let start = std::time::Instant::now();
+        let decoded = loop {
+            if let Some(frame) = pipeline.remote_video_frame() {
+                break Some(frame);
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                break None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        let frame = decoded.expect("picture-ID remote VP8 frame must decode");
+        assert_eq!((frame.width, frame.height), (320, 240));
+        assert_eq!(frame.format, "I420");
+        assert_eq!(
+            pipeline.remote_video_seq(),
+            1,
+            "one frame stored, seq bumped once"
+        );
+        // The frame the call screen paints: I420 -> RGBA -> PNG,
+        // decoded back here so the test proves the pixels the UI
+        // would show (not just that some bytes came out).
+        let png = pipeline
+            .remote_preview_png_scaled(640)
+            .expect("remote frame must PNG-encode for the UI");
+        let mut png_decoder = png::Decoder::new(std::io::Cursor::new(&png[..]));
+        png_decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = png_decoder.read_info().expect("PNG must parse");
+        let mut pixels = vec![0u8; reader.output_buffer_size().expect("PNG output size")];
+        let info = reader.next_frame(&mut pixels).expect("PNG must decode");
+        assert_eq!((info.width, info.height), (320, 240));
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        // The test pattern is a gradient, never black: the
+        // painted pixels must carry real luma.
+        let luma: u64 = pixels.iter().step_by(4).map(|b| u64::from(*b)).sum();
+        let count = u64::try_from(pixels.len() / 4).unwrap_or(1);
+        assert!(luma / count > 20, "painted remote frame is not black");
+        let stats = pipeline.stats();
+        assert_eq!(stats.remote_video_decoded, 1, "stats: {stats:?}");
+        assert_eq!(stats.remote_video_errors, 0, "stats: {stats:?}");
+        pipeline.stop();
+        pc.close().await.unwrap();
+    }
+
+    /// Remote video follows a mid-call size change: the peer
+    /// starts screen sharing at a different size (or stops and
+    /// the camera comes back at its size), the sender forces a
+    /// keyframe at the new size, and the pipeline's remote frame
+    /// must follow it — the Android decoder rebuilds for the new
+    /// size (see `android_vp8::Vp8Decoder::decode`), the desktop
+    /// decoder follows the keyframe natively, and either way the
+    /// call screen must show the new size, not stay stuck on
+    /// the old one (or black).
+    #[tokio::test]
+    #[cfg(not(target_os = "android"))]
+    async fn pipeline_remote_video_follows_size_change() {
+        let runtime = tokio::runtime::Handle::current();
+        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+        let audio_track = add_audio_track(&pc).await.unwrap();
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let config = PipelineConfig {
+            video_enabled: false,
+            ..PipelineConfig::default()
+        };
+        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
+        let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
+        payloader.enable_picture_id = true;
+        // Camera-size stream: 320x240, two frames (first
+        // completes on the second).
+        let mut encoder = Vp8Encoder::new(320, 240, 30, 500_000).unwrap();
+        let mut source = TestPatternSource::new(320, 240);
+        for _ in 0..2 {
+            let frame = source.next_frame();
+            let vp8_frame = encoder.encode(&frame).unwrap().unwrap();
+            for fragment in payloader
+                .payload(VP8_RTP_MTU, &Bytes::from(vp8_frame.data))
+                .unwrap()
+            {
+                sender
+                    .send(("video".to_string(), fragment.to_vec()))
+                    .await
+                    .unwrap();
+            }
+        }
+        let start = std::time::Instant::now();
+        loop {
+            if pipeline
+                .remote_video_frame()
+                .is_some_and(|frame| frame.width == 320)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "camera-size remote frame never decoded"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // Screen-size stream: a fresh encoder at 160x120, so its
+        // first frame is a keyframe at the new size — exactly
+        // what the sender emits after a source switch.
+        let mut screen_encoder = Vp8Encoder::new(160, 120, 30, 500_000).unwrap();
+        let mut screen_source = TestPatternSource::new(160, 120);
+        for index in 0..2 {
+            let frame = screen_source.next_frame();
+            let vp8_frame = screen_encoder.encode(&frame).unwrap().unwrap();
+            if index == 0 {
+                assert!(vp8_frame.keyframe, "source switch starts with a keyframe");
+            }
+            for fragment in payloader
+                .payload(VP8_RTP_MTU, &Bytes::from(vp8_frame.data))
+                .unwrap()
+            {
+                sender
+                    .send(("video".to_string(), fragment.to_vec()))
+                    .await
+                    .unwrap();
+            }
+        }
+        let start = std::time::Instant::now();
+        loop {
+            if pipeline
+                .remote_video_frame()
+                .is_some_and(|frame| frame.width == 160 && frame.height == 120)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "screen-size remote frame never decoded; still showing {:?}",
+                pipeline
+                    .remote_video_frame()
+                    .map(|frame| (frame.width, frame.height))
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            pipeline.remote_video_seq() >= 2,
+            "sequence bumped for each stored frame"
+        );
+        assert!(
+            pipeline.remote_preview_png_scaled(640).is_some(),
+            "new-size frame PNG-encodes for the UI"
+        );
+        assert_eq!(pipeline.stats().remote_video_errors, 0);
         pipeline.stop();
         pc.close().await.unwrap();
     }
