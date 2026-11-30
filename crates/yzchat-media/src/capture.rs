@@ -201,22 +201,6 @@ impl NokhwaCamera {
     pub fn index(&self) -> u32 {
         self.index
     }
-
-    /// Whether the stream is currently running.
-    #[must_use]
-    pub fn is_started(&self) -> bool {
-        self.started
-    }
-
-    /// Negotiated capture size, if `start` has succeeded.
-    #[must_use]
-    pub fn negotiated_size(&self) -> Option<(u32, u32)> {
-        if self.width == 0 || self.height == 0 {
-            None
-        } else {
-            Some((self.width, self.height))
-        }
-    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -428,6 +412,38 @@ pub fn create_camera(index: u32) -> Result<Box<dyn VideoCapture>, CaptureError> 
 #[cfg(target_os = "android")]
 pub fn create_camera(index: u32) -> Result<Box<dyn VideoCapture>, CaptureError> {
     Ok(Box::new(crate::android_camera::AndroidCamera::new(index)?))
+}
+
+/// Open the back-facing camera as a boxed `VideoCapture`, for
+/// uses that point the phone at something else — the QR scanner
+/// (`yzchat-app`'s `qr_scan`), which reads a code off another
+/// phone's screen. On Android this is
+/// [`crate::android_camera::AndroidCamera::new_back`]: index 0 is
+/// hardwired to the front camera, so the back camera needs its own
+/// constructor. On desktop `nokhwa` reports no lens facing, so
+/// this is the default camera (index 0).
+///
+/// # Errors
+///
+/// Returns `CaptureError::Unavailable` when the device reports no
+/// cameras, or the back camera cannot be opened.
+#[cfg(target_os = "android")]
+pub fn create_camera_back() -> Result<Box<dyn VideoCapture>, CaptureError> {
+    Ok(Box::new(crate::android_camera::AndroidCamera::new_back()?))
+}
+
+/// Open the back-facing camera as a boxed `VideoCapture`, for
+/// uses that point the phone at something else — the QR scanner
+/// (`yzchat-app`'s `qr_scan`), which reads a code off another
+/// phone's screen. On desktop `nokhwa` reports no lens facing, so
+/// this is the default camera (index 0).
+///
+/// # Errors
+///
+/// Returns `CaptureError::Unavailable` when no camera exists.
+#[cfg(not(target_os = "android"))]
+pub fn create_camera_back() -> Result<Box<dyn VideoCapture>, CaptureError> {
+    create_camera(0)
 }
 
 /// Open the primary monitor as a boxed `ScreenCapture`.
