@@ -149,6 +149,22 @@ export component AppWindow inherits Window {
     in-out property <string> call-state: "Idle";
     in-out property <bool> incoming-call: false;
     in-out property <bool> call-muted: false;
+    // Call video, set from Rust (`sync_call_ui` /
+    // `refresh_call_video`). `call-is-video` is false for audio
+    // calls (no video area, no camera/share buttons);
+    // `call-video-status` is the live status line (local source
+    // and tier, remote video state); the preview images are the
+    // downscaled local preview and the decoded remote video
+    // (`call-remote-video-live` is false until a remote frame
+    // has actually decoded).
+    in-out property <bool> call-is-video: false;
+    in-out property <bool> call-camera-off: false;
+    in-out property <bool> call-sharing-screen: false;
+    in-out property <bool> remote-sharing-screen: false;
+    in-out property <string> call-video-status: "";
+    in-out property <image> call-local-preview-image;
+    in-out property <image> call-remote-video-image;
+    in-out property <bool> call-remote-video-live: false;
     in-out property <string> message-input: "";
     in-out property <string> search-text: "";
     in-out property <string> invite-text: "";
@@ -272,6 +288,8 @@ export component AppWindow inherits Window {
     callback accept-call();
     callback decline-call();
     callback toggle-mute();
+    callback toggle-camera();
+    callback toggle-screen-share();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool);
     callback set-identity-passphrase(string, string);
     callback unlock(string);
@@ -645,7 +663,7 @@ export component AppWindow inherits Window {
                             background: current-chat == "" ? #1a2e26 : #244138;
                             border-radius: 8px;
                             Text {
-                                text: "Video (audio only for now)";
+                                text: "Video";
                                 font-size: 12px;
                                 color: current-chat == "" ? #5f7a70 : white;
                                 horizontal-alignment: center;
@@ -704,7 +722,7 @@ export component AppWindow inherits Window {
                                 background: current-chat == "" ? #1a2e26 : #244138;
                                 border-radius: 8px;
                                 Text {
-                                    text: "Video (audio only for now)";
+                                    text: "Video";
                                     font-size: 11px;
                                     color: current-chat == "" ? #5f7a70 : white;
                                     horizontal-alignment: center;
@@ -1701,25 +1719,63 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
-                    if !incoming-call: Text {
-                        text: "Audio call: Opus 48 kHz. Video is not sent yet — the camera only previews locally (no VP8 encoder yet), so the other side hears you but sees nothing.";
+                    // Video area (video calls only): the decoded
+                    // remote video fills the area; until a remote
+                    // frame has actually decoded it says so
+                    // honestly instead of showing a black box. The
+                    // local preview (camera or screen) sits in
+                    // the corner with a label naming the live
+                    // source, so sharing your screen is visible
+                    // at a glance.
+                    if !incoming-call && call-is-video: Rectangle {
+                        horizontal-stretch: 1;
+                        height: is-narrow ? 200px : 320px;
+                        background: #0a1512;
+                        border-radius: 8px;
+                        if call-remote-video-live: Image {
+                            source: call-remote-video-image;
+                            image-fit: contain;
+                            width: parent.width;
+                            height: parent.height;
+                        }
+                        if !call-remote-video-live: Text {
+                            text: remote-sharing-screen ? "Peer is sharing their screen — waiting for video…" : "Waiting for peer video…";
+                            font-size: 13px;
+                            color: #8fa89e;
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: call-sharing-screen ? "Sharing your screen" : (call-camera-off ? "Camera off" : "Camera");
+                            font-size: 11px;
+                            color: #2dd4a7;
+                            x: 8px;
+                            y: 8px;
+                        }
+                        Image {
+                            source: call-local-preview-image;
+                            image-fit: cover;
+                            x: parent.width - 116px;
+                            y: parent.height - 76px;
+                            width: 100px;
+                            height: 64px;
+                        }
+                    }
+                    if !incoming-call && call-video-status != "": Text {
+                        text: call-video-status;
                         font-size: 12px;
-                        color: #5f7a70;
+                        color: #8fa89e;
                         wrap: word-wrap;
                         horizontal-alignment: center;
                     }
-                    if !incoming-call: Text {
-                        text: "Camera and screen share are paused until video sending is ready — audio is live.";
-                        font-size: 12px;
-                        color: #f5b544;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                    }
-                    // Call controls: mute only makes sense once the
-                    // call is connecting or connected. There is no
-                    // camera or screen-share toggle: video sending
-                    // does not exist yet (see the note above), so no
-                    // toggle may imply the peer sees anything.
+                    // Call controls: mute / camera / share only
+                    // make sense once the call is connecting or
+                    // connected. Camera and share are video-call
+                    // only. Narrow screens get a 2x2 grid; wide
+                    // screens a single row.
                     if !incoming-call && !is-narrow: HorizontalLayout {
                         spacing: 8px;
                         alignment: center;
@@ -1728,23 +1784,49 @@ export component AppWindow inherits Window {
                             Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea { clicked => { root.toggle-mute(); } }
                         }
+                        if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                            width: 100px; height: 48px; background: #244138; border-radius: 8px;
+                            Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.toggle-camera(); } }
+                        }
+                        if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                            width: 118px; height: 48px; background: #244138; border-radius: 8px;
+                            Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.toggle-screen-share(); } }
+                        }
                         Rectangle {
                             width: 100px; height: 48px; background: #dc2626; border-radius: 8px;
                             Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea { clicked => { root.end-call(); current-page = "chats"; } }
                         }
                     }
-                    if !incoming-call && is-narrow: HorizontalLayout {
+                    if !incoming-call && is-narrow: VerticalLayout {
                         spacing: 8px;
-                        if call-state == "Connected" || call-state == "Connecting": Rectangle {
-                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
-                            Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.toggle-mute(); } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if call-state == "Connected" || call-state == "Connecting": Rectangle {
+                                horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.toggle-mute(); } }
+                            }
+                            if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.toggle-camera(); } }
+                            }
                         }
-                        Rectangle {
-                            horizontal-stretch: 1; height: 48px; background: #dc2626; border-radius: 8px;
-                            Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.end-call(); current-page = "chats"; } }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.toggle-screen-share(); } }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1; height: 48px; background: #dc2626; border-radius: 8px;
+                                Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.end-call(); current-page = "chats"; } }
+                            }
                         }
                     }
                     if call-error != "": Text {
@@ -1800,7 +1882,7 @@ export component AppWindow inherits Window {
                             selection-foreground-color: #06281f;
                         }
                     }
-                    Text { text: "Camera capture quality (720p, 1080p or 4k) — affects local capture only; video is not sent yet:"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
+                    Text { text: "Video quality (720p, 1080p, 4k or 4k60) — the call encoder uses this, capped by what the device can do (4K needs a device that can encode it; otherwise the call runs the highest tier it can and says so):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
                     Rectangle {
                         height: 48px;
                         background: #14231d;
