@@ -789,6 +789,30 @@ mod tests {
     }
 
     #[test]
+    fn garbage_invites_are_rejected() {
+        // The user typed "Hdhsbsb" as an invite and it created a
+        // dead peer with no address; a garbage string must never
+        // parse as an invite. The endpoint id is 64 hex chars, so
+        // anything shorter, non-hex, or empty fails the parse.
+        for garbage in [
+            "Hdhsbsb",
+            "not an invite",
+            "",
+            "   ",
+            "yzchat2:",
+            "yzchat2:not-hex",
+            // 62 hex chars: valid hex, but one byte short of an
+            // endpoint id (64 hex chars).
+            "00000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            assert!(
+                KnownPeerCache::parse_invite_full(garbage).is_err(),
+                "garbage invite {garbage:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn invite_v2_rejects_bad_fingerprints() {
         let id = "00".repeat(32);
         // Missing fingerprint after '#'.
