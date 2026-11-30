@@ -40,7 +40,7 @@ use yzchat_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
 use yzchat_store::records::{ConversationRecord, MessageRecord, ReactionRecord};
 use yzchat_store::Store;
 
-use crate::envelope::{decrypt_envelope, Envelope, ReactionFrame};
+use crate::envelope::{Envelope, ReactionFrame};
 use crate::group::GroupSession;
 use crate::queue::OfflineQueue;
 use crate::types::{Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt};
@@ -568,19 +568,6 @@ impl MessagingSession {
             .ok_or_else(|| crate::MessagingError::Invalid(format!("unknown group {group_id}")))
     }
 
-    /// Current key epoch of a group.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the group is unknown.
-    pub fn group_epoch(&self, group_id: Uuid) -> Result<u32> {
-        let groups = self.groups.lock().map_err(|e| lock_error(&e))?;
-        groups
-            .get(&group_id)
-            .map(|group| group.epoch)
-            .ok_or_else(|| crate::MessagingError::Invalid(format!("unknown group {group_id}")))
-    }
-
     /// Encrypt a group message under the group's current key.
     /// Returns `(epoch, ciphertext)`; the AAD binds the group id.
     ///
@@ -987,23 +974,6 @@ impl MessagingSession {
         Ok(Some(message))
     }
 
-    /// Receive frames from a node until it shuts down, handling each
-    /// one. A frame that fails to decrypt is dropped (and reported)
-    /// without stopping the loop, so one bad peer cannot stall
-    /// delivery from everyone else.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub async fn receive_loop(&self, node: &mut Node) -> Result<()> {
-        while let Some(frame) = node.next_frame().await {
-            if let Err(e) = self.handle_frame(frame) {
-                eprintln!("yzchat: dropping undecryptable frame: {e}");
-            }
-        }
-        Ok(())
-    }
-
     /// Persist a message record in the store.
     fn persist_message(&self, message: &Message, status: DeliveryStatus) -> Result<()> {
         let kind = match &message.kind {
@@ -1038,32 +1008,6 @@ impl MessagingSession {
         record.status = status_str(status).to_string();
         self.store.put_message(&record)?;
         Ok(())
-    }
-
-    /// Handle an incoming encrypted envelope: decrypt, verify the
-    /// sender matches the envelope, persist the message, and return it.
-    /// This is the shared-secret AEAD path; the ratchet path is
-    /// `handle_frame`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn receive_envelope(
-        &self,
-        session_key: &[u8; 32],
-        ciphertext: &[u8],
-    ) -> Result<Option<Message>> {
-        let envelope = decrypt_envelope(session_key, ciphertext)?;
-        let Some(message) = envelope.message else {
-            return Ok(None);
-        };
-        if message.sender_id != envelope.sender {
-            return Err(crate::MessagingError::Invalid(
-                "envelope sender does not match message sender".into(),
-            ));
-        }
-        self.persist_message(&message, DeliveryStatus::Delivered)?;
-        Ok(Some(message))
     }
 
     /// Add a reaction to a message, stored in the reactions table.
