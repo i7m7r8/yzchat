@@ -50,8 +50,8 @@ use yzchat_media::ChannelScreenCapture;
 use yzchat_media::{
     create_camera_back, platform_video_caps, resolve_video_tier, tier_for_quality,
     video_config_for_tier, AudioDevice, CallSession, CallSignaling, CallState, IceConfig,
-    MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, RemoteTrackSink,
-    TurnConfig, VideoCapture, VideoConfig, VideoQuality,
+    MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats,
+    RemoteTrackSink, TurnConfig, VideoCapture, VideoConfig, VideoQuality,
 };
 use yzchat_messaging::{
     Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
@@ -1213,6 +1213,12 @@ pub struct AppState {
     /// shared because there is only ever one call at a time; it is
     /// cleared when a call starts and when it ends.
     call_connected: Arc<AtomicBool>,
+    /// When the current call connected (ICE reached Connected,
+    /// see `poll_call_and_mdns`): the call-duration clock starts
+    /// here, never when dialing starts. `None` before connect and
+    /// after the call ends, so a stale timestamp can never time
+    /// the next call.
+    call_connected_at: Mutex<Option<std::time::Instant>>,
     /// The video tier the current call is actually running at
     /// (see [`CallVideoInfo`]), resolved when the call's media
     /// is set up. `None` when no call is running; cleared when
@@ -1223,6 +1229,15 @@ pub struct AppState {
     /// the `CallSignaling::ScreenShare` message the peer sends
     /// when toggling screen share. Cleared when the call ends.
     remote_sharing_screen: AtomicBool,
+    /// Whether the live call routes peer audio to the
+    /// loudspeaker (Android `AudioManager` speakerphone). True
+    /// by default: calls used to play through the loudspeaker
+    /// (`AAudio` Media usage), and call mode on its own routes to
+    /// the earpiece. Set to true when a call starts
+    /// (`setup_call_media`), flipped by the call screen's
+    /// Speaker button; only the Android button reads it (the
+    /// button is hidden on desktop, which has no `AudioManager`).
+    call_speakerphone: AtomicBool,
     /// mDNS discovery handle, kept alive in app state: dropping it
     /// unregisters the advertisement and stops browsing. The node
     /// task re-registers through it when the node's direct
@@ -3949,6 +3964,137 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
 /// pending incoming offer, which shows the accept / decline panel.
 /// When an offer first appears the call page is opened so the user
 /// actually sees it.
+/// Format a connected-call duration: `mm:ss` under an hour
+/// (`00:00`, `00:05`, `01:05`, `59:59`), `h:mm:ss` past an hour
+/// (`1:00:00`, `1:01:01`, `10:00:00`). The hours part is not
+/// zero-padded — a call timer reads `1:01:01`, not `01:01:01`.
+fn format_call_duration(elapsed_secs: u64) -> String {
+    let hours = elapsed_secs / 3600;
+    let minutes = (elapsed_secs % 3600) / 60;
+    let seconds = elapsed_secs % 60;
+    if hours == 0 {
+        format!("{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
+/// The call-duration text for the call screen, from the real
+/// connect timestamp: `""` unless the current call is Connected
+/// and has a connect time, so the clock never runs while ringing
+/// and never survives the call ending. The node task pushes this
+/// once a second while it is non-empty (see `node_task`); every
+/// `sync_call_ui` also refreshes it, so the screen clears the
+/// moment the call ends.
+fn call_duration_text(state: &AppState) -> String {
+    let Some(start) = state.call_connected_at.lock().ok().and_then(|guard| *guard) else {
+        return String::new();
+    };
+    let connected = state
+        .call
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|call| call.state == CallState::Connected)
+        })
+        .unwrap_or(false);
+    if !connected {
+        return String::new();
+    }
+    format_call_duration(start.elapsed().as_secs())
+}
+
+/// First character of a display name, upper-cased, for the call
+/// screen's avatar circle (`"?"` when the name is empty).
+fn peer_initial(name: &str) -> String {
+    match name.chars().next() {
+        Some(c) => c.to_uppercase().collect(),
+        None => "?".to_string(),
+    }
+}
+
+/// Clear the call-duration connect timestamp: the clock belongs
+/// to one call only, so a new call and a ended call both reset it
+/// (the clock itself only starts again at ICE Connected — see
+/// `poll_call_and_mdns`).
+fn clear_call_connected_at(state: &AppState) {
+    if let Ok(mut guard) = state.call_connected_at.lock() {
+        *guard = None;
+    }
+}
+
+/// Whether the pipeline's audio counters name a live audio
+/// problem worth showing on the call screen. Pure: the caller
+/// passes the call state and the pipeline's stats, and this
+/// decides whether `MediaPipeline::audio_status_text()` should
+/// be appended to the status line (see `sync_call_ui`).
+///
+/// The rules, in order:
+/// - No microphone at all is always a problem: nothing can be
+///   sent, and the user needs to know why.
+/// - Nothing sent while Connected, or with capture/encode
+///   errors, is a problem: the mic loop counts only successful
+///   sends, so zero sent with errors means outbound audio never
+///   left the device (this is how the 44.1 kHz Opus frame-size
+///   bug showed up). Zero sent while still Ringing/Connecting
+///   with no errors is not: the mic loop may simply not have
+///   produced its first packet yet.
+/// - No peer audio decoded while Connected, or with decode
+///   errors, is a problem: Opus silence is still encoded and
+///   sent, so a connected call with zero remote frames means
+///   peer audio is not arriving (or not decoding).
+/// - Peer audio decoded but never played is a problem: the
+///   speaker is missing or its writes are failing.
+///
+/// A healthy call returns false, so the normal connected
+/// display stays clean. One transient: the first sync just
+/// after connect can briefly report "No audio heard from peer
+/// yet" before the first remote frame lands; it clears on the
+/// next sync, and staying is exactly the failure this surfaces.
+fn audio_status_is_problem(state: CallState, counters: &PipelineStats) -> bool {
+    if !counters.has_mic {
+        return true;
+    }
+    if counters.sent_audio_packets == 0
+        && (state == CallState::Connected
+            || counters.mic_capture_errors > 0
+            || counters.mic_encode_errors > 0)
+    {
+        return true;
+    }
+    if counters.remote_audio_frames == 0 {
+        return counters.remote_audio_decode_errors > 0 || state == CallState::Connected;
+    }
+    counters.remote_audio_played == 0
+}
+
+/// The live audio diagnosis for the call screen, if the
+/// pipeline's counters name a problem: the
+/// `audio_status_text()` line (see
+/// `audio_status_is_problem`), or `None` when the call is
+/// healthy. Only live calls (Ringing / Connecting /
+/// Connected) get the diagnosis — a failed or ended call
+/// already shows its own error, and a healthy call shows
+/// nothing extra.
+fn call_audio_problem(state: &AppState, call: &CallSession) -> Option<String> {
+    if !matches!(
+        call.state,
+        CallState::Ringing | CallState::Connecting | CallState::Connected
+    ) {
+        return None;
+    }
+    let pipeline = state.media_pipeline.lock().ok()?;
+    let pipeline = pipeline.as_ref()?;
+    let counters = pipeline.stats();
+    if audio_status_is_problem(call.state, &counters) {
+        Some(pipeline.audio_status_text())
+    } else {
+        None
+    }
+}
+
 fn sync_call_ui(app: &AppWindow, state: &AppState) {
     if let Some(offer) = state
         .pending_call_offer
@@ -3958,7 +4104,13 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     {
         app.set_incoming_call(true);
         app.set_call_peer(SharedString::from(display_name_for(state, &offer)));
+        app.set_call_peer_initial(SharedString::from(peer_initial(&display_name_for(
+            state, &offer,
+        ))));
         app.set_call_state(SharedString::from("Incoming call"));
+        // No clock before the call is answered: the duration
+        // starts at ICE Connected, not at the ring.
+        app.set_call_duration(SharedString::from(""));
         if app.get_current_page() != "call" {
             app.set_current_page(SharedString::from("call"));
         }
@@ -3971,20 +4123,37 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         app.set_call_camera_off(false);
         app.set_call_sharing_screen(false);
         app.set_remote_sharing_screen(false);
+        app.set_call_speakerphone(false);
         app.set_call_video_status(SharedString::from(""));
+        // No call: the duration freezes at nothing, not at the
+        // last call's time.
+        app.set_call_duration(SharedString::from(""));
+        app.set_call_peer_initial(SharedString::from(""));
         return;
     };
     app.set_call_state(SharedString::from(call.state.label()));
+    app.set_call_peer_initial(SharedString::from(peer_initial(&display_name_for(
+        state,
+        &call.peer_id,
+    ))));
+    app.set_call_duration(SharedString::from(call_duration_text(state)));
     app.set_call_muted(call.muted);
     app.set_call_is_video(call.media == MediaKind::Video);
     app.set_call_camera_off(call.camera_off);
     app.set_call_sharing_screen(call.screen_sharing);
     let remote_sharing = state.remote_sharing_screen.load(Ordering::SeqCst);
     app.set_remote_sharing_screen(remote_sharing);
+    app.set_call_speakerphone(state.call_speakerphone.load(Ordering::SeqCst));
     // The status line: what our video is doing (camera / screen
     // share / off, at which tier) and what the peer's video is
     // doing (live / waiting / sharing). It is recomputed from
     // live state on every sync, so it can never go stale.
+    // A live audio problem is appended to the same line (see
+    // `call_audio_problem`): a silent audio failure must be
+    // visible on the call screen, not silent. Only live calls
+    // (Ringing / Connecting / Connected) get the audio
+    // diagnosis — a failed or ended call already shows its own
+    // error, and a healthy call shows nothing extra.
     let video_info = state.call_video.lock().ok().and_then(|guard| guard.clone());
     let (remote_arrived, remote_decoded) = state
         .media_pipeline
@@ -3992,15 +4161,12 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         .ok()
         .and_then(|guard| {
             guard.as_ref().map(|pipeline| {
-                let pipeline_stats = pipeline.stats();
-                (
-                    pipeline_stats.remote_video_frames,
-                    pipeline_stats.remote_video_decoded,
-                )
+                let counters = pipeline.stats();
+                (counters.remote_video_frames, counters.remote_video_decoded)
             })
         })
         .unwrap_or((0, 0));
-    app.set_call_video_status(SharedString::from(call_video_status_text(
+    let mut status = call_video_status_text(
         call.media,
         call.state,
         call.screen_sharing,
@@ -4010,7 +4176,16 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         remote_arrived,
         remote_decoded,
         platform_video_caps().decoder_supported,
-    )));
+    );
+    if let Some(problem) = call_audio_problem(state, &call) {
+        if status.is_empty() {
+            status = problem;
+        } else {
+            status.push_str(" · ");
+            status.push_str(&problem);
+        }
+    }
+    app.set_call_video_status(SharedString::from(status));
     // A screen share that produced no frames (the user declined
     // the system screen-capture dialog, or capture failed) is a
     // live problem, not a stale warning: surface the pipeline's
@@ -4896,6 +5071,10 @@ fn startup() -> anyhow::Result<Startup> {
 ///
 /// Returns an error when the store, identity or runtime cannot be
 /// set up.
+#[allow(clippy::too_many_lines)]
+// Straight-line startup: one field per line of the `AppState`
+// literal, so the count grows with the state. Splitting it
+// would scatter the single construction across helpers.
 fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<Startup> {
     if let Some(config_dir) = dirs::config_dir() {
         info!("config dir: {}", config_dir.display());
@@ -4989,8 +5168,10 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         pending_call_offer: Mutex::new(None),
         media_pipeline: Mutex::new(None),
         call_connected: Arc::new(AtomicBool::new(false)),
+        call_connected_at: Mutex::new(None),
         call_video: Mutex::new(None),
         remote_sharing_screen: AtomicBool::new(false),
+        call_speakerphone: AtomicBool::new(true),
         mdns_discovery: Mutex::new(None),
         mdns_fullname: Mutex::new(None),
         mdns_port: Mutex::new(0),
@@ -5145,6 +5326,33 @@ async fn setup_call_media(
     signalling_tx: tokio::sync::mpsc::Sender<CallSignaling>,
     kind: MediaKind,
 ) -> Result<Arc<dyn PeerConnection>, yzchat_media::MediaError> {
+    // Android call routing, first: put the audio stack in call
+    // mode before the mic/speaker streams open, so the streams
+    // are created under the call routing (voice-call input with
+    // echo cancellation) instead of the default Media usage.
+    // Call mode on its own routes output to the earpiece, so
+    // the loudspeaker is turned on too — calls used to play
+    // through the loudspeaker, and without this a call held at
+    // arm's length would look like "no sound". The speakerphone
+    // toggle can switch to the earpiece; the mode is restored
+    // in `end_call_cleanup`, which also runs when setup fails
+    // below. Best effort: a routing failure is a warning, not
+    // a failed call — the call can still work, and the audio
+    // status line will say so if it does not.
+    #[cfg(target_os = "android")]
+    {
+        state.call_speakerphone.store(true, Ordering::SeqCst);
+        if !crate::android::set_call_audio_mode() {
+            warn!(
+                "could not set Android call audio mode; call audio may route to the wrong output"
+            );
+        }
+        if !crate::android::set_speakerphone(true) {
+            warn!(
+                "could not turn on the Android speakerphone; call audio may come from the earpiece"
+            );
+        }
+    }
     let ice = ice_config_from_settings(state);
     let (video, video_info) = video_config_from_settings(state);
     if let Ok(mut guard) = state.call_video.lock() {
@@ -5205,6 +5413,9 @@ fn end_call_cleanup(state: &AppState) {
         *pc = None;
     }
     state.call_connected.store(false, Ordering::SeqCst);
+    // The duration clock belongs to this call only: clear the
+    // connect time so the next call cannot inherit it.
+    clear_call_connected_at(state);
     // The call's video tier and the peer's screen-share flag
     // belong to this call only: clear them so the next call
     // cannot inherit a stale tier or a stale "peer is sharing"
@@ -5217,6 +5428,11 @@ fn end_call_cleanup(state: &AppState) {
     {
         let _ = crate::android::stop_call_service();
         crate::android::stop_android_screen_capture();
+        // Restore normal audio routing: the call mode and the
+        // explicit speaker route belong to this call only, so
+        // the next media playback (or the next call) starts
+        // from the system default instead of inheriting them.
+        let _ = crate::android::restore_audio_mode();
     }
 }
 
@@ -6004,6 +6220,11 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
             if let Some(call) = guard.as_mut() {
                 if call.mark_connected().is_ok() {
                     info!("call with {} connected", call.peer_id);
+                    // The duration clock starts here — ICE
+                    // Connected, not when dialing started.
+                    if let Ok(mut connected_at) = state.call_connected_at.lock() {
+                        *connected_at = Some(std::time::Instant::now());
+                    }
                     call_changed = true;
                 }
             }
@@ -6050,9 +6271,16 @@ async fn node_task(
     // Last voice-timer text pushed to the UI, so the timer updates
     // once a second instead of every 50 ms poll.
     let mut voice_timer_shown = String::new();
+    // Last call-duration text pushed to the UI (same once-a-second
+    // push pattern as the voice timer).
+    let mut call_duration_shown = String::new();
     // Last call-video preview refresh (millis): the preview
     // images refresh at most twice a second (see below).
     let mut last_call_preview_millis = 0u64;
+    // Generation of the remote video frame last painted: when a
+    // new remote frame arrives the preview refreshes at once
+    // instead of waiting for the 500 ms poll (see below).
+    let mut last_remote_video_seq = 0u64;
     loop {
         // Drain pending send requests first.
         while let Ok(request) = rx.try_recv() {
@@ -6193,14 +6421,30 @@ async fn node_task(
                 }
             });
         }
-        // Call video preview refresh: twice a second while the
-        // call page is showing, so the local preview and the
-        // remote video move without a state transition to
-        // trigger them. The 500 ms throttle keeps the PNG
-        // encodes cheap; `refresh_call_video` itself is a
-        // no-op when no pipeline is running.
+        // Call video preview refresh while the call page is
+        // showing, so the local preview and the remote video
+        // move without a state transition to trigger them. The
+        // 500 ms throttle keeps the PNG encodes cheap when
+        // nothing new arrived — but a new decoded remote frame
+        // refreshes at once: the old fixed 500 ms cadence capped
+        // remote video at 2 fps, a slideshow the user reads as
+        // "video not working" even when frames were decoding.
+        // The loop itself polls roughly every 50 ms, so a live
+        // remote stream repaints up to ~20 times a second and
+        // only while a new frame exists; `refresh_call_video`
+        // itself is a no-op when no pipeline is running.
         let now = now_millis();
-        if now.saturating_sub(last_call_preview_millis) >= 500 {
+        let remote_video_seq = state
+            .media_pipeline
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|pipeline| pipeline.remote_video_seq()))
+            .unwrap_or(0);
+        let remote_frame_arrived = remote_video_seq != last_remote_video_seq;
+        if remote_frame_arrived {
+            last_remote_video_seq = remote_video_seq;
+        }
+        if remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500 {
             last_call_preview_millis = now;
             let weak = weak.clone();
             let state_clone = state.clone();
@@ -6233,6 +6477,21 @@ async fn node_task(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_voice_recording_text(SharedString::from(recording_text));
+                }
+            });
+        }
+        // Call-duration timer: while a call is connected, show
+        // the elapsed time since ICE Connected, updated here once
+        // a second from the connect timestamp. `call_duration_text`
+        // is "" before connect and after the call ends, so the
+        // push below also clears a stale timer when the call ends.
+        let duration_text = call_duration_text(&state);
+        if duration_text != call_duration_shown {
+            call_duration_shown.clone_from(&duration_text);
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_call_duration(SharedString::from(duration_text));
                 }
             });
         }
@@ -7928,6 +8187,31 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             sync_call_ui(&app, &state_clone);
         }
     });
+
+    // Speakerphone toggle (Android only; the button is hidden
+    // on desktop): flips the call's loudspeaker route. The
+    // state lives in `AppState` so `sync_call_ui` can show it,
+    // and the JNI call applies it to the live AudioManager. A
+    // routing failure flips the state back and says so instead
+    // of showing a route that is not live.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_speakerphone(move || {
+        let on = !state_clone.call_speakerphone.load(Ordering::SeqCst);
+        state_clone.call_speakerphone.store(on, Ordering::SeqCst);
+        #[cfg(target_os = "android")]
+        if !crate::android::set_speakerphone(on) {
+            state_clone.call_speakerphone.store(!on, Ordering::SeqCst);
+            show_error(
+                &weak,
+                "Couldn't switch the speaker — the call keeps its current audio route.",
+            );
+            return;
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
 }
 
 /// Start a video call with a peer. The "Video" button uses this;
@@ -7998,6 +8282,11 @@ fn start_call_with_kind(
     peer_name: &str,
     kind: MediaKind,
 ) -> Result<(), String> {
+    // A new call resets the duration clock: the previous call's
+    // connect time must never time this one (the clock itself
+    // only starts again at ICE Connected — see
+    // `poll_call_and_mdns`).
+    clear_call_connected_at(state);
     let peer_id = state
         .chat_peer
         .lock()
@@ -8780,6 +9069,10 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // cannot open files in another app or restart itself in place.
     app.set_can_open_external(!cfg!(target_os = "android"));
     app.set_can_restart_in_place(!cfg!(target_os = "android"));
+    // The speakerphone button only exists on Android (see
+    // `call-speakerphone` in app.slint): desktop has no
+    // AudioManager to route.
+    app.set_is_android(cfg!(target_os = "android"));
     refresh_chats(app, &state);
     refresh_messages(app, &state);
     refresh_groups(app, &state);
@@ -9888,8 +10181,10 @@ mod tests {
             pending_call_offer: Mutex::new(None),
             media_pipeline: Mutex::new(None),
             call_connected: Arc::new(AtomicBool::new(false)),
+            call_connected_at: Mutex::new(None),
             call_video: Mutex::new(None),
             remote_sharing_screen: AtomicBool::new(false),
+            call_speakerphone: AtomicBool::new(true),
             mdns_discovery: Mutex::new(None),
             mdns_fullname: Mutex::new(None),
             mdns_port: Mutex::new(0),
@@ -10355,6 +10650,19 @@ mod tests {
     }
 
     #[test]
+    fn format_call_duration_cases() {
+        // Under an hour: zero-padded mm:ss.
+        assert_eq!(format_call_duration(0), "00:00");
+        assert_eq!(format_call_duration(5), "00:05");
+        assert_eq!(format_call_duration(65), "01:05");
+        assert_eq!(format_call_duration(3599), "59:59");
+        // Past an hour: h:mm:ss, hours not zero-padded.
+        assert_eq!(format_call_duration(3600), "1:00:00");
+        assert_eq!(format_call_duration(3661), "1:01:01");
+        assert_eq!(format_call_duration(36000), "10:00:00");
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     // One matrix test covering every status branch: splitting
     // it would scatter the expected strings across helpers and
@@ -10556,6 +10864,93 @@ mod tests {
             ),
             "Video sending is not available on this device — the call is audio-only; the camera still previews locally. · Waiting for peer video…"
         );
+    }
+
+    #[test]
+    fn audio_status_is_problem_matrix() {
+        // Healthy stats for a connected call: mic sending, peer
+        // audio heard and played.
+        let healthy = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            sent_audio_packets: 120,
+            remote_audio_frames: 90,
+            remote_audio_played: 90,
+            ..Default::default()
+        };
+        assert!(!audio_status_is_problem(CallState::Connected, &healthy));
+        assert!(!audio_status_is_problem(CallState::Ringing, &healthy));
+        // Still setting up: nothing sent or heard yet, no
+        // errors — not a problem, just early.
+        let early = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            ..Default::default()
+        };
+        assert!(!audio_status_is_problem(CallState::Ringing, &early));
+        assert!(!audio_status_is_problem(CallState::Connecting, &early));
+        // No microphone at all is always a problem.
+        let no_mic = PipelineStats {
+            has_mic: false,
+            ..Default::default()
+        };
+        assert!(audio_status_is_problem(CallState::Connected, &no_mic));
+        assert!(audio_status_is_problem(CallState::Ringing, &no_mic));
+        // Connected but nothing ever sent: outbound audio never
+        // left the device.
+        assert!(audio_status_is_problem(CallState::Connected, &early));
+        // Nothing sent with capture/encode errors is a problem
+        // even before connect (the 44.1 kHz frame-size bug
+        // showed up exactly like this).
+        let mic_failing = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            mic_capture_errors: 2,
+            ..Default::default()
+        };
+        assert!(audio_status_is_problem(CallState::Ringing, &mic_failing));
+        let encode_failing = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            mic_encode_errors: 1,
+            ..Default::default()
+        };
+        assert!(audio_status_is_problem(
+            CallState::Connecting,
+            &encode_failing
+        ));
+        // Connected but no peer audio heard: the peer's audio is
+        // not arriving.
+        let sending_only = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            sent_audio_packets: 50,
+            ..Default::default()
+        };
+        assert!(audio_status_is_problem(CallState::Connected, &sending_only));
+        assert!(!audio_status_is_problem(CallState::Ringing, &sending_only));
+        // Peer audio arriving but failing to decode.
+        let decode_failing = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            sent_audio_packets: 50,
+            remote_audio_decode_errors: 3,
+            ..Default::default()
+        };
+        assert!(audio_status_is_problem(CallState::Ringing, &decode_failing));
+        // Peer audio decoded but never played: the speaker never
+        // took it.
+        let unplayed = PipelineStats {
+            has_mic: true,
+            has_speaker: true,
+            sent_audio_packets: 50,
+            remote_audio_frames: 40,
+            ..Default::default()
+        };
+        assert!(audio_status_is_problem(CallState::Connected, &unplayed));
+        // Mute is deliberately not an input to the predicate:
+        // muting is a user choice, not a failure, and a muted
+        // call with otherwise healthy counters is not flagged.
     }
 
     #[test]
