@@ -149,6 +149,14 @@ export component AppWindow inherits Window {
     in-out property <string> call-state: "Idle";
     in-out property <bool> incoming-call: false;
     in-out property <bool> call-muted: false;
+    // True on Android, where calls route through AudioManager
+    // (`MODE_IN_COMMUNICATION` + speakerphone); false on
+    // desktop, which has no AudioManager. `call-speakerphone`
+    // is the loudspeaker route for the live call (on by
+    // default, so a call sounds like it did before call mode);
+    // the Speaker button flips it.
+    in-out property <bool> is-android: false;
+    in-out property <bool> call-speakerphone: true;
     // Call video, set from Rust (`sync_call_ui` /
     // `refresh_call_video`). `call-is-video` is false for audio
     // calls (no video area, no camera/share buttons);
@@ -165,6 +173,17 @@ export component AppWindow inherits Window {
     in-out property <image> call-local-preview-image;
     in-out property <image> call-remote-video-image;
     in-out property <bool> call-remote-video-live: false;
+    // Call duration ("mm:ss", "h:mm:ss" past an hour), set from
+    // Rust from the real ICE-Connected timestamp — "" until the
+    // call connects and after it ends. `call-peer-initial` is the
+    // peer's initial for the avatar circle on the audio / waiting
+    // states. `call-video-swapped` is Slint-private in practice
+    // (only the PiP's TouchArea and the dial / accept / decline /
+    // end handlers touch it); it is in-out so a headless geometry
+    // test can exercise the swapped layout.
+    in-out property <string> call-duration: "";
+    in-out property <string> call-peer-initial: "";
+    in-out property <bool> call-video-swapped: false;
     in-out property <string> message-input: "";
     in-out property <string> search-text: "";
     in-out property <string> invite-text: "";
@@ -304,6 +323,7 @@ export component AppWindow inherits Window {
     callback toggle-mute();
     callback toggle-camera();
     callback toggle-screen-share();
+    callback toggle-speakerphone();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool, bool, bool);
     callback set-identity-passphrase(string, string);
     callback unlock(string);
@@ -668,7 +688,7 @@ export component AppWindow inherits Window {
                             }
                             TouchArea {
                                 enabled: current-chat != "";
-                                clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-audio-call(current-chat); }
+                                clicked => { call-peer = current-chat; call-state = "Ringing"; call-video-swapped = false; current-page = "call"; root.start-audio-call(current-chat); }
                             }
                         }
                         Rectangle {
@@ -686,7 +706,7 @@ export component AppWindow inherits Window {
                             }
                             TouchArea {
                                 enabled: current-chat != "";
-                                clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-call(current-chat); }
+                                clicked => { call-peer = current-chat; call-state = "Ringing"; call-video-swapped = false; current-page = "call"; root.start-call(current-chat); }
                             }
                         }
                     }
@@ -727,7 +747,7 @@ export component AppWindow inherits Window {
                                 }
                                 TouchArea {
                                     enabled: current-chat != "";
-                                    clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-audio-call(current-chat); }
+                                    clicked => { call-peer = current-chat; call-state = "Ringing"; call-video-swapped = false; current-page = "call"; root.start-audio-call(current-chat); }
                                 }
                             }
                             Rectangle {
@@ -745,7 +765,7 @@ export component AppWindow inherits Window {
                                 }
                                 TouchArea {
                                     enabled: current-chat != "";
-                                    clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-call(current-chat); }
+                                    clicked => { call-peer = current-chat; call-state = "Ringing"; call-video-swapped = false; current-page = "call"; root.start-call(current-chat); }
                                 }
                             }
                         }
@@ -1666,12 +1686,27 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Call screen
+                // Call screen — semi-full-screen, Jami-like: the
+                // remote video fills the whole stage edge to edge;
+                // the peer name, state and live duration sit in a
+                // scrimmed header over the top, the local preview
+                // is a small picture-in-picture at the header's
+                // right end (tap it to swap it with the big view),
+                // and the controls sit in a scrimmed bar overlaid
+                // at the bottom. Audio calls use the same stage
+                // (avatar + header + bottom controls), with no
+                // video area at all. Nothing is removed: the
+                // accept/decline panel, every control, the status
+                // line, the busy line and the error line are all
+                // still here.
                 if current-page == "call": VerticalLayout {
-                    padding: is-narrow ? 16px : 24px;
-                    spacing: 12px;
-                    alignment: center;
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: 0px;
                     if incoming-call: VerticalLayout {
+                        width: parent.width;
+                        height: parent.height;
+                        padding: is-narrow ? 16px : 24px;
                         spacing: 10px;
                         alignment: center;
                         Text {
@@ -1702,153 +1737,274 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 140px; height: 44px; background: #0e9f7a; border-radius: 8px;
                                 Text { text: "Accept"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.accept-call(); } }
+                                TouchArea { clicked => { call-video-swapped = false; root.accept-call(); } }
                             }
                             Rectangle {
                                 width: 140px; height: 44px; background: #dc2626; border-radius: 8px;
                                 Text { text: "Decline"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.decline-call(); } }
+                                TouchArea { clicked => { call-video-swapped = false; root.decline-call(); } }
                             }
                         }
                     }
-                    if !incoming-call: Text {
-                        text: call-peer;
-                        font-size: 24px;
-                        font-weight: 700;
-                        color: #eaf4ef;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                    }
-                    if !incoming-call: Text {
-                        text: call-state;
-                        font-size: 16px;
-                        color: #8fa89e;
-                        horizontal-alignment: center;
-                        wrap: word-wrap;
-                    }
-                    if busy-text != "": Text {
-                        text: busy-text;
-                        font-size: 12px;
-                        color: #2dd4a7;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                    }
-                    // Video area (video calls only): the decoded
-                    // remote video fills the area; until a remote
-                    // frame has actually decoded it says so
-                    // honestly instead of showing a black box. The
-                    // local preview (camera or screen) sits in
-                    // the corner with a label naming the live
-                    // source, so sharing your screen is visible
-                    // at a glance.
-                    if !incoming-call && call-is-video: Rectangle {
-                        horizontal-stretch: 1;
-                        height: is-narrow ? 200px : 320px;
-                        background: #0a1512;
-                        border-radius: 8px;
-                        if call-remote-video-live: Image {
-                            source: call-remote-video-image;
-                            image-fit: contain;
+                    if !incoming-call: Rectangle {
+                        vertical-stretch: 1;
+                        width: parent.width;
+                        background: #0a100e;
+                        // Video stage: the decoded remote video
+                        // fills the whole stage (cover, edge to
+                        // edge). Until a remote frame has actually
+                        // decoded it shows the peer's avatar and
+                        // says so honestly instead of a black box.
+                        // Tapping the PiP swaps the views; the big
+                        // view then shows the local camera (or
+                        // "Camera off" when the camera is off).
+                        if call-is-video: Rectangle {
                             width: parent.width;
                             height: parent.height;
+                            background: #0a1512;
+                            if call-remote-video-live && !call-video-swapped: Image {
+                                source: call-remote-video-image;
+                                image-fit: cover;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+                            if call-video-swapped && !call-camera-off: Image {
+                                source: call-local-preview-image;
+                                image-fit: cover;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+                            if (!call-remote-video-live && !call-video-swapped) || (call-video-swapped && call-camera-off): VerticalLayout {
+                                width: parent.width;
+                                height: parent.height;
+                                spacing: 12px;
+                                alignment: center;
+                                HorizontalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 96px; height: 96px; border-radius: 48px; background: #1a2e26; border-width: 2px; border-color: #2dd4a7;
+                                        Text { text: call-peer-initial; font-size: 40px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                                Text {
+                                    text: call-video-swapped ? "Camera off" : (remote-sharing-screen ? "Peer is sharing their screen — waiting for video…" : "Waiting for peer video…");
+                                    font-size: 13px;
+                                    color: #8fa89e;
+                                    width: parent.width;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
-                        if !call-remote-video-live: Text {
-                            text: remote-sharing-screen ? "Peer is sharing their screen — waiting for video…" : "Waiting for peer video…";
-                            font-size: 13px;
-                            color: #8fa89e;
+                        // Audio calls: no video area — the peer's
+                        // avatar sits centred on the same stage.
+                        if !call-is-video: VerticalLayout {
                             width: parent.width;
                             height: parent.height;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
+                            spacing: 12px;
+                            alignment: center;
+                            HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 120px; height: 120px; border-radius: 60px; background: #1a2e26; border-width: 2px; border-color: #2dd4a7;
+                                    Text { text: call-peer-initial; font-size: 48px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                            }
+                            Text {
+                                text: "Audio call";
+                                font-size: 13px;
+                                color: #8fa89e;
+                                width: parent.width;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
                         }
-                        Text {
-                            text: call-sharing-screen ? "Sharing your screen" : (call-camera-off ? "Camera off" : "Camera");
-                            font-size: 11px;
-                            color: #2dd4a7;
-                            x: 8px;
-                            y: 8px;
-                        }
-                        Image {
-                            source: call-local-preview-image;
-                            image-fit: cover;
-                            x: parent.width - 116px;
-                            y: parent.height - 76px;
-                            width: 100px;
-                            height: 64px;
-                        }
-                    }
-                    if !incoming-call && call-video-status != "": Text {
-                        text: call-video-status;
-                        font-size: 12px;
-                        color: #8fa89e;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                    }
-                    // Call controls: mute / camera / share only
-                    // make sense once the call is connecting or
-                    // connected. Camera and share are video-call
-                    // only. Narrow screens get a 2x2 grid; wide
-                    // screens a single row.
-                    if !incoming-call && !is-narrow: HorizontalLayout {
-                        spacing: 8px;
-                        alignment: center;
-                        if call-state == "Connected" || call-state == "Connecting": Rectangle {
-                            width: 100px; height: 48px; background: #244138; border-radius: 8px;
-                            Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.toggle-mute(); } }
-                        }
-                        if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
-                            width: 100px; height: 48px; background: #244138; border-radius: 8px;
-                            Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.toggle-camera(); } }
-                        }
-                        if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
-                            width: 118px; height: 48px; background: #244138; border-radius: 8px;
-                            Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.toggle-screen-share(); } }
-                        }
+                        // Header overlay: peer, state, live
+                        // duration, busy line — over a translucent
+                        // scrim so it stays readable over video.
+                        // The PiP sits at the row's right end.
                         Rectangle {
-                            width: 100px; height: 48px; background: #dc2626; border-radius: 8px;
-                            Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { root.end-call(); current-page = "chats"; } }
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            // Fixed height: a Rectangle with no
+                            // height binding stretches to the full
+                            // stage here (and `height:
+                            // <layout>.height` is a binding loop,
+                            // the layout fills its parent). 148px
+                            // covers the PiP (100px + padding on
+                            // wide) and a two-line peer name plus
+                            // state, duration and busy line.
+                            height: 148px;
+                            background: #0a100e99;
+                            HorizontalLayout {
+                                width: parent.width;
+                                padding: is-narrow ? 16px : 24px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Text {
+                                        text: call-peer;
+                                        font-size: 24px;
+                                        font-weight: 700;
+                                        color: #eaf4ef;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: call-state;
+                                        font-size: 16px;
+                                        color: #8fa89e;
+                                        wrap: word-wrap;
+                                    }
+                                    if call-duration != "": Text {
+                                        text: call-duration;
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                        color: #2dd4a7;
+                                    }
+                                    if busy-text != "": Text {
+                                        text: busy-text;
+                                        font-size: 12px;
+                                        color: #2dd4a7;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if call-is-video: Rectangle {
+                                    width: is-narrow ? 108px : 160px;
+                                    height: is-narrow ? 72px : 100px;
+                                    background: #0a1512;
+                                    border-width: 2px;
+                                    border-color: #2dd4a7;
+                                    border-radius: 8px;
+                                    if !call-video-swapped: Image {
+                                        source: call-local-preview-image;
+                                        image-fit: cover;
+                                        width: parent.width;
+                                        height: parent.height;
+                                    }
+                                    if call-video-swapped && call-remote-video-live: Image {
+                                        source: call-remote-video-image;
+                                        image-fit: cover;
+                                        width: parent.width;
+                                        height: parent.height;
+                                    }
+                                    if call-video-swapped && !call-remote-video-live: Text {
+                                        text: "Waiting…";
+                                        font-size: 10px;
+                                        color: #8fa89e;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    TouchArea { clicked => { call-video-swapped = !call-video-swapped; } }
+                                }
+                            }
                         }
-                    }
-                    if !incoming-call && is-narrow: VerticalLayout {
-                        spacing: 8px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            if call-state == "Connected" || call-state == "Connecting": Rectangle {
-                                horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
-                                Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.toggle-mute(); } }
-                            }
-                            if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
-                                horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
-                                Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.toggle-camera(); } }
+                        // Bottom overlay: status line, controls,
+                        // error — over a translucent scrim. Same
+                        // controls as before (mute / camera /
+                        // share fire the same callbacks, end call
+                        // ends the call): narrow keeps the 2x2
+                        // grid, wide a single row.
+                        Rectangle {
+                            x: 0px;
+                            y: parent.height - self.height;
+                            width: parent.width;
+                            // Fixed height (see the header bar):
+                            // 200px covers a two-line status, the
+                            // 2x2 grid and an error line. The
+                            // content is bottom-anchored so the
+                            // buttons sit at the screen edge.
+                            height: 200px;
+                            background: #0a100e99;
+                            VerticalLayout {
+                                y: parent.height - self.height;
+                                width: parent.width;
+                                padding: is-narrow ? 16px : 24px;
+                                spacing: 8px;
+                                if call-video-status != "": Text {
+                                    text: call-video-status;
+                                    font-size: 12px;
+                                    color: #8fa89e;
+                                    width: parent.width;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                                if !is-narrow: HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: center;
+                                    if call-state == "Connected" || call-state == "Connecting": Rectangle {
+                                        width: 100px; height: 48px; background: #244138; border-radius: 8px;
+                                        Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.toggle-mute(); } }
+                                    }
+                                    if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                        width: 100px; height: 48px; background: #244138; border-radius: 8px;
+                                        Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.toggle-camera(); } }
+                                    }
+                                    if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                        width: 118px; height: 48px; background: #244138; border-radius: 8px;
+                                        Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.toggle-screen-share(); } }
+                                    }
+                                    if is-android && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                        width: 100px; height: 48px; background: #244138; border-radius: 8px;
+                                        Text { text: call-speakerphone ? "Earpiece" : "Speaker"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.toggle-speakerphone(); } }
+                                    }
+                                    Rectangle {
+                                        width: 100px; height: 48px; background: #dc2626; border-radius: 8px;
+                                        Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { call-video-swapped = false; root.end-call(); current-page = "chats"; } }
+                                    }
+                                }
+                                if is-narrow: VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if call-state == "Connected" || call-state == "Connecting": Rectangle {
+                                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                            Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { clicked => { root.toggle-mute(); } }
+                                        }
+                                        if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                            Text { text: call-camera-off ? "Camera on" : "Camera off"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { clicked => { root.toggle-camera(); } }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                            Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { clicked => { root.toggle-screen-share(); } }
+                                        }
+                                        if is-android && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
+                                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                            Text { text: call-speakerphone ? "Earpiece" : "Speaker"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { clicked => { root.toggle-speakerphone(); } }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1; height: 48px; background: #dc2626; border-radius: 8px;
+                                            Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea { clicked => { call-video-swapped = false; root.end-call(); current-page = "chats"; } }
+                                        }
+                                    }
+                                }
+                                if call-error != "": Text {
+                                    text: call-error;
+                                    font-size: 12px;
+                                    color: #f87171;
+                                    width: parent.width;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
                             }
                         }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
-                                horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
-                                Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.toggle-screen-share(); } }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1; height: 48px; background: #dc2626; border-radius: 8px;
-                                Text { text: "End call"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                                TouchArea { clicked => { root.end-call(); current-page = "chats"; } }
-                            }
-                        }
-                    }
-                    if call-error != "": Text {
-                        text: call-error;
-                        font-size: 12px;
-                        color: #f87171;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
                     }
                 }
 
