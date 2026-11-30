@@ -55,7 +55,11 @@
 //! (`COLOR_FormatYUV420SemiPlanar`, NV12), planar
 //! (`COLOR_FormatYUV420Planar`, I420) — and the format the
 //! encoder actually chose is read back from
-//! `AMediaCodec_getInputFormat` after `start`. The caller hands
+//! `AMediaCodec_getInputFormat` after `start`. A Codec2 encoder
+//! may report flexible itself as the chosen format; the buffers
+//! it takes are NV12, so flexible is read as semi-planar (see
+//! `create_configured_encoder`) instead of failing encoder
+//! creation. The caller hands
 //! in planar YUV (`encode_yuv420_planar`); this module converts
 //! to the chosen format (a copy for planar, a UV interleave for
 //! semi-planar). Camera frames arrive as RGBA (see
@@ -79,7 +83,16 @@
 //! guessed at. Output is YUV (planar or semi-planar, per the
 //! output format's `color-format`, honouring `stride` /
 //! `slice-height`) converted to RGBA with
-//! [`yuv_buffer_to_rgba`].
+//! [`yuv_buffer_to_rgba`]. Codec2 decoders report
+//! `COLOR_FormatYUV420Flexible` as their output format and emit
+//! NV12 buffers for it, and Qualcomm decoders report their 32m
+//! NV12 variant — both are accepted as semi-planar there; a
+//! format that is genuinely unknown is counted (see
+//! [`Vp8Decoder::take_dropped_outputs`]) instead of silently
+//! vanishing. When a keyframe arrives at a different size than
+//! the decoder was configured for (screen share starting or
+//! stopping, camera renegotiating), the decoder is rebuilt for
+//! the new size instead of failing every frame after the switch.
 //!
 //! # Threading and backpressure
 //!
@@ -141,6 +154,12 @@ pub const COLOR_FORMAT_YUV420_SEMI_PLANAR: i32 = 21;
 /// the encoder picks a YUV420 layout and reports it through
 /// `AMediaCodec_getInputFormat` after `start`.
 pub const COLOR_FORMAT_YUV420_FLEXIBLE: i32 = 0x7F42_0888;
+/// `OMX_QCOM_COLOR_FormatYUV420SemiPlanar32m`: Qualcomm's
+/// NV12 variant, Y plane then one interleaved UV plane, with
+/// the row stride (and slice height) aligned to 32. The layout
+/// is NV12; only the alignment differs, and
+/// [`yuv_buffer_to_rgba`] already honours stride / slice-height.
+pub const COLOR_FORMAT_QCOM_YUV420_SEMI_PLANAR_32M: i32 = 0x7FA3_0C00;
 
 // `ndk-sys` 0.6 declares the `AMediaCodec_*` FFI functions but
 // only links `libmediandk` under its `media` feature, which this
@@ -221,13 +240,25 @@ pub fn parse_vp8_keyframe_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 
 /// Convert one decoder output buffer from YUV 4:2:0 to RGBA8888
 /// (BT.601 limited range, via [`crate::video::yuv420_to_rgba`]).
-/// `color_format` is the output format's `color-format` (planar
-/// 19 or semi-planar 21); `stride` / `slice_height` are the
-/// output format's row stride and slice height (0 falls back to
-/// `width` / `height`). Returns `None` for any other colour
-/// format, zero dimensions, or a buffer too short for the
-/// planes it claims — the decoder skips that frame instead of
-/// showing a half-decoded one.
+/// `color_format` is the output format's `color-format`: planar
+/// 19 or semi-planar 21, and — the case that used to drop every
+/// frame on modern devices — `COLOR_FormatYUV420Flexible`
+/// (`0x7F420888`) and Qualcomm's `YUV420SemiPlanar32m`
+/// (`0x7FA30C00`), which are both NV12 layouts (Y plane, then
+/// one interleaved UV plane). Codec2 decoders (the standard
+/// stack on Android 10+, including the VP8 decoders on Android
+/// 16 phones) report flexible as their output format and emit
+/// NV12 buffers, so treating flexible as anything else — or
+/// rejecting it — means the decoder produces output the pipeline
+/// can never display: every remote frame is silently skipped
+/// while the counters claim video is live. The 32m variant
+/// differs from plain NV12 only in stride alignment, which the
+/// `stride` / `slice_height` handling below already honours.
+/// `stride` / `slice_height` are the output format's row stride
+/// and slice height (0 falls back to `width` / `height`).
+/// Returns `None` for any other colour format, zero dimensions,
+/// or a buffer too short for the planes it claims — the decoder
+/// skips that frame instead of showing a half-decoded one.
 #[must_use]
 pub fn yuv_buffer_to_rgba(
     buffer: &[u8],
@@ -275,11 +306,17 @@ pub fn yuv_buffer_to_rgba(
                 h,
             )
         }
-        COLOR_FORMAT_YUV420_SEMI_PLANAR => {
+        COLOR_FORMAT_YUV420_SEMI_PLANAR
+        | COLOR_FORMAT_YUV420_FLEXIBLE
+        | COLOR_FORMAT_QCOM_YUV420_SEMI_PLANAR_32M => {
             // NV12: one interleaved UV plane after Y. The U
             // plane is that buffer with pixel stride 2; the V
             // plane is the same buffer starting one byte later,
-            // also with pixel stride 2.
+            // also with pixel stride 2. This arm also covers
+            // flexible output (Codec2 decoders emit NV12 for it)
+            // and Qualcomm's 32m variant (NV12 with 32-aligned
+            // stride, honoured through `row_stride` /
+            // `slice_height` above).
             let uv_bytes = buffer.get(y_len..y_len.saturating_add(uv_len.saturating_mul(2)))?;
             let y_plane = buffer.get(..y_len)?;
             let u_plane = uv_bytes;
@@ -522,7 +559,17 @@ fn create_configured_encoder(
                 continue;
             }
             // Learn the actual input colour format: a flexible
-            // configuration resolves to a concrete one here.
+            // configuration usually resolves to a concrete one
+            // here — but a Codec2 encoder may report flexible
+            // itself as the chosen layout, and the buffers it
+            // takes are NV12 (the same layout a flexible
+            // decoder emits), so flexible is read as
+            // semi-planar rather than failing encoder creation
+            // outright. Rejecting it here used to mean the
+            // whole video send path failed on such devices
+            // while the local preview kept moving, so the user
+            // believed video was being sent and the peer saw
+            // nothing.
             let input_format = ffi::AMediaCodec_getInputFormat(codec_ptr);
             let actual = if input_format.is_null() {
                 color_format
@@ -530,6 +577,11 @@ fn create_configured_encoder(
                 let chosen = format_get_i32(input_format, c"color-format").unwrap_or(color_format);
                 ffi::AMediaFormat_delete(input_format);
                 chosen
+            };
+            let actual = if actual == COLOR_FORMAT_YUV420_FLEXIBLE {
+                COLOR_FORMAT_YUV420_SEMI_PLANAR
+            } else {
+                actual
             };
             if actual != COLOR_FORMAT_YUV420_PLANAR && actual != COLOR_FORMAT_YUV420_SEMI_PLANAR {
                 Codec::delete(codec_ptr);
@@ -818,6 +870,14 @@ pub struct Vp8Decoder {
     height: u32,
     /// Whether `configure` has run yet.
     configured: bool,
+    /// Output buffers the decoder produced but
+    /// [`yuv_buffer_to_rgba`] could not convert (unknown colour
+    /// format, short buffer): frames that arrived and were lost
+    /// at the last step. Read (and reset) with
+    /// [`Self::take_dropped_outputs`], so the pipeline can count
+    /// them as errors instead of silently showing nothing while
+    /// the "decoded" counter climbs.
+    dropped_outputs: u64,
 }
 
 #[cfg(target_os = "android")]
@@ -837,6 +897,22 @@ impl Vp8Decoder {
     /// Returns [`Vp8Error::Unsupported`] when the device has no
     /// VP8 decoder.
     pub fn new() -> Result<Self, Vp8Error> {
+        Ok(Self {
+            codec: Self::create_codec()?,
+            width: 0,
+            height: 0,
+            configured: false,
+            dropped_outputs: 0,
+        })
+    }
+
+    /// Create one unconfigured VP8 decoder codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Vp8Error::Unsupported`] when the device has no
+    /// VP8 decoder.
+    fn create_codec() -> Result<Codec, Vp8Error> {
         // Safety: the pointer is checked before wrapping.
         unsafe {
             let ptr = ffi::AMediaCodec_createDecoderByType(c"video/x-vnd.on2.vp8".as_ptr());
@@ -846,12 +922,7 @@ impl Vp8Decoder {
                         .to_string(),
                 ));
             }
-            Ok(Self {
-                codec: Codec { ptr },
-                width: 0,
-                height: 0,
-                configured: false,
-            })
+            Ok(Codec { ptr })
         }
     }
 
@@ -864,10 +935,28 @@ impl Vp8Decoder {
         self.configured
     }
 
+    /// Output buffers produced since the last call that
+    /// [`yuv_buffer_to_rgba`] could not convert, and reset the
+    /// count to zero: decoded frames that arrived and were lost
+    /// at the last step. The pipeline adds these to its remote
+    /// video error counter, so a decoder whose output format
+    /// this build cannot read shows up as an error instead of a
+    /// black remote video with a "live" status.
+    #[must_use]
+    pub fn take_dropped_outputs(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped_outputs)
+    }
+
     /// Decode one complete VP8 frame. Returns the decoded RGBA
     /// frame, or `None` when the frame needs more data to
     /// produce one (an interframe before any keyframe, or no
-    /// output buffer ready yet).
+    /// output buffer ready yet). A keyframe at a different size
+    /// than the decoder was configured for rebuilds the decoder
+    /// for the new size first: a `MediaCodec` decoder configured
+    /// for the camera size cannot decode screen-share frames at
+    /// the screen size, so without the rebuild every frame after
+    /// a source switch fails and remote video stays black until
+    /// the size happens to switch back.
     ///
     /// # Errors
     ///
@@ -886,6 +975,18 @@ impl Vp8Decoder {
                 return Ok(None);
             };
             self.configure(width, height)?;
+        } else if let Some((width, height)) = parse_vp8_keyframe_dimensions(data) {
+            // A keyframe is the only frame that carries a size,
+            // and the sender forces one on every source switch:
+            // a new size here means the peer switched source
+            // (camera <-> screen) or renegotiated, and the
+            // decoder must follow it. Interframes never reach
+            // this branch (the parser returns `None` for them),
+            // so a configured decoder keeps decoding them at
+            // the size it has.
+            if (width, height) != (self.width, self.height) {
+                self.configure(width, height)?;
+            }
         }
         // Safety: the codec is live; the input buffer pointer
         // and size come from `AMediaCodec_getInputBuffer` and are
@@ -933,8 +1034,14 @@ impl Vp8Decoder {
     }
 
     /// Configure (and start) the decoder for `width` x
-    /// `height`. Runs once, on the first keyframe.
+    /// `height`. Runs on the first keyframe, and again whenever
+    /// a keyframe arrives at a different size: a fresh codec is
+    /// created and configured first, and only then replaces the
+    /// old one (whose `Drop` stops and deletes it), so a failed
+    /// reconfigure leaves the working decoder in place instead
+    /// of destroying it.
     fn configure(&mut self, width: u32, height: u32) -> Result<(), Vp8Error> {
+        let codec = Self::create_codec()?;
         // Safety: the codec is live; the format is deleted on
         // every path.
         unsafe {
@@ -947,13 +1054,8 @@ impl Vp8Decoder {
             format_set_mime(format);
             format_set_i32(format, c"width", i32::try_from(width).unwrap_or(0));
             format_set_i32(format, c"height", i32::try_from(height).unwrap_or(0));
-            let status = ffi::AMediaCodec_configure(
-                self.codec.ptr,
-                format,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-            );
+            let status =
+                ffi::AMediaCodec_configure(codec.ptr, format, ptr::null_mut(), ptr::null_mut(), 0);
             ffi::AMediaFormat_delete(format);
             if !status_ok(status) {
                 return Err(Vp8Error::Decode(format!(
@@ -961,7 +1063,7 @@ impl Vp8Decoder {
                     status.0
                 )));
             }
-            let status = ffi::AMediaCodec_start(self.codec.ptr);
+            let status = ffi::AMediaCodec_start(codec.ptr);
             if !status_ok(status) {
                 return Err(Vp8Error::Decode(format!(
                     "decoder start failed: status {}",
@@ -969,6 +1071,7 @@ impl Vp8Decoder {
                 )));
             }
         }
+        self.codec = codec;
         self.width = width;
         self.height = height;
         self.configured = true;
@@ -1044,7 +1147,7 @@ impl Vp8Decoder {
                     let size = usize::try_from(info.size).unwrap_or(0);
                     if offset.saturating_add(size) <= buf_size {
                         let bytes = std::slice::from_raw_parts(buf.add(offset), size);
-                        if let Some(rgba) = yuv_buffer_to_rgba(
+                        match yuv_buffer_to_rgba(
                             bytes,
                             width,
                             height,
@@ -1052,11 +1155,24 @@ impl Vp8Decoder {
                             stride,
                             slice_height,
                         ) {
-                            latest = Some(DecodedFrame {
-                                rgba,
-                                width,
-                                height,
-                            });
+                            Some(rgba) => {
+                                latest = Some(DecodedFrame {
+                                    rgba,
+                                    width,
+                                    height,
+                                });
+                            }
+                            // The decoder produced a frame this
+                            // build cannot convert (an output
+                            // colour format outside the NV12 /
+                            // I420 set): count it, so the
+                            // pipeline reports it as an error
+                            // instead of silently showing
+                            // nothing while the "decoded"
+                            // counter climbs.
+                            None => {
+                                self.dropped_outputs = self.dropped_outputs.saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -1236,6 +1352,14 @@ impl Vp8Decoder {
             "the Android MediaCodec VP8 decoder is not available on this platform".to_string(),
         ))
     }
+
+    /// Output buffers produced since the last call that could
+    /// not be converted. Host stub: there is no decoder, so
+    /// always zero.
+    #[must_use]
+    pub fn take_dropped_outputs(&mut self) -> u64 {
+        0
+    }
 }
 
 /// Whether this device can VP8-encode call video. `false` on
@@ -1393,6 +1517,59 @@ mod tests {
         // A zero stride falls back to the width.
         let rgba = yuv_buffer_to_rgba(&planar, 2, 2, COLOR_FORMAT_YUV420_PLANAR, 0, 0).unwrap();
         assert_eq!(rgba.len(), 16);
+    }
+
+    #[test]
+    fn yuv_buffer_to_rgba_handles_flexible_and_qcom_32m_output() {
+        // Regression: Codec2 decoders (the standard stack on
+        // Android 10+, including the VP8 decoders on Android 16
+        // phones) report COLOR_FormatYUV420Flexible as their
+        // output format and emit NV12 buffers for it. The old
+        // code accepted only planar 19 and semi-planar 21, so
+        // every remote frame from such a decoder was dropped in
+        // `yuv_buffer_to_rgba` — remote video never displayed
+        // while the pipeline counted the frames as decoded.
+        // Same NV12 frame as the semi-planar case, reported as
+        // flexible: it must convert, not vanish.
+        let nv12 = [16u8, 16, 16, 16, 128, 128];
+        let rgba = yuv_buffer_to_rgba(&nv12, 2, 2, COLOR_FORMAT_YUV420_FLEXIBLE, 2, 2).unwrap();
+        assert_eq!(
+            rgba,
+            vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+            "flexible output is NV12"
+        );
+        // Qualcomm's 32m variant: same NV12 layout, but the row
+        // stride (32) and slice height (32) are 32-aligned, so
+        // the Y plane is 32x32 bytes and the UV plane starts at
+        // byte 1024 with a 16-byte row stride. Padding bytes are
+        // skipped, not read as pixels.
+        let mut qcom = vec![0u8; 32 * 32 + 16 * 16 * 2];
+        // Y = 16 (black) at the four pixel positions.
+        qcom[0] = 16;
+        qcom[1] = 16;
+        qcom[32] = 16;
+        qcom[33] = 16;
+        // Interleaved UV = 128 at the chroma sample.
+        qcom[1024] = 128;
+        qcom[1025] = 128;
+        let rgba = yuv_buffer_to_rgba(
+            &qcom,
+            2,
+            2,
+            COLOR_FORMAT_QCOM_YUV420_SEMI_PLANAR_32M,
+            32,
+            32,
+        )
+        .unwrap();
+        assert_eq!(
+            rgba,
+            vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+            "QCOM 32m output is NV12 with aligned stride"
+        );
+        // A genuinely unknown format is still rejected, never
+        // misread as NV12.
+        assert!(yuv_buffer_to_rgba(&nv12, 2, 2, 99, 2, 2).is_none());
+        assert!(yuv_buffer_to_rgba(&nv12, 2, 2, 0x7F00_0789, 2, 2).is_none());
     }
 
     #[test]
