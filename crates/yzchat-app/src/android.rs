@@ -794,6 +794,300 @@ fn call_service_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, start:
     }
 }
 
+/// `AudioManager` mode for an active voice/video call, and the
+/// idle mode to restore when the call ends. Values from
+/// `android.media.AudioManager` (`MODE_IN_COMMUNICATION` = 3,
+/// `MODE_NORMAL` = 2); stable since API 1 / 11, so they are
+/// written out rather than read over JNI.
+#[cfg(target_os = "android")]
+const AUDIO_MODE_IN_COMMUNICATION: i32 = 3;
+#[cfg(target_os = "android")]
+const AUDIO_MODE_NORMAL: i32 = 2;
+
+/// `AudioDeviceInfo` types for the built-in earpiece and
+/// loudspeaker (`TYPE_BUILTIN_EARPIECE` = 1,
+/// `TYPE_BUILTIN_SPEAKER` = 2, API 23+), used by the API 31+
+/// speakerphone path (`setCommunicationDevice`).
+#[cfg(target_os = "android")]
+const AUDIO_DEVICE_TYPE_BUILTIN_EARPIECE: i32 = 1;
+#[cfg(target_os = "android")]
+const AUDIO_DEVICE_TYPE_BUILTIN_SPEAKER: i32 = 2;
+
+/// The SDK level at which `AudioManager.setSpeakerphoneOn` was
+/// deprecated in favour of `setCommunicationDevice` (Android
+/// 12). On API 31+ the legacy call is ignored on many devices,
+/// so the speakerphone toggle uses the communication-device
+/// API there and the legacy call below it.
+#[cfg(target_os = "android")]
+const COMMUNICATION_DEVICE_MIN_SDK: i32 = 31;
+
+/// Put the device's audio stack into call mode
+/// (`AudioManager.setMode(MODE_IN_COMMUNICATION)`) when a call
+/// starts. Call mode routes the mic through the voice-call
+/// path (echo cancellation, voice-call stream) instead of the
+/// AAudio default (Media usage, loudspeaker, no echo
+/// cancellation); the loudspeaker itself is set separately by
+/// [`set_speakerphone`], because call mode alone routes output
+/// to the earpiece. Needs `MODIFY_AUDIO_SETTINGS` (manifest).
+/// Returns `false` when the activity is not published yet or
+/// the JNI call fails; callers warn and keep the call going.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn set_call_audio_mode() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    set_audio_mode_via_vm(&vm, activity_raw, AUDIO_MODE_IN_COMMUNICATION)
+}
+
+/// Restore normal audio mode (`MODE_NORMAL`) when a call ends,
+/// and clear any explicit communication device set by
+/// [`set_speakerphone`] on API 31+, so the next media playback
+/// (or the next call) starts from the system default instead of
+/// inheriting the call's routing. Safe to call when no call
+/// ever set the mode. Returns `false` when the activity is not
+/// published yet or the JNI call fails.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn restore_audio_mode() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let sdk = android_sdk_int(&app);
+    restore_audio_mode_via_vm(&vm, activity_raw, sdk)
+}
+
+/// Turn the loudspeaker route for the live call on or off. On
+/// API 31+ this uses `AudioManager.setCommunicationDevice`
+/// with the built-in speaker (on) or earpiece (off), because
+/// `setSpeakerphoneOn` is deprecated there and ignored on many
+/// devices; below API 31 it uses `setSpeakerphoneOn`. When no
+/// matching communication device is listed on API 31+, it
+/// falls back to the legacy call (on) or clears the explicit
+/// device (off, returning routing to the system default).
+/// Needs `MODIFY_AUDIO_SETTINGS` (manifest). Returns `false`
+/// when the activity is not published yet or the JNI call
+/// fails; callers keep the previous route.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn set_speakerphone(on: bool) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let sdk = android_sdk_int(&app);
+    set_speakerphone_via_vm(&vm, activity_raw, sdk, on)
+}
+
+/// Set the `AudioManager` mode over JNI (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+#[cfg(target_os = "android")]
+fn set_audio_mode_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, mode: i32) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("audio")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        env.call_method(
+            &manager,
+            jni::jni_str!("setMode"),
+            jni::jni_sig!("(I)V"),
+            &[jni::objects::JValue::Int(mode)],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("yzchat: setting Android audio mode failed: {error}");
+            false
+        }
+    }
+}
+
+/// Restore normal audio mode over JNI, clearing the explicit
+/// communication device on API 31+ (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+/// The mode is restored first, so a failure clearing the
+/// device cannot lose the mode restore.
+#[cfg(target_os = "android")]
+fn restore_audio_mode_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, sdk: i32) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("audio")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        env.call_method(
+            &manager,
+            jni::jni_str!("setMode"),
+            jni::jni_sig!("(I)V"),
+            &[jni::objects::JValue::Int(AUDIO_MODE_NORMAL)],
+        )?
+        .v()?;
+        if sdk >= COMMUNICATION_DEVICE_MIN_SDK {
+            // Best effort after the mode restore: a failure here
+            // is logged, not fatal.
+            match env.call_method(
+                &manager,
+                jni::jni_str!("clearCommunicationDevice"),
+                jni::jni_sig!("()Z"),
+                &[],
+            ) {
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("yzchat: clearing Android communication device failed: {error}");
+                }
+            }
+        }
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("yzchat: restoring Android audio mode failed: {error}");
+            false
+        }
+    }
+}
+
+/// Turn the loudspeaker route on or off over JNI (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+#[cfg(target_os = "android")]
+fn set_speakerphone_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    sdk: i32,
+    on: bool,
+) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("audio")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        if sdk >= COMMUNICATION_DEVICE_MIN_SDK {
+            // API 31+: pick the built-in speaker / earpiece from
+            // the available communication devices and select it
+            // explicitly.
+            let target = if on {
+                AUDIO_DEVICE_TYPE_BUILTIN_SPEAKER
+            } else {
+                AUDIO_DEVICE_TYPE_BUILTIN_EARPIECE
+            };
+            let devices = env
+                .call_method(
+                    &manager,
+                    jni::jni_str!("getAvailableCommunicationDevices"),
+                    jni::jni_sig!("()Ljava/util/List;"),
+                    &[],
+                )?
+                .l()?;
+            let count = env
+                .call_method(&devices, jni::jni_str!("size"), jni::jni_sig!("()I"), &[])?
+                .i()?;
+            let mut chosen: Option<jni::objects::JObject<'_>> = None;
+            let mut index = 0;
+            while index < count {
+                let device = env
+                    .call_method(
+                        &devices,
+                        jni::jni_str!("get"),
+                        jni::jni_sig!("(I)Ljava/lang/Object;"),
+                        &[jni::objects::JValue::Int(index)],
+                    )?
+                    .l()?;
+                let device_type = env
+                    .call_method(&device, jni::jni_str!("getType"), jni::jni_sig!("()I"), &[])?
+                    .i()?;
+                if device_type == target {
+                    chosen = Some(device);
+                    break;
+                }
+                index += 1;
+            }
+            if let Some(device) = chosen {
+                let selected = env
+                    .call_method(
+                        &manager,
+                        jni::jni_str!("setCommunicationDevice"),
+                        jni::jni_sig!("(Landroid/media/AudioDeviceInfo;)Z"),
+                        &[jni::objects::JValue::Object(device.as_ref())],
+                    )?
+                    .z()?;
+                return Ok(selected);
+            }
+            if !on {
+                // No earpiece listed: clear the explicit device
+                // and let the system pick its default route.
+                let cleared = env
+                    .call_method(
+                        &manager,
+                        jni::jni_str!("clearCommunicationDevice"),
+                        jni::jni_sig!("()Z"),
+                        &[],
+                    )?
+                    .z()?;
+                return Ok(cleared);
+            }
+            // No speaker listed: fall through to the legacy call
+            // below as a best effort.
+        }
+        env.call_method(
+            &manager,
+            jni::jni_str!("setSpeakerphoneOn"),
+            jni::jni_sig!("(Z)V"),
+            &[jni::objects::JValue::Bool(on)],
+        )?
+        .v()?;
+        Ok(true)
+    });
+    match outcome {
+        Ok(done) => done,
+        Err(error) => {
+            eprintln!("yzchat: setting Android speakerphone failed: {error}");
+            false
+        }
+    }
+}
+
 /// Frames arriving from the MediaProjection screen capture
 /// activity, as RGBA `VideoFrame`s. The sender is stored here so
 /// the native `onFrame` callback (a static method on
