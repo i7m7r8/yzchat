@@ -129,15 +129,21 @@ export component AppWindow inherits Window {
     in-out property <string> call-state: "Idle";
     in-out property <bool> incoming-call: false;
     in-out property <bool> call-muted: false;
-    in-out property <bool> call-camera-off: false;
-    in-out property <bool> call-sharing: false;
     in-out property <string> message-input: "";
     in-out property <string> search-text: "";
     in-out property <string> invite-text: "";
     in-out property <image> invite-qr-image;
     in-out property <string> invite-input: "";
     in-out property <string> contact-name-input: "";
-    in-out property <string> error-text: "";
+    // QR scanner + instant "My QR" (Contacts page; wired in
+    // `wire_qr_scan` in lib.rs). `my-qr-visible` shows the panel
+    // with the already-generated `invite-qr-image`; `qr-scanning`
+    // is true while the scan thread owns the camera, and
+    // `qr-scan-status` carries its human-readable state.
+    in-out property <bool> my-qr-visible: false;
+    in-out property <bool> qr-scanning: false;
+    in-out property <string> qr-scan-status: "";
+    in-out property <image> qr-scan-preview-image;
     in-out property <string> chats-error: "";
     in-out property <string> contacts-error: "";
     in-out property <string> groups-error: "";
@@ -170,7 +176,6 @@ export component AppWindow inherits Window {
     in-out property <bool> show-gif-picker: false;
     in-out property <bool> voice-recording: false;
     in-out property <string> voice-recording-text: "";
-    in-out property <string> voice-playing-id: "";
     in-out property <string> selected-contact: "";
     in-out property <string> contact-rename-input: "";
 
@@ -245,8 +250,6 @@ export component AppWindow inherits Window {
     callback accept-call();
     callback decline-call();
     callback toggle-mute();
-    callback toggle-camera();
-    callback toggle-screen-share();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool);
     callback set-identity-passphrase(string, string);
     callback unlock(string);
@@ -256,6 +259,11 @@ export component AppWindow inherits Window {
     callback verify-safety();
     callback confirm-safety-verified();
     callback copy-invite();
+    // QR scanner + instant "My QR" (Contacts page).
+    callback start-qr-scan();
+    callback cancel-qr-scan();
+    callback show-my-qr();
+    callback hide-my-qr();
     callback open-settings();
     callback back-to-chats();
     callback search-chats();
@@ -328,6 +336,11 @@ export component AppWindow inherits Window {
                         font-size: 12px;
                         color: #8fa89e;
                         wrap: word-wrap;
+                    }
+                    Rectangle {
+                        width: 84px; height: 36px; background: #244138; border-radius: 8px;
+                        Text { text: "My QR"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { current-page = "contacts"; contacts-error = ""; root.show-my-qr(); } }
                     }
                     Rectangle {
                         height: 28px;
@@ -974,6 +987,13 @@ export component AppWindow inherits Window {
                 if current-page == "contacts": Flickable {
                     width: parent.width;
                     height: parent.height;
+                    // A single-line TextInput reports a minimum width of its
+                    // full text, so a pasted ~190-char invite would widen
+                    // this page past a 360px viewport and push it off-screen
+                    // (the same hazard that blanked Settings). Pin the
+                    // content width to the viewport; vertical scrolling is
+                    // unaffected (content-height is still auto-computed).
+                    content-width: self.width;
                     VerticalLayout {
                     width: parent.width;
                     padding: is-narrow ? 16px : 24px;
@@ -996,6 +1016,69 @@ export component AppWindow inherits Window {
                         width: 180px; height: 48px; background: #0e9f7a; border-radius: 8px;
                         Text { text: "Add Contact"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { root.add-contact(invite-input, contact-name-input); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1; min-width: 120px; height: 48px; background: qr-scanning ? #1a2e26 : #244138; border-radius: 8px;
+                            Text { text: qr-scanning ? "Scanning…" : "Scan QR"; font-size: 14px; color: qr-scanning ? #5f7a70 : white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { enabled: !qr-scanning; clicked => { root.start-qr-scan(); } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; min-width: 120px; height: 48px; background: #244138; border-radius: 8px;
+                            Text { text: "My QR"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.show-my-qr(); } }
+                        }
+                    }
+                    if qr-scanning: VerticalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            height: 240px; background: #000000; border-radius: 8px;
+                            Image { source: qr-scan-preview-image; width: parent.width; height: parent.height; image-fit: contain; }
+                        }
+                        if qr-scan-status != "": Text {
+                            text: qr-scan-status;
+                            font-size: 12px;
+                            color: #2dd4a7;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            width: 180px; height: 48px; background: #244138; border-radius: 8px;
+                            Text { text: "Cancel scanning"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.cancel-qr-scan(); } }
+                        }
+                    }
+                    if !qr-scanning && qr-scan-status != "": Text {
+                        text: qr-scan-status;
+                        font-size: 12px;
+                        color: #2dd4a7;
+                        wrap: word-wrap;
+                    }
+                    if my-qr-visible: VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "My invite QR"; font-size: 16px; font-weight: 700; color: #eaf4ef; }
+                        Text { text: "Show this code to your peer — they scan it from their Contacts page. The code holds your v2 invite, fingerprint included."; font-size: 13px; color: #8fa89e; wrap: word-wrap; }
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 240px; height: 240px; background: white; border-radius: 8px;
+                                Image { source: invite-qr-image; width: parent.width; height: parent.height; image-fit: contain; }
+                            }
+                        }
+                        Text { text: invite-text; font-size: 11px; color: #8fa89e; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1; min-width: 120px; height: 48px; background: #0e9f7a; border-radius: 8px;
+                                Text { text: "Copy invite"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.copy-invite(); } }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1; min-width: 120px; height: 48px; background: #244138; border-radius: 8px;
+                                Text { text: "Hide"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.hide-my-qr(); } }
+                            }
+                        }
                     }
                     if contacts-error != "": Text {
                         text: contacts-error;
@@ -1184,6 +1267,10 @@ export component AppWindow inherits Window {
                 if current-page == "groups": Flickable {
                     width: parent.width;
                     height: parent.height;
+                    // Same class fix as Contacts/Settings: a long group name
+                    // in the TextInput below must never widen this page past
+                    // the viewport on a phone.
+                    content-width: self.width;
                     VerticalLayout {
                     width: parent.width;
                     padding: is-narrow ? 16px : 24px;
@@ -1403,10 +1490,10 @@ export component AppWindow inherits Window {
                         horizontal-alignment: center;
                     }
                     // Call controls: mute only makes sense once the
-                    // call is connecting or connected; camera and
-                    // screen share are hidden until video sending
-                    // exists (see the note above) so the toggles
-                    // can never imply the peer sees anything.
+                    // call is connecting or connected. There is no
+                    // camera or screen-share toggle: video sending
+                    // does not exist yet (see the note above), so no
+                    // toggle may imply the peer sees anything.
                     if !incoming-call && !is-narrow: HorizontalLayout {
                         spacing: 8px;
                         alignment: center;
@@ -1447,6 +1534,16 @@ export component AppWindow inherits Window {
                 if current-page == "settings": Flickable {
                     width: parent.width;
                     height: parent.height;
+                    // Content is exactly the viewport width: a
+                    // single-line TextInput reports a minimum width
+                    // of its full text, so a long value (a ~190-char
+                    // v2 invite, a long relay URL or passphrase)
+                    // would otherwise widen the content past a 360px
+                    // phone and push the whole page off-screen
+                    // (blank Settings on the user's phone). Vertical
+                    // scrolling is unaffected: content-height is
+                    // still computed from the content.
+                    content-width: self.width;
                     VerticalLayout {
                     width: parent.width;
                     padding: is-narrow ? 16px : 24px;
@@ -1505,11 +1602,18 @@ export component AppWindow inherits Window {
                     }
                     if settings-status != "": Text { text: settings-status; font-size: 12px; color: #6ee7b7; wrap: word-wrap; }
                     Text { text: "Your invite (share this text with a peer so they can add you):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
-                    TextInput {
-                        text <=> invite-text;
+                    // Display-only wrapping text, as on the Contacts
+                    // page: the invite is ~190 chars, and a
+                    // single-line TextInput holding it reports a
+                    // minimum width of the full text, which widened
+                    // this Flickable's content past a 360px phone
+                    // and blanked the whole page. Copying is via
+                    // the button below (and the QR code under it).
+                    Text {
+                        text: invite-text;
                         font-size: 12px;
                         color: #8fa89e;
-                        read-only: true;
+                        wrap: word-wrap;
                     }
                     Rectangle {
                         width: 180px; height: 48px; background: #0e9f7a; border-radius: 8px;
