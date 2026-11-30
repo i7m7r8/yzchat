@@ -630,24 +630,6 @@ impl MultiDeviceRatchet {
         session.encrypt(plaintext, associated_data)
     }
 
-    /// Decrypt a message that arrived from one device.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the device is unknown or decryption fails.
-    pub fn decrypt_from(
-        &mut self,
-        device_id: &str,
-        message: &RatchetMessage,
-        associated_data: &[u8],
-    ) -> Result<Vec<u8>> {
-        let session = self
-            .sessions
-            .get_mut(device_id)
-            .ok_or_else(|| CryptoError::InvalidInput(format!("unknown device: {device_id}")))?;
-        session.decrypt(message, associated_data)
-    }
-
     /// Device ids with sessions, sorted.
     #[must_use]
     pub fn device_ids(&self) -> Vec<String> {
