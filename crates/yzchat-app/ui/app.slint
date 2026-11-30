@@ -26,6 +26,26 @@
 //   * Nothing has a fixed pixel width that can overflow a
 //     360px viewport: flexible rows stretch, long text elides
 //     or wraps, primary touch targets are >= 44px tall.
+//   * TEXT FIELDS — every TextInput sits in a visible field box
+//     (Rectangle, #14231d fill, 1px #2a4a3e border, teal when
+//     focused, 48px tall, 12px text inset). A bare TextInput has
+//     no background or border at all, so on this dark theme it
+//     was invisible — and on Android its caret / native cursor
+//     handle (both coloured by selection-background-color, teal
+//     here) floated detached at the field's left edge, over other
+//     text. The box + inset keep the caret and handle inside a
+//     visible field. Slint exposes no .slint API to hide or move
+//     Android's native handles; the box is the fix available here.
+//   * KEYBOARD — Settings / Contacts / Groups / unlock are
+//     Flickables, and Slint auto-scrolls the focused field above
+//     the virtual keyboard (the Android backend reports the
+//     keyboard rect; a Flickable shrinks its viewport to it) —
+//     but only if there is scrollable content below the field.
+//     Each of those pages ends with a 300px empty spacer so even
+//     the last field and its action button can be scrolled above
+//     the keyboard. The chat composer is not in a Flickable, so
+//     it cannot scroll; it relies on the window shrinking above
+//     the keyboard instead.
 //   * The Rust side never reads `current-chat` (it tracks the
 //     open conversation in its own state), so clearing
 //     `current-chat` in Slint is purely a narrow-screen
@@ -171,6 +191,7 @@ export component AppWindow inherits Window {
     in-out property <bool> selected-contact-blocked: false;
     in-out property <bool> confirm-delete-contact: false;
     in-out property <string> reply-context: "";
+    in-out property <string> typing-text: "";
     in-out property <string> reaction-picker-for: "";
     in-out property <bool> show-sticker-picker: false;
     in-out property <bool> show-gif-picker: false;
@@ -222,6 +243,7 @@ export component AppWindow inherits Window {
 
     // --- callbacks (wired from Rust) ---
     callback send-message(string);
+    callback notify-typing(bool);
     callback add-contact(string, string);
     callback select-chat(string);
     callback open-contact-chat(string);
@@ -269,37 +291,78 @@ export component AppWindow inherits Window {
     callback search-chats();
 
     // ---- unlock screen (store is passphrase-protected) ----
+    // Unlock screen: a Flickable, not a centred VerticalLayout,
+    // so the passphrase field and the Unlock button can scroll
+    // above the open keyboard (see the header note) instead of
+    // being covered by it. The logo and button are centred with
+    // HorizontalLayouts; the field is a full-width field box.
     if locked: VerticalLayout {
-        alignment: center;
-        padding: is-narrow ? 24px : 40px;
-        spacing: 12px;
-        Rectangle {
-            width: 56px; height: 56px; background: #2dd4a7; border-radius: 14px;
-            Text { text: "yz"; font-size: 24px; font-weight: 700; color: #06281f; horizontal-alignment: center; vertical-alignment: center; }
-        }
-        Text { text: "yzchat is locked"; font-size: 22px; font-weight: 700; color: #eaf4ef; horizontal-alignment: center; }
-        Text { text: "This identity is protected by a passphrase. Enter it to unlock."; font-size: 13px; color: #8fa89e; wrap: word-wrap; horizontal-alignment: center; }
-        Text { text: "Passphrase:"; font-size: 13px; font-weight: 600; color: #eaf4ef; horizontal-alignment: center; }
-        TextInput { text <=> unlock-passphrase; input-type: password; font-size: 14px; color: #eaf4ef; }
-        Text { text: "If you forget this passphrase the identity can't be recovered."; font-size: 12px; color: #f5b544; wrap: word-wrap; horizontal-alignment: center; }
-        Rectangle {
-            width: 200px; height: 48px; background: #0e9f7a; border-radius: 8px;
-            Text { text: "Unlock"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-            TouchArea { clicked => { unlocking = true; unlock-error = ""; root.unlock(unlock-passphrase); } }
-        }
-        if unlocking: Text {
-            text: "Unlocking…";
-            font-size: 12px;
-            color: #2dd4a7;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-        }
-        if unlock-error != "": Text {
-            text: unlock-error;
-            font-size: 12px;
-            color: #f87171;
-            wrap: word-wrap;
-            horizontal-alignment: center;
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            VerticalLayout {
+                width: parent.width;
+                padding: is-narrow ? 24px : 40px;
+                spacing: 12px;
+                Rectangle { height: is-narrow ? 16px : 64px; }
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 56px; height: 56px; background: #2dd4a7; border-radius: 14px;
+                        Text { text: "yz"; font-size: 24px; font-weight: 700; color: #06281f; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                Text { text: "yzchat is locked"; font-size: 22px; font-weight: 700; color: #eaf4ef; horizontal-alignment: center; }
+                Text { text: "This identity is protected by a passphrase. Enter it to unlock."; font-size: 13px; color: #8fa89e; wrap: word-wrap; horizontal-alignment: center; }
+                Text { text: "Passphrase:"; font-size: 13px; font-weight: 600; color: #eaf4ef; horizontal-alignment: center; }
+                Rectangle {
+                    height: 52px;
+                    background: #14231d;
+                    border-width: 1px;
+                    border-color: unlock-field.has-focus ? #2dd4a7 : #2a4a3e;
+                    border-radius: 8px;
+                    unlock-field := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        min-width: 0px;
+                        text <=> unlock-passphrase;
+                        input-type: password;
+                        font-size: 14px;
+                        color: #eaf4ef;
+                        vertical-alignment: center;
+                        selection-background-color: #2dd4a7;
+                        selection-foreground-color: #06281f;
+                        accepted => { unlocking = true; unlock-error = ""; root.unlock(unlock-passphrase); }
+                    }
+                }
+                Text { text: "If you forget this passphrase the identity can't be recovered."; font-size: 12px; color: #f5b544; wrap: word-wrap; horizontal-alignment: center; }
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 200px; height: 48px; background: #0e9f7a; border-radius: 8px;
+                        Text { text: "Unlock"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { unlocking = true; unlock-error = ""; root.unlock(unlock-passphrase); } }
+                    }
+                }
+                if unlocking: Text {
+                    text: "Unlocking…";
+                    font-size: 12px;
+                    color: #2dd4a7;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                if unlock-error != "": Text {
+                    text: unlock-error;
+                    font-size: 12px;
+                    color: #f87171;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+                // Keyboard spacer: lets the Unlock button scroll
+                // above the open keyboard (see the header note).
+                Rectangle { height: 300px; }
+            }
         }
     }
 
@@ -343,14 +406,23 @@ export component AppWindow inherits Window {
                         TouchArea { clicked => { current-page = "contacts"; contacts-error = ""; root.show-my-qr(); } }
                     }
                     Rectangle {
-                        height: 28px;
-                        Text { text: "Search chats"; font-size: 14px; color: #5f7a70; visible: search-text == ""; height: parent.height; vertical-alignment: center; }
-                        TextInput {
-                            width: parent.width;
+                        height: 44px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: search-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        Text { text: "Search chats"; x: 12px; font-size: 14px; color: #5f7a70; visible: search-text == ""; height: parent.height; vertical-alignment: center; }
+                        search-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
                             height: parent.height;
+                            min-width: 0px;
                             text <=> search-text;
                             font-size: 14px;
                             color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
                             edited => { root.search-chats(); }
                         }
                     }
@@ -530,14 +602,16 @@ export component AppWindow inherits Window {
                 if current-page == "chats": VerticalLayout {
                     padding: 12px;
                     spacing: 8px;
-                    HorizontalLayout {
+                    // Wide: one row (back is phones-only, so
+                    // this is title + Call + Video). Narrow: two
+                    // rows — back + title, then Call + Video full
+                    // width. A single narrow row overflowed: the
+                    // title would not elide small enough, so the
+                    // Video button was pushed past the right edge
+                    // and its label clipped ("Video (audio only
+                    // for now" cut off).
+                    if !is-narrow: HorizontalLayout {
                         spacing: 8px;
-                        // ← Back: phones only, returns to the chats list.
-                        if is-narrow: Rectangle {
-                            width: 44px; height: 44px; background: #1a2e26; border-radius: 8px;
-                            Text { text: "←"; font-size: 18px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
-                            TouchArea { clicked => { current-chat = ""; current-page = "chats"; chats-error = ""; root.back-to-chats(); } }
-                        }
                         Text {
                             text: current-chat == "" ? "yzchat" : current-chat;
                             font-size: 18px;
@@ -549,7 +623,7 @@ export component AppWindow inherits Window {
                             overflow: elide;
                         }
                         Rectangle {
-                            width: is-narrow ? 76px : 110px;
+                            width: 110px;
                             height: 44px;
                             background: current-chat == "" ? #1a2e26 : #0e9f7a;
                             border-radius: 8px;
@@ -566,13 +640,13 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            width: is-narrow ? 96px : 170px;
+                            width: 170px;
                             height: 44px;
                             background: current-chat == "" ? #1a2e26 : #244138;
                             border-radius: 8px;
                             Text {
                                 text: "Video (audio only for now)";
-                                font-size: is-narrow ? 11px : 12px;
+                                font-size: 12px;
                                 color: current-chat == "" ? #5f7a70 : white;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
@@ -581,6 +655,66 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 enabled: current-chat != "";
                                 clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-call(current-chat); }
+                            }
+                        }
+                    }
+                    if is-narrow: VerticalLayout {
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            // ← Back: phones only, returns to the chats list.
+                            Rectangle {
+                                width: 44px; height: 44px; background: #1a2e26; border-radius: 8px;
+                                Text { text: "←"; font-size: 18px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { current-chat = ""; current-page = "chats"; chats-error = ""; root.back-to-chats(); } }
+                            }
+                            Text {
+                                text: current-chat == "" ? "yzchat" : current-chat;
+                                font-size: 18px;
+                                font-weight: 700;
+                                color: #eaf4ef;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                background: current-chat == "" ? #1a2e26 : #0e9f7a;
+                                border-radius: 8px;
+                                Text {
+                                    text: "Call";
+                                    font-size: 13px;
+                                    color: current-chat == "" ? #5f7a70 : white;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    enabled: current-chat != "";
+                                    clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-audio-call(current-chat); }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 44px;
+                                background: current-chat == "" ? #1a2e26 : #244138;
+                                border-radius: 8px;
+                                Text {
+                                    text: "Video (audio only for now)";
+                                    font-size: 11px;
+                                    color: current-chat == "" ? #5f7a70 : white;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                TouchArea {
+                                    enabled: current-chat != "";
+                                    clicked => { call-peer = current-chat; call-state = "Ringing"; current-page = "call"; root.start-call(current-chat); }
+                                }
                             }
                         }
                     }
@@ -630,6 +764,12 @@ export component AppWindow inherits Window {
                     }
                     if busy-text != "": Text {
                         text: busy-text;
+                        font-size: 12px;
+                        color: #2dd4a7;
+                        wrap: word-wrap;
+                    }
+                    if typing-text != "": Text {
+                        text: typing-text;
                         font-size: 12px;
                         color: #2dd4a7;
                         wrap: word-wrap;
@@ -877,13 +1017,24 @@ export component AppWindow inherits Window {
                         }
                         Rectangle {
                             horizontal-stretch: 1;
-                            Text { text: "Message…"; font-size: 14px; color: #5f7a70; visible: message-input == ""; height: parent.height; vertical-alignment: center; }
-                            TextInput {
-                                width: parent.width;
+                            height: 48px;
+                            background: #14231d;
+                            border-width: 1px;
+                            border-color: message-field-wide.has-focus ? #2dd4a7 : #2a4a3e;
+                            border-radius: 8px;
+                            Text { text: "Message…"; x: 12px; font-size: 14px; color: #5f7a70; visible: message-input == ""; height: parent.height; vertical-alignment: center; }
+                            message-field-wide := TextInput {
+                                x: 12px;
+                                width: parent.width - 24px;
                                 height: parent.height;
+                                min-width: 0px;
                                 text <=> message-input;
                                 font-size: 14px;
                                 color: #eaf4ef;
+                                vertical-alignment: center;
+                                selection-background-color: #2dd4a7;
+                                selection-foreground-color: #06281f;
+                                edited => { root.notify-typing(message-input != ""); }
                                 accepted => { root.send-message(message-input); message-input = ""; }
                             }
                         }
@@ -905,13 +1056,24 @@ export component AppWindow inherits Window {
                             spacing: 6px;
                             Rectangle {
                                 horizontal-stretch: 1;
-                                Text { text: "Message…"; font-size: 14px; color: #5f7a70; visible: message-input == ""; height: parent.height; vertical-alignment: center; }
-                                TextInput {
-                                    width: parent.width;
+                                height: 48px;
+                                background: #14231d;
+                                border-width: 1px;
+                                border-color: message-field-narrow.has-focus ? #2dd4a7 : #2a4a3e;
+                                border-radius: 8px;
+                                Text { text: "Message…"; x: 12px; font-size: 14px; color: #5f7a70; visible: message-input == ""; height: parent.height; vertical-alignment: center; }
+                                message-field-narrow := TextInput {
+                                    x: 12px;
+                                    width: parent.width - 24px;
                                     height: parent.height;
+                                    min-width: 0px;
                                     text <=> message-input;
                                     font-size: 14px;
                                     color: #eaf4ef;
+                                    vertical-alignment: center;
+                                    selection-background-color: #2dd4a7;
+                                    selection-foreground-color: #06281f;
+                                    edited => { root.notify-typing(message-input != ""); }
                                     accepted => { root.send-message(message-input); message-input = ""; }
                                 }
                             }
@@ -1001,16 +1163,44 @@ export component AppWindow inherits Window {
                     Text { text: "Contacts"; font-size: 20px; font-weight: 700; color: #eaf4ef; }
                     Text { text: "Paste a peer's invite (endpoint id, optionally with direct addresses) to add them. Tap a contact to select it, then tap Chat to open the conversation."; font-size: 13px; color: #8fa89e; wrap: word-wrap; }
                     Text { text: "Invite:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput {
-                        text <=> invite-input;
-                        font-size: 13px;
-                        color: #eaf4ef;
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: invite-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        invite-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> invite-input;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
                     }
                     Text { text: "Display name (optional):"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput {
-                        text <=> contact-name-input;
-                        font-size: 13px;
-                        color: #eaf4ef;
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: contact-name-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        contact-name-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> contact-name-input;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
                     }
                     Rectangle {
                         width: 180px; height: 48px; background: #0e9f7a; border-radius: 8px;
@@ -1153,10 +1343,24 @@ export component AppWindow inherits Window {
                     if selected-contact != "": VerticalLayout {
                         spacing: 6px;
                         Text { text: "Selected contact:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                        TextInput {
-                            text <=> contact-rename-input;
-                            font-size: 13px;
-                            color: #eaf4ef;
+                        Rectangle {
+                            height: 48px;
+                            background: #14231d;
+                            border-width: 1px;
+                            border-color: rename-field.has-focus ? #2dd4a7 : #2a4a3e;
+                            border-radius: 8px;
+                            rename-field := TextInput {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                min-width: 0px;
+                                text <=> contact-rename-input;
+                                font-size: 13px;
+                                color: #eaf4ef;
+                                vertical-alignment: center;
+                                selection-background-color: #2dd4a7;
+                                selection-foreground-color: #06281f;
+                            }
                         }
                         if confirm-delete-contact: Text {
                             text: "Delete " + contact-rename-input + " and the whole chat history? This can't be undone.";
@@ -1260,6 +1464,10 @@ export component AppWindow inherits Window {
                         Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { if (is-narrow) { current-chat = ""; } current-page = "chats"; chats-error = ""; root.back-to-chats(); } }
                     }
+                    // Keyboard spacer: lets the last field and the
+                    // buttons above scroll above the open keyboard
+                    // (see the header note).
+                    Rectangle { height: 300px; }
                     }
                 }
 
@@ -1278,10 +1486,24 @@ export component AppWindow inherits Window {
                     Text { text: "Groups"; font-size: 20px; font-weight: 700; color: #eaf4ef; }
                     Text { text: "Create a group, or edit an existing one. Group messages are encrypted under a shared group key, distributed to each member over their private 1:1 session."; font-size: 13px; color: #8fa89e; wrap: word-wrap; }
                     Text { text: "Group name:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput {
-                        text <=> group-name-input;
-                        font-size: 13px;
-                        color: #eaf4ef;
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: group-name-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        group-name-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> group-name-input;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
                     }
                     Text { text: "Members — tap a contact to add or remove them:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
                     if group-members.length == 0: VerticalLayout {
@@ -1405,6 +1627,10 @@ export component AppWindow inherits Window {
                         Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { if (is-narrow) { current-chat = ""; } current-page = "chats"; chats-error = ""; root.back-to-chats(); } }
                     }
+                    // Keyboard spacer: lets the last field and the
+                    // buttons above scroll above the open keyboard
+                    // (see the header note).
+                    Rectangle { height: 300px; }
                     }
                 }
 
@@ -1555,11 +1781,65 @@ export component AppWindow inherits Window {
                     Text { text: "Safety number:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
                     Text { text: my-safety-number; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     Text { text: "Display name:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput { text <=> display-name; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: display-name-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        display-name-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> display-name;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
+                    }
                     Text { text: "Camera capture quality (720p, 1080p or 4k) — affects local capture only; video is not sent yet:"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
-                    TextInput { text <=> max-video-quality; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: video-quality-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        video-quality-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> max-video-quality;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
+                    }
                     Text { text: "Relay URL (custom user-run relay, empty for none):"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput { text <=> relay-url; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: relay-url-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        relay-url-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> relay-url;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
+                    }
                     if relay-warning != "": Text {
                         text: relay-warning;
                         font-size: 12px;
@@ -1567,21 +1847,81 @@ export component AppWindow inherits Window {
                         wrap: word-wrap;
                     }
                     Text { text: "TURN server (calls across NAT; empty for STUN only — e.g. turn:turn.example.org:3478):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
-                    TextInput { text <=> turn-url; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: turn-url-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        turn-url-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> turn-url;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
+                    }
                     Text { text: "TURN username:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput { text <=> turn-username; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: turn-username-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        turn-username-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> turn-username;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
+                    }
                     Text { text: "TURN credential:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput { text <=> turn-credential; font-size: 13px; color: #eaf4ef; input-type: password; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: turn-credential-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        turn-credential-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> turn-credential;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                            input-type: password;
+                        }
+                    }
                     Rectangle {
                         width: 220px; height: 44px; background: turn-relay-only ? #0e9f7a : #244138; border-radius: 8px;
                         Text { text: turn-relay-only ? "TURN relay only: on" : "TURN relay only: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { turn-relay-only = !turn-relay-only; } }
                     }
                     // Read receipts is real (gated in Rust); the
-                    // opt-in relay is real too. The notifications
-                    // and typing-indicator toggles used to live
-                    // here, but nothing ever read them, so they
-                    // are gone rather than pretending to work.
+                    // opt-in relay is real too, and typing
+                    // indicators are real now: the toggle gates
+                    // sending our "typing…" to the peer and showing
+                    // theirs (see `send_typing` / `sync_typing_ui`
+                    // in src/lib.rs). The notifications toggle
+                    // stays out: no message-notification sender
+                    // exists yet, so a toggle would pretend to
+                    // control one — it comes back when the sender
+                    // does.
                     HorizontalLayout {
                         spacing: 8px;
                         Rectangle {
@@ -1594,6 +1934,11 @@ export component AppWindow inherits Window {
                             Text { text: use-relay ? "Opt-in relay: on" : "Opt-in relay: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea { clicked => { use-relay = !use-relay; } }
                         }
+                    }
+                    Rectangle {
+                        height: 44px; background: typing-indicators ? #0e9f7a : #244138; border-radius: 8px;
+                        Text { text: typing-indicators ? "Typing indicators: on" : "Typing indicators: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { typing-indicators = !typing-indicators; } }
                     }
                     Rectangle {
                         width: 180px; height: 48px; background: #0e9f7a; border-radius: 8px;
@@ -1636,7 +1981,25 @@ export component AppWindow inherits Window {
                         TouchArea { clicked => { root.confirm-safety-verified(); } }
                     }
                     Text { text: "Backup passphrase:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput { text <=> backup-passphrase; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: backup-passphrase-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        backup-passphrase-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> backup-passphrase;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                        }
+                    }
                     Text { text: "Same passphrase for export and import — keep it safe; a backup can't be opened without it."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     HorizontalLayout {
                         spacing: 8px;
@@ -1671,9 +2034,47 @@ export component AppWindow inherits Window {
                     if store-passphrase-protected: Text { text: "This identity is protected by a passphrase; it is asked for on launch."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     if !store-passphrase-protected: Text { text: "Set a passphrase to protect this identity on this device; it is asked for on launch. It encrypts the identity with Argon2id, exactly as the command-line prompt does. Nothing about your address or invite changes."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     if store-passphrase-protected: Text { text: "Current passphrase:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    if store-passphrase-protected: TextInput { text <=> identity-current-passphrase; input-type: password; font-size: 13px; color: #eaf4ef; }
+                    if store-passphrase-protected: Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: identity-current-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        identity-current-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> identity-current-passphrase;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                            input-type: password;
+                        }
+                    }
                     Text { text: "New passphrase (min 8 characters):"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
-                    TextInput { text <=> identity-passphrase; input-type: password; font-size: 13px; color: #eaf4ef; }
+                    Rectangle {
+                        height: 48px;
+                        background: #14231d;
+                        border-width: 1px;
+                        border-color: identity-passphrase-field.has-focus ? #2dd4a7 : #2a4a3e;
+                        border-radius: 8px;
+                        identity-passphrase-field := TextInput {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            min-width: 0px;
+                            text <=> identity-passphrase;
+                            font-size: 13px;
+                            color: #eaf4ef;
+                            vertical-alignment: center;
+                            selection-background-color: #2dd4a7;
+                            selection-foreground-color: #06281f;
+                            input-type: password;
+                        }
+                    }
                     Rectangle {
                         width: 180px; height: 48px; background: #0e9f7a; border-radius: 8px;
                         Text { text: store-passphrase-protected ? "Change passphrase" : "Set passphrase"; color: white; horizontal-alignment: center; vertical-alignment: center; }
@@ -1692,6 +2093,10 @@ export component AppWindow inherits Window {
                         Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { if (is-narrow) { current-chat = ""; } current-page = "chats"; chats-error = ""; root.back-to-chats(); } }
                     }
+                    // Keyboard spacer: lets the last field and the
+                    // buttons above scroll above the open keyboard
+                    // (see the header note).
+                    Rectangle { height: 300px; }
                     }
                 }
             }
