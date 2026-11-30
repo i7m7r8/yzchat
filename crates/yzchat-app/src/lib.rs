@@ -32,7 +32,7 @@ use std::time::Duration;
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use slint::{Image, ModelRc, SharedString, VecModel, Weak};
+use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
@@ -50,9 +50,9 @@ use yzchat_media::webrtc::{
 #[cfg(target_os = "android")]
 use yzchat_media::ChannelScreenCapture;
 use yzchat_media::{
-    AudioDevice, CallSession, CallSignaling, CallState, IceConfig, MediaKind, MediaPipeline,
-    OpusAudio, PeerConnection, PipelineConfig, RemoteTrackSink, TurnConfig, VideoConfig,
-    VideoQuality,
+    create_camera_back, AudioDevice, CallSession, CallSignaling, CallState, IceConfig, MediaKind,
+    MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, RemoteTrackSink, TurnConfig,
+    VideoCapture, VideoConfig, VideoQuality,
 };
 use yzchat_messaging::{
     Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
@@ -81,6 +81,17 @@ mod android;
 /// [`invite_qr_png`]).
 #[allow(dead_code)]
 mod invite_qr;
+
+/// Camera QR scanner (`src/qr_scan.rs`): pure-Rust `rqrr`
+/// decoding of camera frames (RGBA -> grayscale -> invite text),
+/// plus the PNG decode used by its round-trip tests. The scan
+/// loop that owns the camera is [`wire_qr_scan`] below; this
+/// module is only the frame-to-text step. Declared
+/// unconditionally so its tests run on host; `decode_qr_png` is
+/// test-only (no "scan from file" feature yet), so dead-code
+/// warnings are allowed here as for `mod invite_qr` above.
+#[allow(dead_code)]
+mod qr_scan;
 
 /// libc++ `__hash_memory` compatibility shim (`src/libcxx_hash_memory.rs`):
 /// defines the one libc++ symbol the prebuilt Skia binary needs on
@@ -739,16 +750,18 @@ fn save_known_peers(data_dir: &Path, peers: &HashMap<String, String>) -> anyhow:
 
 /// Build the invite text for a node address: endpoint id, plus
 /// direct addresses after `@`, in the format
-/// `KnownPeerCache::parse_invite` accepts.
+/// `KnownPeerCache::parse_invite` accepts. With the peer's identity
+/// fingerprint this produces a v2 invite
+/// (`yzchat2:<id>[@addrs]#<fingerprint>`); without one it produces
+/// the v1 form. Callers that know the fingerprint must pass it:
+/// re-encoding a v2 invite as v1 would silently drop the
+/// fingerprint the safety number is computed from (previously
+/// `add_contact` did exactly that when persisting known peers —
+/// the fingerprint only survived because it was also stored in
+/// `peer-fingerprints.json`).
 #[must_use]
-pub fn invite_text_for(addr: &iroh::EndpointAddr) -> String {
-    let id = addr.id.to_string();
-    let direct: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
-    if direct.is_empty() {
-        id
-    } else {
-        format!("{id}@{}", direct.join(","))
-    }
+pub fn invite_text_for(addr: &iroh::EndpointAddr, identity_fingerprint: Option<&str>) -> String {
+    KnownPeerCache::format_invite(addr, identity_fingerprint)
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1087,12 @@ pub struct AppState {
     /// time). The capture thread owns the microphone and encodes
     /// Opus frames until the flag is set.
     voice_recording: Mutex<Option<VoiceRecording>>,
+    /// A QR-code scan in progress, if any (stop flag; the scan
+    /// thread owns the camera and decodes frames until the flag
+    /// is set, a code decodes, or the 60 s timeout hits). `None`
+    /// when not scanning — the same stop-flag pattern as
+    /// `VoiceRecording`.
+    qr_scan: Mutex<Option<QrScanSession>>,
     /// Voice-note playback in progress, if any (stop flag + the
     /// message id being played, so the UI can show its state).
     voice_playing: Mutex<Option<VoicePlayback>>,
@@ -1121,6 +1140,12 @@ struct VoicePlayback {
     stop: Arc<AtomicBool>,
     /// Message id of the voice note being played.
     message_id: String,
+}
+
+/// A QR-code scan in progress (see [`wire_qr_scan`]).
+struct QrScanSession {
+    /// Set by the UI thread (Cancel) to stop the scan thread.
+    stop: Arc<AtomicBool>,
 }
 
 /// An incoming call offer waiting for accept / decline.
@@ -2617,13 +2642,10 @@ fn wire_lan_peers(app: &AppWindow, state: &Arc<AppState>) {
 
 /// Show an error in the UI and in the log. The error goes on the
 /// page the user is looking at (each page has its own error line),
-/// so switching pages never shows a stale error from another page;
-/// the legacy shared `error-text` is kept in sync for anything
-/// that still reads it.
+/// so switching pages never shows a stale error from another page.
 fn show_error(weak: &Weak<AppWindow>, message: &str) {
     error!("{message}");
     if let Some(app) = weak.upgrade() {
-        app.set_error_text(SharedString::from(message));
         match app.get_current_page().as_str() {
             "contacts" => app.set_contacts_error(SharedString::from(message)),
             "groups" => app.set_groups_error(SharedString::from(message)),
@@ -2637,7 +2659,6 @@ fn show_error(weak: &Weak<AppWindow>, message: &str) {
 /// Clear every per-page error line in the UI.
 fn clear_error(weak: &Weak<AppWindow>) {
     if let Some(app) = weak.upgrade() {
-        app.set_error_text(SharedString::from(""));
         app.set_chats_error(SharedString::from(""));
         app.set_contacts_error(SharedString::from(""));
         app.set_groups_error(SharedString::from(""));
@@ -3571,8 +3592,6 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     };
     app.set_call_state(SharedString::from(state_text));
     app.set_call_muted(call.muted);
-    app.set_call_camera_off(call.camera_off);
-    app.set_call_sharing(call.screen_sharing);
     // A bare "Failed" says nothing: give the reason and the next
     // step, unless a more specific error (permissions, no address)
     // is already showing. A connected call clears any stale
@@ -4226,6 +4245,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         extra_settings: Mutex::new(extra),
         reassemblers: Mutex::new(HashMap::new()),
         voice_recording: Mutex::new(None),
+        qr_scan: Mutex::new(None),
         voice_playing: Mutex::new(None),
         pending_call_offer: Mutex::new(None),
         media_pipeline: Mutex::new(None),
@@ -5430,6 +5450,338 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Wire the QR scanner and the instant "My QR" panel on the
+/// Contacts page (see `qr_scan.rs` for the decoder).
+///
+/// Scan flow — "Scan QR" starts a background thread that owns
+/// the back camera (`create_camera_back`: Android Camera2,
+/// desktop nokhwa), decodes each frame with
+/// `qr_scan::decode_rgba_frame`, and paints a throttled preview
+/// into `qr-scan-preview-image` so the user can aim. On the
+/// first frame that decodes to a *valid* invite (checked with
+/// `KnownPeerCache::parse_invite_full` — a QR code holding
+/// anything else keeps the scan running with a "not a yzchat
+/// invite" hint), the thread stops, prefills `invite-input`,
+/// and tells the user to check it and tap Add Contact; the
+/// contact is never added without that tap. The thread also
+/// stops on Cancel, after [`qr_scan::SCAN_TIMEOUT_SECS`] with no
+/// code found, or when the camera errors — always with a human
+/// reason in `qr-scan-status`, never a silent stop.
+///
+/// "My QR" needs no generation step: `init_app` already renders
+/// the user's v2 invite (fingerprint included) into
+/// `invite-qr-image` at startup, so showing the panel is instant
+/// on first tap. The Copy button reuses the existing
+/// `copy-invite` callback.
+fn wire_qr_scan(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_start_qr_scan(move || {
+        start_qr_scan(&weak, &state_clone);
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_cancel_qr_scan(move || {
+        cancel_qr_scan(&weak, &state_clone);
+    });
+
+    let weak = app.as_weak();
+    app.on_show_my_qr(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        if app.get_invite_text().is_empty() {
+            app.set_contacts_error(SharedString::from(
+                "Your invite isn't ready yet — the P2P node hasn't bound. Try again in a moment.",
+            ));
+            return;
+        }
+        app.set_contacts_error(SharedString::from(""));
+        app.set_my_qr_visible(true);
+        app.set_contacts_status(SharedString::from(
+            "Show this code to your peer — they scan it from their Contacts page. The code holds your v2 invite, fingerprint included.",
+        ));
+    });
+
+    let weak = app.as_weak();
+    app.on_hide_my_qr(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_my_qr_visible(false);
+        }
+    });
+}
+
+/// Start a QR scan, unless one is already running. Checks the
+/// cheap failures on the UI thread (camera busy with a call,
+/// camera permission off on Android, no camera at all) and hands
+/// the camera to a background thread otherwise.
+fn start_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+    if state.qr_scan.lock().is_ok_and(|guard| guard.is_some()) {
+        return;
+    }
+    // A call owns the camera while its media pipeline lives: the
+    // scanner would fail to open it anyway, so say so up front.
+    if state
+        .media_pipeline
+        .lock()
+        .is_ok_and(|guard| guard.is_some())
+    {
+        set_qr_scan_status(
+            weak,
+            "Camera is in use by a call — end the call first, then tap Scan QR again.",
+        );
+        return;
+    }
+    // Android only: the camera is a runtime permission, requested
+    // at startup. A denial is not re-requested here (the call
+    // path does the same): the user must allow it in Settings,
+    // because a second system prompt after a denial is ignored.
+    #[cfg(target_os = "android")]
+    {
+        let granted = crate::android::android_app()
+            .map(|app| {
+                crate::android::runtime_permission_granted(&app, "android.permission.CAMERA")
+            })
+            .unwrap_or(false);
+        if !granted {
+            set_qr_scan_status(
+                weak,
+                "Camera permission is off — allow Camera for yzchat in Android Settings, then tap Scan QR again.",
+            );
+            return;
+        }
+    }
+    let mut camera = match create_camera_back() {
+        Ok(camera) => camera,
+        Err(e) => {
+            let detail = e.to_string();
+            let message = if detail.contains("no cameras") {
+                "No camera found on this device — paste the invite instead.".to_string()
+            } else {
+                format!(
+                    "Couldn't open the camera ({detail}) — it may be in use by another app; close that app and try again."
+                )
+            };
+            set_qr_scan_status(weak, &message);
+            return;
+        }
+    };
+    if let Err(e) = camera.start(
+        qr_scan::SCAN_CAPTURE_WIDTH,
+        qr_scan::SCAN_CAPTURE_HEIGHT,
+        15,
+    ) {
+        set_qr_scan_status(
+            weak,
+            &format!("Couldn't start the camera ({e}) — try again."),
+        );
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.qr_scan.lock() {
+        *guard = Some(QrScanSession {
+            stop: Arc::clone(&stop),
+        });
+    }
+    if let Some(app) = weak.upgrade() {
+        app.set_qr_scanning(true);
+        app.set_qr_scan_preview_image(Image::default());
+    }
+    set_qr_scan_status(
+        weak,
+        "Point the camera at a yzchat invite QR code — hold it steady, well lit, filling the middle of the view.",
+    );
+    let weak_thread = weak.clone();
+    let state_thread = state.clone();
+    std::thread::spawn(move || {
+        run_qr_scan_loop(&weak_thread, &state_thread, &stop, &mut camera);
+    });
+}
+
+/// Cancel the running scan, if any. The scan thread notices the
+/// flag, stops the camera, and posts nothing (its session was
+/// already taken here, so its exit path knows it was cancelled).
+fn cancel_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+    if let Ok(mut guard) = state.qr_scan.lock() {
+        if let Some(session) = guard.take() {
+            session.stop.store(true, Ordering::SeqCst);
+        }
+    }
+    if let Some(app) = weak.upgrade() {
+        app.set_qr_scanning(false);
+        app.set_qr_scan_preview_image(Image::default());
+    }
+    set_qr_scan_status(
+        weak,
+        "Scanning cancelled — paste the invite instead, or tap Scan QR to try again.",
+    );
+}
+
+/// What the scan thread ended with.
+enum QrScanOutcome {
+    /// A valid invite was decoded; prefill the invite field.
+    Found(String),
+    /// Cancelled via [`cancel_qr_scan`].
+    Cancelled,
+    /// [`qr_scan::SCAN_TIMEOUT_SECS`] with no code found.
+    TimedOut,
+    /// The camera errored while scanning.
+    CameraFailed(String),
+}
+
+/// The scan thread: pull frames, decode each one, repaint the
+/// preview a few times a second, and stop on the first valid
+/// invite, on Cancel, on timeout, or on a camera error. The
+/// camera is stopped here, on this thread, before returning.
+#[allow(clippy::too_many_lines)]
+fn run_qr_scan_loop(
+    weak: &Weak<AppWindow>,
+    state: &Arc<AppState>,
+    stop: &Arc<AtomicBool>,
+    camera: &mut Box<dyn VideoCapture>,
+) {
+    let started = std::time::Instant::now();
+    let timeout = Duration::from_secs(qr_scan::SCAN_TIMEOUT_SECS);
+    let mut last_preview = std::time::Instant::now();
+    let mut last_status = String::new();
+    let outcome = loop {
+        if stop.load(Ordering::SeqCst) {
+            break QrScanOutcome::Cancelled;
+        }
+        if started.elapsed() >= timeout {
+            break QrScanOutcome::TimedOut;
+        }
+        match camera.next_frame() {
+            Ok(Some(frame)) => {
+                if last_preview.elapsed()
+                    >= Duration::from_millis(qr_scan::SCAN_PREVIEW_INTERVAL_MILLIS)
+                {
+                    last_preview = std::time::Instant::now();
+                    post_qr_scan_preview(weak, &frame);
+                }
+                if let Some(text) = qr_scan::decode_rgba_frame(&frame) {
+                    match KnownPeerCache::parse_invite_full(&text) {
+                        Ok(_) => break QrScanOutcome::Found(text),
+                        Err(_) => {
+                            set_qr_scan_status_once(
+                                &mut last_status,
+                                weak,
+                                "That QR code isn't a yzchat invite — point the camera at a yzchat invite QR code.",
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(qr_scan::SCAN_POLL_INTERVAL_MILLIS));
+            }
+            Err(e) => break QrScanOutcome::CameraFailed(e.to_string()),
+        }
+    };
+    camera.stop();
+    // Only the session this thread started may post its outcome:
+    // if Cancel took the session first, the UI already says
+    // "cancelled" and this thread posts nothing.
+    let ours = state
+        .qr_scan
+        .lock()
+        .ok()
+        .and_then(|mut guard| {
+            let is_ours = guard
+                .as_ref()
+                .is_some_and(|session| Arc::ptr_eq(&session.stop, stop));
+            if is_ours {
+                guard.take()
+            } else {
+                None
+            }
+        })
+        .is_some();
+    if !ours {
+        return;
+    }
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        app.set_qr_scanning(false);
+        app.set_qr_scan_preview_image(Image::default());
+        match outcome {
+            QrScanOutcome::Found(invite) => {
+                app.set_invite_input(SharedString::from(invite));
+                app.set_qr_scan_status(SharedString::from(
+                    "QR code read — check the invite below, then tap Add Contact.",
+                ));
+            }
+            QrScanOutcome::TimedOut => {
+                app.set_qr_scan_status(SharedString::from(
+                    "No QR code found in 60 seconds — hold the code steady, well lit, filling the middle of the view, then tap Scan QR again.",
+                ));
+            }
+            QrScanOutcome::CameraFailed(detail) => {
+                app.set_qr_scan_status(SharedString::from(format!(
+                    "Camera stopped ({detail}) — tap Scan QR to try again."
+                )));
+            }
+            QrScanOutcome::Cancelled => {}
+        }
+    });
+}
+
+/// Set the scan status line on the UI thread.
+fn set_qr_scan_status(weak: &Weak<AppWindow>, status: &str) {
+    let status = status.to_string();
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_qr_scan_status(SharedString::from(status));
+        }
+    });
+}
+
+/// Set the scan status line from the scan thread, but only when
+/// the text changed — a decoded non-invite QR code must not spam
+/// the UI with the same hint on every frame.
+fn set_qr_scan_status_once(last_status: &mut String, weak: &Weak<AppWindow>, status: &str) {
+    if last_status.as_str() == status {
+        return;
+    }
+    last_status.clear();
+    last_status.push_str(status);
+    set_qr_scan_status(weak, status);
+}
+
+/// Repaint the camera preview from one frame, on the UI thread.
+/// A frame whose bytes do not match its dimensions is skipped,
+/// never shown half-decoded.
+/// Repaint the camera preview from one frame, on the UI thread.
+/// A frame whose bytes do not match its dimensions is skipped,
+/// never shown half-decoded. The `Image` is built *inside* the
+/// event-loop closure: `slint::Image` is not `Send`, so the raw
+/// RGBA bytes (which are) cross the thread boundary and the image
+/// is constructed on the UI thread that owns it.
+fn post_qr_scan_preview(weak: &Weak<AppWindow>, frame: &yzchat_media::VideoFrame) {
+    let width = usize::try_from(frame.width).unwrap_or(0);
+    let height = usize::try_from(frame.height).unwrap_or(0);
+    if width == 0
+        || height == 0
+        || frame.data.len() != width.saturating_mul(height).saturating_mul(4)
+    {
+        return;
+    }
+    let rgba = frame.data.clone();
+    let (width, height) = (frame.width, frame.height);
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, width, height);
+            app.set_qr_scan_preview_image(Image::from_rgba8(buffer));
+        }
+    });
+}
+
 /// Toggle a reaction on a message: remove it when this peer
 /// already reacted with that emoji, otherwise add it.
 ///
@@ -5633,11 +5985,24 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
     if let Ok(mut current) = state.current_conversation.lock() {
         *current = Some(conversation.id);
     }
+    // Snapshot the expected fingerprints first (outside the
+    // `known_peers` lock): persisting a peer re-encodes its invite,
+    // and the v2 fingerprint must survive the round trip — a
+    // fingerprint dropped here would only be recoverable from
+    // `peer-fingerprints.json`.
+    let fingerprints = state
+        .expected_fingerprints
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     if let Ok(mut peers) = state.known_peers.lock() {
         peers.insert(peer_id.clone(), addr);
         let text: HashMap<String, String> = peers
             .iter()
-            .map(|(id, addr)| (id.clone(), invite_text_for(addr)))
+            .map(|(id, addr)| {
+                let fingerprint = fingerprints.get(id).map(String::as_str);
+                (id.clone(), invite_text_for(addr, fingerprint))
+            })
             .collect();
         if let Err(e) = save_known_peers(&state.data_dir, &text) {
             warn!("could not persist known peers: {e}");
@@ -6029,7 +6394,6 @@ pub fn toggle_voice_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, mess
         });
     }
     if let Some(app) = weak.upgrade() {
-        app.set_voice_playing_id(SharedString::from(message_id));
         refresh_messages(&app, state);
     }
     let state_clone = state.clone();
@@ -6102,7 +6466,6 @@ fn play_voice_bytes(
     let message_id = message_id.to_string();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
-            app.set_voice_playing_id(SharedString::from(""));
             refresh_messages(&app, &state_clone);
         }
         if let Err(e) = result {
@@ -6270,66 +6633,13 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_toggle_camera(move || {
-        let camera_off = if let Ok(mut call) = state_clone.call.lock() {
-            if let Some(call) = call.as_mut() {
-                call.toggle_camera();
-                Some(call.camera_off)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        // The pipeline stops the real camera source when the
-        // camera is off (and restarts it when it comes back).
-        if let Some(camera_off) = camera_off {
-            if let Ok(pipeline) = state_clone.media_pipeline.lock() {
-                if let Some(pipeline) = pipeline.as_ref() {
-                    pipeline.set_camera_off(camera_off);
-                }
-            }
-        }
-        if let Some(app) = weak.upgrade() {
-            sync_call_ui(&app, &state_clone);
-        }
-    });
-
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_toggle_screen_share(move || {
-        let result = (|| -> anyhow::Result<bool> {
-            let mut guard = state_clone
-                .call
-                .lock()
-                .map_err(|e| anyhow::anyhow!("call lock poisoned: {e}"))?;
-            let Some(call) = guard.as_mut() else {
-                anyhow::bail!("no call in progress");
-            };
-            call.toggle_screen_share()
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(call.screen_sharing)
-        })();
-        match result {
-            Ok(sharing) => {
-                // The pipeline switches the video thread between
-                // the camera and the screen source (on Android the
-                // factory opens the MediaProjection bridge).
-                if let Ok(pipeline) = state_clone.media_pipeline.lock() {
-                    if let Some(pipeline) = pipeline.as_ref() {
-                        pipeline.set_screen_sharing(sharing);
-                    }
-                }
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    sync_call_ui(&app, &state_clone);
-                }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
-    });
+    // The camera and screen-share toggles are intentionally not
+    // wired to the UI: video sending does not exist yet (no VP8
+    // encoder), so the call screen has no such buttons and the
+    // `toggle-camera` / `toggle-screen-share` callbacks were
+    // removed from `app.slint`. The capture-layer toggles
+    // (`CallSession::toggle_camera`, `toggle_screen_share`, and the
+    // pipeline setters) stay for the media layer and its tests.
 }
 
 /// Start a video call with a peer. The "Video" button uses this;
@@ -6341,13 +6651,9 @@ fn start_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
     start_call_with_kind(state, peer_name, MediaKind::Video)
 }
 
-/// Start an audio-only call with a peer. For the UI fixer: declare
-/// `callback start-audio-call(string);` in `app.slint` (wired to
-/// the "Call" button) and call `app.on_start_audio_call(...)` with
-/// this function, mirroring the `start-call` wiring in
-/// `wire_calls`. The "Video" button keeps using `start-call`
-/// (video). Returns an error with a human reason and next step
-/// when the call could not start, like [`start_call`].
+/// Start an audio-only call with a peer. The "Call" button uses
+/// this; the "Video" button uses [`start_call`] (video, audio-only
+/// for now — no VP8 encoder yet).
 ///
 /// # Errors
 ///
@@ -6449,10 +6755,10 @@ fn start_call_with_kind(
                 *guard = Some(call);
             }
             return Err(if cfg!(target_os = "android") {
-                "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
+                "Call couldn't start — the call setup failed. Try again; if it keeps failing, check that camera and microphone permission are on in Android Settings."
                     .to_string()
             } else {
-                "Call couldn't start — WebRTC setup failed; check the log and try again."
+                "Call couldn't start — the call setup failed on this device. Try again, and if it keeps failing, restart the app."
                     .to_string()
             });
         }
@@ -6743,9 +7049,16 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         if copy_text_to_clipboard(&text) {
             app.set_status_text(SharedString::from("Invite copied to clipboard."));
             app.set_settings_status(SharedString::from("Invite copied to clipboard."));
+            // The same button is offered on the Contacts page
+            // next to "My QR": report the copy there too, where
+            // the Settings status line never renders.
+            app.set_contacts_status(SharedString::from("Invite copied to clipboard."));
         } else {
             app.set_settings_status(SharedString::from(
-                "Copy didn't work — long-press the invite text above to select it.",
+                "Copy didn't work — share the QR code below instead.",
+            ));
+            app.set_contacts_status(SharedString::from(
+                "Copy didn't work — select the invite text in the My QR panel and copy it manually.",
             ));
         }
         let _ = &state_clone;
@@ -7033,6 +7346,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     refresh_messages(app, &state);
     refresh_groups(app, &state);
     wire_chat(app, &state);
+    wire_qr_scan(app, &state);
     wire_calls(app, &state);
     wire_settings(app, &state);
     wire_groups(app, &state);
@@ -7305,8 +7619,34 @@ mod tests {
     fn invite_round_trip() {
         let invite = format!("{}@127.0.0.1:12345", "00".repeat(32));
         let addr = KnownPeerCache::parse_invite(&invite).unwrap();
-        assert_eq!(invite_text_for(&addr), invite);
+        assert_eq!(invite_text_for(&addr, None), invite);
         assert!(KnownPeerCache::parse_invite("not an invite").is_err());
+    }
+
+    #[test]
+    fn invite_text_for_keeps_the_v2_fingerprint() {
+        // Regression test: persisting a known peer used to
+        // re-encode its v2 invite as v1, dropping the fingerprint
+        // the safety number is computed from.
+        let fingerprint = "ab".repeat(32);
+        let invite = KnownPeerCache::format_invite(
+            &KnownPeerCache::parse_invite(&format!("{}@127.0.0.1:12345", "00".repeat(32))).unwrap(),
+            Some(&fingerprint),
+        );
+        assert!(invite.starts_with("yzchat2:"));
+        let addr = KnownPeerCache::parse_invite(&invite).unwrap();
+        assert_eq!(invite_text_for(&addr, Some(&fingerprint)), invite);
+        let parsed =
+            KnownPeerCache::parse_invite_full(&invite_text_for(&addr, Some(&fingerprint))).unwrap();
+        assert_eq!(
+            parsed.identity_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // Without a fingerprint the v1 form is still produced.
+        assert_eq!(
+            invite_text_for(&addr, None),
+            format!("{}@127.0.0.1:12345", "00".repeat(32))
+        );
     }
 
     #[test]
@@ -7780,6 +8120,7 @@ mod tests {
             extra_settings: Mutex::new(ExtraSettings::default()),
             reassemblers: Mutex::new(HashMap::new()),
             voice_recording: Mutex::new(None),
+            qr_scan: Mutex::new(None),
             voice_playing: Mutex::new(None),
             pending_call_offer: Mutex::new(None),
             media_pipeline: Mutex::new(None),
