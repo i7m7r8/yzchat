@@ -1041,6 +1041,14 @@ pub struct AppState {
     lan_peers: Mutex<HashMap<String, PeerInfo>>,
     /// Whether the mDNS browser started successfully.
     mdns_available: Mutex<bool>,
+    /// Why mDNS is unavailable, when it is: the exact error from
+    /// `start_mdns` (daemon failed to start / advertisement failed
+    /// / browse failed). `None` when mDNS is running.
+    mdns_error: Mutex<Option<String>>,
+    /// Whether the Android Wi-Fi multicast lock is held (Android
+    /// only in effect; always `true` elsewhere). A running daemon
+    /// without the lock discovers nothing on Android.
+    mdns_lock_held: Mutex<bool>,
     /// Handshake frames that arrived before the sender's public
     /// identity did, keyed by peer id: processed as soon as the
     /// identity exchange lands.
@@ -1103,6 +1111,8 @@ pub struct AppState {
 struct VoiceRecording {
     /// Set by the UI thread to stop the capture thread.
     stop: Arc<AtomicBool>,
+    /// When the recording started (millis), for the on-screen timer.
+    started_millis: u64,
 }
 
 /// A voice-note playback in progress.
@@ -2142,18 +2152,45 @@ fn handle_group_message_frame(
 /// browsing, and the node task re-registers through it when the
 /// node's direct addresses arrive or change. Returns the browse
 /// receiver for the node task, or `None` when mDNS is unavailable.
+/// Record why mDNS is unavailable, so the UI can show the reason
+/// instead of a bare "unavailable".
+fn set_mdns_error(state: &AppState, reason: String) {
+    if let Ok(mut guard) = state.mdns_error.lock() {
+        *guard = Some(reason);
+    }
+}
+
 fn start_mdns(
     state: &Arc<AppState>,
     endpoint_addr: &iroh::EndpointAddr,
 ) -> Option<tokio::sync::mpsc::Receiver<PeerInfo>> {
+    // mDNS multicast packets are dropped by Android's Wi-Fi stack
+    // without a multicast lock, so acquire it BEFORE the daemon
+    // starts advertising or browsing. (Previously the lock was
+    // acquired after register+browse, so the first announcement
+    // went out unprotected and the first browse saw nothing.)
+    #[cfg(target_os = "android")]
+    let lock_held = crate::android::acquire_multicast_lock();
+    #[cfg(not(target_os = "android"))]
+    let lock_held = true;
+    if let Ok(mut guard) = state.mdns_lock_held.lock() {
+        *guard = lock_held;
+    }
+    if !lock_held {
+        warn!("Wi-Fi multicast lock not acquired; LAN discovery may find nothing");
+    }
     let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
-        warn!("mDNS discovery skipped: no node endpoint id");
+        let reason = "no node endpoint id".to_string();
+        warn!("mDNS discovery skipped: {reason}");
+        set_mdns_error(state, reason);
         return None;
     };
     let discovery = match MdnsDiscovery::new() {
         Ok(discovery) => discovery,
         Err(e) => {
+            let reason = format!("mDNS daemon failed to start: {e}");
             warn!("mDNS discovery unavailable: {e}");
+            set_mdns_error(state, reason);
             return None;
         }
     };
@@ -2167,7 +2204,9 @@ fn start_mdns(
         match discovery.register_with_fingerprint(endpoint_id, port, Some(&state.fingerprint)) {
             Ok(fullname) => fullname,
             Err(e) => {
+                let reason = format!("mDNS advertisement failed: {e}");
                 warn!("mDNS advertisement failed: {e}");
+                set_mdns_error(state, reason);
                 return None;
             }
         };
@@ -2180,14 +2219,6 @@ fn start_mdns(
     if let Ok(mut guard) = state.mdns_port.lock() {
         *guard = port;
     }
-    // mDNS multicast packets are dropped by Android's Wi-Fi stack
-    // without a multicast lock; acquire it while discovery runs.
-    #[cfg(target_os = "android")]
-    {
-        if !crate::android::acquire_multicast_lock() {
-            warn!("Wi-Fi multicast lock not acquired; LAN discovery may find nothing");
-        }
-    }
     // The discovery handle is in state now; borrow it back for the
     // browse channel.
     let guard = state.mdns_discovery.lock().ok()?;
@@ -2195,13 +2226,35 @@ fn start_mdns(
     let receiver = match discovery.browse() {
         Ok(receiver) => receiver,
         Err(e) => {
+            let reason = format!("mDNS browse failed: {e}");
             warn!("mDNS browse failed: {e}");
+            set_mdns_error(state, reason);
             return None;
         }
     };
     drop(guard);
     if let Ok(mut available) = state.mdns_available.lock() {
         *available = true;
+    }
+    if let Ok(mut error) = state.mdns_error.lock() {
+        *error = None;
+    }
+    // Log the daemon's real state (bound sockets, joined LAN
+    // interfaces, join errors) so logcat shows whether discovery
+    // can actually see the LAN, not just that it started.
+    if let Ok(guard) = state.mdns_discovery.lock() {
+        if let Some(discovery) = guard.as_ref() {
+            if let Some(status) = discovery.daemon_status() {
+                info!(
+                    "mDNS daemon status: ipv4_bound={} ipv6_bound={} joined_lan={:?} join_errors={:?} shutdown={}",
+                    status.ipv4_bound,
+                    status.ipv6_bound,
+                    status.joined_lan_ipv4_interfaces,
+                    status.ipv4_join_errors,
+                    status.daemon_shutdown
+                );
+            }
+        }
     }
     info!("mDNS browser started; advertising this node on the LAN");
     Some(receiver)
@@ -2329,9 +2382,20 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
     let count = items.len();
     app.set_lan_peers(ModelRc::new(VecModel::from(items)));
     let available = state.mdns_available.lock().is_ok_and(|guard| *guard);
+    let lock_held = state.mdns_lock_held.lock().is_ok_and(|guard| *guard);
+    let reason = state.mdns_error.lock().ok().and_then(|guard| guard.clone());
     let status = if !available {
-        "LAN discovery is unavailable on this device — add peers with an invite instead."
-            .to_string()
+        match reason {
+            Some(reason) => format!(
+                "LAN discovery could not start: {reason} — add peers with an invite instead."
+            ),
+            None => {
+                "LAN discovery is unavailable on this device — add peers with an invite instead."
+                    .to_string()
+            }
+        }
+    } else if count == 0 && !lock_held {
+        "Searching the LAN… the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead.".to_string()
     } else if count == 0 {
         "Searching the LAN for nearby yzchat peers… none found yet.".to_string()
     } else {
@@ -2868,8 +2932,9 @@ pub fn relay_warning_for(url: &str, use_relay: bool, startup_fell_back: bool) ->
 }
 
 /// Open a file with the system's default app (desktop only). On
-/// Android there is no desktop opener: the caller reports the saved
-/// path and the user opens it from their file manager.
+/// Android there is no desktop opener and the file lives in
+/// app-private storage, so this fails with a message the UI shows
+/// as neutral status instead of an error.
 ///
 /// # Errors
 ///
@@ -2877,10 +2942,10 @@ pub fn relay_warning_for(url: &str, use_relay: bool, startup_fell_back: bool) ->
 pub fn open_file_with_system(path: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "android")]
     {
-        anyhow::bail!(
-            "saved at {} — open it from your file manager",
-            path.display()
-        );
+        // The path is app-private storage no other app can reach,
+        // so there is nothing to hand to an opener.
+        let _ = path;
+        anyhow::bail!("This file is saved inside the app and can't be opened by another app yet.");
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -3240,8 +3305,25 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
     drop(chat_id);
     drop(chat_peer);
     app.set_chats(ModelRc::new(VecModel::from(items)));
+    refresh_contacts(app, state);
+}
+
+/// Refresh the contacts list from the store, and keep the selected
+/// contact's Block toggle in sync: the Slint button reads
+/// `selected-contact-blocked`, refreshed here on every chat-list
+/// refresh.
+fn refresh_contacts(app: &AppWindow, state: &AppState) {
     let Ok(contacts) = state.store.list_contacts() else {
         return;
+    };
+    let selected = app.get_selected_contact().to_string();
+    let selected_blocked = if selected.is_empty() {
+        None
+    } else {
+        contacts
+            .iter()
+            .find(|contact| contact.peer_id == selected)
+            .map(|contact| contact.blocked)
     };
     let contact_items: Vec<ContactItem> = contacts
         .into_iter()
@@ -3267,6 +3349,9 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
         })
         .collect();
     app.set_contacts(ModelRc::new(VecModel::from(contact_items)));
+    if let Some(blocked) = selected_blocked {
+        app.set_selected_contact_blocked(blocked);
+    }
 }
 
 /// Refresh the conversation header strip (the identity / safety
@@ -3488,6 +3573,17 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     app.set_call_muted(call.muted);
     app.set_call_camera_off(call.camera_off);
     app.set_call_sharing(call.screen_sharing);
+    // A bare "Failed" says nothing: give the reason and the next
+    // step, unless a more specific error (permissions, no address)
+    // is already showing. A connected call clears any stale
+    // failure text.
+    if call.state == CallState::Failed && app.get_call_error().is_empty() {
+        app.set_call_error(SharedString::from(
+            "Call ended unexpectedly — the connection dropped. Try calling again.",
+        ));
+    } else if call.state == CallState::Connected {
+        app.set_call_error(SharedString::from(""));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3900,6 +3996,34 @@ fn asset_names(subdir: &str, extension: &str) -> Vec<String> {
     names
 }
 
+/// Picker rows for one shipped asset pack: the full file name (what
+/// is sent), a human label with the extension stripped, and a real
+/// thumbnail image loaded from the asset bytes when one decodes.
+fn asset_items(subdir: &str, extension: &str) -> Vec<AssetItem> {
+    asset_names(subdir, extension)
+        .into_iter()
+        .map(|name| {
+            let label = name
+                .strip_suffix(&format!(".{extension}"))
+                .unwrap_or(&name)
+                .to_string();
+            let (image, has_image) = asset_bytes(subdir, &name)
+                .ok()
+                .and_then(|bytes| Image::load_from_data(&bytes, Some(extension)).ok())
+                .map_or((Image::default(), false), |image| {
+                    let has_image = image.size().width > 0 && image.size().height > 0;
+                    (image, has_image)
+                });
+            AssetItem {
+                name: SharedString::from(name),
+                label: SharedString::from(label),
+                image,
+                has_image,
+            }
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Startup
 // ---------------------------------------------------------------------------
@@ -4092,6 +4216,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         expected_fingerprints: Mutex::new(expected_fingerprints),
         lan_peers: Mutex::new(HashMap::new()),
         mdns_available: Mutex::new(false),
+        mdns_error: Mutex::new(None),
+        mdns_lock_held: Mutex::new(true),
         pending_handshake_frames: Mutex::new(HashMap::new()),
         handshake_inflight: Mutex::new(HashSet::new()),
         pending_group_keys: Mutex::new(Vec::new()),
@@ -4896,6 +5022,9 @@ async fn node_task(
     weak: Weak<AppWindow>,
     mut mdns_rx: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
 ) {
+    // Last voice-timer text pushed to the UI, so the timer updates
+    // once a second instead of every 50 ms poll.
+    let mut voice_timer_shown = String::new();
     loop {
         // Drain pending send requests first.
         while let Ok(request) = rx.try_recv() {
@@ -4988,6 +5117,30 @@ async fn node_task(
                 }
             });
         }
+        // Voice-note timer: while a recording runs, show the
+        // elapsed time against the 2-minute limit (updated here,
+        // once a second, from the poll loop).
+        let recording_text = state
+            .voice_recording
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|recording| {
+                    let elapsed = now_millis().saturating_sub(recording.started_millis) / 1000;
+                    let elapsed = elapsed.min(MAX_VOICE_SECONDS);
+                    format!("Recording… {}:{:02} / 2:00", elapsed / 60, elapsed % 60)
+                })
+            })
+            .unwrap_or_default();
+        if recording_text != voice_timer_shown {
+            voice_timer_shown.clone_from(&recording_text);
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_voice_recording_text(SharedString::from(recording_text));
+                }
+            });
+        }
         // Poll the mDNS browser (non-blocking): newly discovered
         // LAN peers refresh the "Nearby on LAN" list.
         if let Some(receiver) = mdns_rx.as_mut() {
@@ -5042,6 +5195,16 @@ async fn node_task(
 // ---------------------------------------------------------------------------
 
 fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
+    // The search box is live: every edit re-filters the chat list
+    // (refresh_chats reads `search-text`).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_search_chats(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
+
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_send_message(move |text| {
@@ -5125,10 +5288,14 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     wire_media_pick(app, state);
 }
 
-/// Wire contact rows: tap to open the chat, rename, delete and
-/// block / unblock. Tapping a contact opens its existing 1:1 chat
-/// (no duplicate conversation is created).
+/// Wire contact rows: tap to select (the Chat button opens the
+/// chat), rename, delete and block / unblock. Tapping a contact
+/// opens its existing 1:1 chat (no duplicate conversation is
+/// created).
 fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
+    wire_contact_selection(app, state);
+    wire_contact_block_toggle(app, state);
+
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_open_contact_chat(move |peer_id| {
@@ -5194,6 +5361,7 @@ fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     app.set_selected_contact(SharedString::from(""));
+                    app.set_confirm_delete_contact(false);
                     app.set_current_chat(SharedString::from(""));
                     refresh_chats(&app, &state_clone);
                     refresh_messages(&app, &state_clone);
@@ -5202,28 +5370,58 @@ fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
             Err(e) => show_error(&weak, &e.to_string()),
         }
     });
+}
 
+/// Selecting a contact fills the rename box and syncs the Block
+/// toggle with the contact's stored blocked flag.
+fn wire_contact_selection(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_block_contact(move |peer_id| {
-        match set_contact_blocked(&state_clone, peer_id.as_str(), true) {
-            Ok(()) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    refresh_chats(&app, &state_clone);
-                }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
+    app.on_select_contact(move |peer_id| {
+        let peer_id = peer_id.to_string();
+        let (name, blocked) = state_clone
+            .store
+            .get_contact(&peer_id)
+            .ok()
+            .flatten()
+            .map_or_else(
+                || (display_name_for(&state_clone, &peer_id), false),
+                |contact| (contact.display_name, contact.blocked),
+            );
+        if let Some(app) = weak.upgrade() {
+            app.set_selected_contact(SharedString::from(peer_id));
+            app.set_contact_rename_input(SharedString::from(name));
+            app.set_selected_contact_blocked(blocked);
+            app.set_confirm_delete_contact(false);
+            app.set_contacts_status(SharedString::from(""));
         }
     });
+}
 
+/// One Block toggle: it flips the stored flag either way and says
+/// what changed, instead of two buttons that are both always
+/// visible.
+fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_unblock_contact(move |peer_id| {
-        match set_contact_blocked(&state_clone, peer_id.as_str(), false) {
+    app.on_toggle_block_contact(move |peer_id| {
+        let peer_id = peer_id.to_string();
+        let blocked = !state_clone
+            .store
+            .get_contact(&peer_id)
+            .ok()
+            .flatten()
+            .is_some_and(|contact| contact.blocked);
+        match set_contact_blocked(&state_clone, &peer_id, blocked) {
             Ok(()) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
+                    app.set_selected_contact_blocked(blocked);
+                    app.set_contacts_status(SharedString::from(if blocked {
+                        "Blocked — incoming messages from this peer will be dropped."
+                    } else {
+                        "Unblocked — messages from this peer will arrive again."
+                    }));
                     refresh_chats(&app, &state_clone);
                 }
             }
@@ -5368,7 +5566,18 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
                     app.set_status_text(SharedString::from(format!("Opened {path}")));
                 }
             }
-            Err(e) => show_error(&weak, &e.to_string()),
+            // On Android the file lives in app-private storage and
+            // cannot be opened by another app: that is neutral
+            // status, not a red error.
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    if !app.get_can_open_external() {
+                        app.set_status_text(SharedString::from(e.to_string()));
+                        return;
+                    }
+                }
+                show_error(&weak, &e.to_string());
+            }
         },
     );
 
@@ -5611,6 +5820,7 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         }
         if let Some(app) = weak.upgrade() {
             app.set_voice_recording(false);
+            app.set_voice_recording_text(SharedString::from(""));
             app.set_busy_text(SharedString::from("Finishing voice note…"));
         }
         return;
@@ -5640,10 +5850,12 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     if let Ok(mut guard) = state.voice_recording.lock() {
         *guard = Some(VoiceRecording {
             stop: Arc::clone(&stop),
+            started_millis: now_millis(),
         });
     }
     if let Some(app) = weak.upgrade() {
         app.set_voice_recording(true);
+        app.set_voice_recording_text(SharedString::from("Recording… 0:00 / 2:00"));
         app.set_busy_text(SharedString::from(
             "Recording voice note — tap Voice again to stop & send",
         ));
@@ -5739,6 +5951,7 @@ fn record_voice_note(
                 clear_busy(&weak);
                 if let Some(app) = weak.upgrade() {
                     app.set_voice_recording(false);
+                    app.set_voice_recording_text(SharedString::from(""));
                     refresh_chats(&app, &state_clone);
                     refresh_messages(&app, &state_clone);
                 }
@@ -5760,6 +5973,7 @@ fn finish_recording_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>, message: &
         clear_busy(&weak);
         if let Some(app) = weak.upgrade() {
             app.set_voice_recording(false);
+            app.set_voice_recording_text(SharedString::from(""));
         }
         show_error(&weak, &message);
     });
@@ -5876,7 +6090,7 @@ fn play_voice_bytes(
             Ok(())
         } else {
             anyhow::bail!(
-                "this audio format cannot be played in-app (only recorded voice notes and WAV) — open the saved file externally instead"
+                "this audio format can't be played in-app on this device yet — only recorded voice notes and WAV files play here"
             )
         }
     })();
@@ -5946,13 +6160,9 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         set_busy(&weak, "Setting up call…");
         let started = start_call(&state_clone, &peer);
         clear_busy(&weak);
-        if started {
-            clear_error(&weak);
-        } else {
-            show_error(
-                &weak,
-                "call could not start — check the log (missing permissions or WebRTC setup failed)",
-            );
+        match started {
+            Ok(()) => clear_error(&weak),
+            Err(message) => show_error(&weak, &message),
         }
         if let Some(app) = weak.upgrade() {
             app.set_call_peer(SharedString::from(peer));
@@ -5967,13 +6177,9 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         set_busy(&weak, "Setting up call…");
         let started = start_audio_call(&state_clone, &peer);
         clear_busy(&weak);
-        if started {
-            clear_error(&weak);
-        } else {
-            show_error(
-                &weak,
-                "call could not start — check the log (missing permissions or WebRTC setup failed)",
-            );
+        match started {
+            Ok(()) => clear_error(&weak),
+            Err(message) => show_error(&weak, &message),
         }
         if let Some(app) = weak.upgrade() {
             app.set_call_peer(SharedString::from(peer));
@@ -6127,8 +6333,11 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 /// Start a video call with a peer. The "Video" button uses this;
-/// the "Call" button uses [`start_audio_call`].
-fn start_call(state: &Arc<AppState>, peer_name: &str) -> bool {
+/// the "Call" button uses [`start_audio_call`]. Video is not sent
+/// yet (no VP8 encoder), so a video call is audio-only for now —
+/// see the call screen. Returns an error with a human reason and
+/// next step when the call could not start.
+fn start_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
     start_call_with_kind(state, peer_name, MediaKind::Video)
 }
 
@@ -6137,17 +6346,28 @@ fn start_call(state: &Arc<AppState>, peer_name: &str) -> bool {
 /// the "Call" button) and call `app.on_start_audio_call(...)` with
 /// this function, mirroring the `start-call` wiring in
 /// `wire_calls`. The "Video" button keeps using `start-call`
-/// (video). Returns `false` when the call could not start, like
-/// [`start_call`].
-pub fn start_audio_call(state: &Arc<AppState>, peer_name: &str) -> bool {
+/// (video). Returns an error with a human reason and next step
+/// when the call could not start, like [`start_call`].
+///
+/// # Errors
+///
+/// Returns an error with a human reason and next step when the
+/// call could not start (no address, no permissions, or WebRTC
+/// setup failed).
+pub fn start_audio_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
     start_call_with_kind(state, peer_name, MediaKind::Audio)
 }
 
-/// Start a call with a peer of the given kind. Returns `false`
-/// when the call could not start (no call permissions on Android,
-/// or WebRTC setup failed); the stored call is then Failed, so
-/// the UI shows an error instead of "Ringing" forever.
-fn start_call_with_kind(state: &Arc<AppState>, peer_name: &str, kind: MediaKind) -> bool {
+/// Start a call with a peer of the given kind. Returns an error
+/// with a human reason and next step when the call could not start
+/// (no address for the peer, no call permissions on Android, or
+/// WebRTC setup failed); the stored call is then Failed, so the UI
+/// shows an error instead of "Ringing" forever.
+fn start_call_with_kind(
+    state: &Arc<AppState>,
+    peer_name: &str,
+    kind: MediaKind,
+) -> Result<(), String> {
     let peer_id = state
         .chat_peer
         .lock()
@@ -6159,6 +6379,20 @@ fn start_call_with_kind(state: &Arc<AppState>, peer_name: &str, kind: MediaKind)
     }
     let peer_addr = state.peer_addr(&peer_id);
     let mut call = CallSession::outgoing(peer_id, kind);
+    // Fail fast when there is no address to send the offer to:
+    // otherwise the UI would sit on "Ringing" until the timeout
+    // even though nothing was ever sent.
+    if peer_addr.is_none() {
+        warn!("call refused: no address known for {peer_name}");
+        call.fail();
+        if let Ok(mut guard) = state.call.lock() {
+            *guard = Some(call);
+        }
+        return Err(
+            "No address for this peer yet — ask them to come online or re-add them with a fresh invite."
+                .to_string(),
+        );
+    }
     // Calls need the camera and microphone on Android; refuse
     // early with a clear error instead of starting a call that
     // can never carry media. (Desktop has no runtime permission
@@ -6176,7 +6410,10 @@ fn start_call_with_kind(state: &Arc<AppState>, peer_name: &str, kind: MediaKind)
             if let Ok(mut guard) = state.call.lock() {
                 *guard = Some(call);
             }
-            return false;
+            return Err(
+                "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
+                    .to_string(),
+            );
         }
     }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
@@ -6194,11 +6431,11 @@ fn start_call_with_kind(state: &Arc<AppState>, peer_name: &str, kind: MediaKind)
             if let Err(e) = call.connect() {
                 warn!("call could not move to Connecting: {e}");
             }
+            // The address was checked before setup, so it is known
+            // here; the offer really goes out.
             if let Some(addr) = &peer_addr {
                 send_signaling(state, addr, &CallSignaling::Offer(offer));
                 spawn_ice_forwarder(state, signalling_rx, addr.clone());
-            } else {
-                warn!("no peer address known: offer created but not sent");
             }
             #[cfg(target_os = "android")]
             {
@@ -6211,14 +6448,20 @@ fn start_call_with_kind(state: &Arc<AppState>, peer_name: &str, kind: MediaKind)
             if let Ok(mut guard) = state.call.lock() {
                 *guard = Some(call);
             }
-            return false;
+            return Err(if cfg!(target_os = "android") {
+                "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
+                    .to_string()
+            } else {
+                "Call couldn't start — WebRTC setup failed; check the log and try again."
+                    .to_string()
+            });
         }
     }
     if let Ok(mut guard) = state.call.lock() {
         *guard = Some(call);
     }
     info!("call started with {peer_name}");
-    true
+    Ok(())
 }
 
 /// Send one signalling message to a peer over P2P as JSON.
@@ -6298,9 +6541,10 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                 Ok(()) => {
                     clear_error(&weak);
                     if let Some(app) = weak.upgrade() {
-                        app.set_status_text(SharedString::from(
+                        set_success_status(
+                            &app,
                             "Settings saved. Relay changes apply after a restart.",
-                        ));
+                        );
                         let warning = relay_warning_for(relay_url.as_str(), use_relay, false);
                         app.set_relay_warning(SharedString::from(warning.unwrap_or_default()));
                     }
@@ -6320,6 +6564,13 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     app.on_back_to_chats(|| {
         info!("back to chats");
     });
+}
+
+/// Show a success message both in the sidebar status line and on
+/// the Settings page itself (the sidebar is off-screen on phones).
+fn set_success_status(app: &AppWindow, text: &str) {
+    app.set_status_text(SharedString::from(text));
+    app.set_settings_status(SharedString::from(text));
 }
 
 /// Wire the settings-page identity passphrase controls: the user
@@ -6387,7 +6638,7 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
             Ok(true) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
-                    app.set_status_text(SharedString::from("Backup exported."));
+                    set_success_status(&app, "Backup exported.");
                 }
             }
             Ok(false) => {}
@@ -6401,6 +6652,12 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
         Err(e) => show_error(&weak, &e.to_string()),
     });
 
+    wire_backup_import(app, state);
+}
+
+/// Wire backup import: pick a file, decrypt with the backup
+/// passphrase, and stage the restored identity for a restart.
+fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_import_backup(move || {
@@ -6445,10 +6702,13 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
                             // Restart button instead of a bare
                             // instruction.
                             app.set_backup_restart_needed(true);
-                            app.set_status_text(SharedString::from(format!(
-                                "Backup imported: {} contacts, {} conversations, {} messages. Restart to use the restored identity.",
-                                summary.contacts, summary.conversations, summary.messages
-                            )));
+                            set_success_status(
+                                &app,
+                                &format!(
+                                    "Backup imported: {} contacts, {} conversations, {} messages. Restart to use the restored identity.",
+                                    summary.contacts, summary.conversations, summary.messages
+                                ),
+                            );
                             refresh_chats(&app, &state_clone);
                             refresh_messages(&app, &state_clone);
                         }
@@ -6482,14 +6742,18 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         }
         if copy_text_to_clipboard(&text) {
             app.set_status_text(SharedString::from("Invite copied to clipboard."));
+            app.set_settings_status(SharedString::from("Invite copied to clipboard."));
         } else {
-            app.set_status_text(SharedString::from(
-                "Copy failed — select the invite text above and copy it manually.",
+            app.set_settings_status(SharedString::from(
+                "Copy didn't work — long-press the invite text above to select it.",
             ));
         }
         let _ = &state_clone;
     });
 
+    // "Show safety number" only shows the number. It never marks
+    // the peer verified — that takes the explicit confirm step
+    // below, after the user compared the number out of band.
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_verify_safety(move || {
@@ -6503,55 +6767,36 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         // fingerprint, so the number is stored with the contact;
         // a v1 invite carries only the endpoint id, so the number
         // stays unavailable until the fingerprint is exchanged —
-        // and is never invented. Show the stored number when one
-        // was exchanged, and say so honestly otherwise.
-        let stored = state_clone
-            .store
-            .list_contacts()
-            .ok()
-            .and_then(|contacts| {
-                contacts
-                    .into_iter()
-                    .find(|contact| contact.peer_id == peer)
-                    .and_then(|contact| contact.safety_number)
-            })
-            .or_else(|| {
-                state_clone
-                    .expected_fingerprint(&peer)
-                    .and_then(|fingerprint| {
-                        safety_number_for_invite(&state_clone.fingerprint, Some(&fingerprint))
-                    })
-            });
-        let text = match stored {
-            Some(number) => {
-                // Verification persists: the contact is marked
-                // verified (and the number stored, when it was only
-                // computed from the expected fingerprint), so the
-                // UI's verified field shows it on later visits.
-                let mut verified = false;
-                if let Ok(mut contacts) = state_clone.store.list_contacts() {
-                    if let Some(contact) =
-                        contacts.iter_mut().find(|contact| contact.peer_id == peer)
-                    {
-                        contact.verified = true;
+        // and is never invented.
+        let stored = safety_number_for_peer(&state_clone, &peer);
+        let text = if let Some(number) = stored {
+            // Store the number when it was only computed from
+            // the expected fingerprint, so the contact row
+            // shows it later — but do NOT mark verified.
+            if let Ok(mut contacts) = state_clone.store.list_contacts() {
+                if let Some(contact) =
+                    contacts.iter_mut().find(|contact| contact.peer_id == peer)
+                {
+                    if contact.safety_number.is_none() {
                         contact.safety_number = Some(number.clone());
-                        verified = state_clone.store.put_contact(contact).is_ok();
+                        let _ = state_clone.store.put_contact(contact);
                     }
                 }
-                if verified {
-                    format!(
-                        "Safety number with {peer}: {number} — verified. Compare it out of band with the peer."
-                    )
-                } else {
-                    format!(
-                        "Safety number with {peer}: {number} — compare it out of band with the peer. (Could not persist the verified flag; the contact could not be saved.)"
-                    )
-                }
             }
-            None => format!(
+            if let Some(app) = weak.upgrade() {
+                app.set_safety_verify_pending(true);
+            }
+            format!(
+                "Safety number with {peer}: {number}. Compare this number with your peer out of band, then tap 'I compared — mark verified'."
+            )
+        } else {
+            if let Some(app) = weak.upgrade() {
+                app.set_safety_verify_pending(false);
+            }
+            format!(
                 "No safety number stored for this peer yet: the invite carried only the peer's endpoint id, not its identity fingerprint, so the number cannot be computed until that fingerprint is exchanged. Our fingerprint is {}.",
                 state_clone.fingerprint
-            ),
+            )
         };
         if let Some(app) = weak.upgrade() {
             app.set_my_safety_number(SharedString::from(text));
@@ -6559,6 +6804,74 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         }
         info!("safety number shown for peer {peer}");
     });
+
+    wire_safety_confirm(app, state);
+}
+
+/// The explicit second step: only after the user compared the
+/// number out of band does the contact become verified.
+fn wire_safety_confirm(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_confirm_safety_verified(move || {
+        let Some(peer) = current_peer_id(&state_clone) else {
+            show_error(&weak, "select a chat first to verify its safety number");
+            return;
+        };
+        let Some(number) = safety_number_for_peer(&state_clone, &peer) else {
+            show_error(
+                &weak,
+                "no safety number to verify yet — exchange fingerprints with this peer first",
+            );
+            return;
+        };
+        let mut saved = false;
+        if let Ok(mut contacts) = state_clone.store.list_contacts() {
+            if let Some(contact) = contacts.iter_mut().find(|contact| contact.peer_id == peer) {
+                contact.verified = true;
+                contact.safety_number = Some(number.clone());
+                saved = state_clone.store.put_contact(contact).is_ok();
+            }
+        }
+        if saved {
+            clear_error(&weak);
+            if let Some(app) = weak.upgrade() {
+                app.set_safety_verify_pending(false);
+                app.set_my_safety_number(SharedString::from(format!(
+                    "Safety number with {peer}: {number} — verified. You compared it out of band."
+                )));
+                refresh_chats(&app, &state_clone);
+                refresh_messages(&app, &state_clone);
+            }
+        } else {
+            show_error(
+                &weak,
+                "could not save the verified flag — the contact could not be saved",
+            );
+        }
+    });
+}
+
+/// The safety number for a peer, when one can be computed: the
+/// number stored with the contact, or one computed from the
+/// expected fingerprint (v2 invite / LAN advertisement). Returns
+/// `None` when no fingerprint has been exchanged yet.
+fn safety_number_for_peer(state: &AppState, peer: &str) -> Option<String> {
+    state
+        .store
+        .list_contacts()
+        .ok()
+        .and_then(|contacts| {
+            contacts
+                .into_iter()
+                .find(|contact| contact.peer_id == peer)
+                .and_then(|contact| contact.safety_number)
+        })
+        .or_else(|| {
+            state.expected_fingerprint(peer).and_then(|fingerprint| {
+                safety_number_for_invite(&state.fingerprint, Some(&fingerprint))
+            })
+        })
 }
 
 /// Form values from the settings screen.
@@ -6598,7 +6911,7 @@ pub struct SettingsForm<'a> {
 /// or settings file cannot be written.
 fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()> {
     if !matches!(form.max_quality, "720p" | "1080p" | "4k" | "4k60") {
-        anyhow::bail!("unknown video quality: {}", form.max_quality);
+        anyhow::bail!("Video quality must be 720p, 1080p, 4k or 4k60.");
     }
     // A bad custom relay URL used to fall back to n0 with only a
     // log line; it is rejected here instead, before anything is
@@ -6710,22 +7023,15 @@ fn init_app(app: &AppWindow, startup: Startup) {
         relay_warning_for(&extra.relay_url, startup.settings.use_n0_relay, fell_back)
             .unwrap_or_default(),
     ));
-    app.set_sticker_names(ModelRc::new(VecModel::from(
-        asset_names("stickers", "png")
-            .into_iter()
-            .map(SharedString::from)
-            .collect::<Vec<_>>(),
-    )));
-    app.set_gif_names(ModelRc::new(VecModel::from(
-        asset_names("gifs", "gif")
-            .into_iter()
-            .map(SharedString::from)
-            .collect::<Vec<_>>(),
-    )));
+    app.set_sticker_names(ModelRc::new(VecModel::from(asset_items("stickers", "png"))));
+    app.set_gif_names(ModelRc::new(VecModel::from(asset_items("gifs", "gif"))));
+    // Platform capabilities the UI gates buttons on: Android
+    // cannot open files in another app or restart itself in place.
+    app.set_can_open_external(!cfg!(target_os = "android"));
+    app.set_can_restart_in_place(!cfg!(target_os = "android"));
     refresh_chats(app, &state);
     refresh_messages(app, &state);
     refresh_groups(app, &state);
-    refresh_lan_peers(app, &state);
     wire_chat(app, &state);
     wire_calls(app, &state);
     wire_settings(app, &state);
@@ -6760,6 +7066,11 @@ fn init_app(app: &AppWindow, startup: Startup) {
             .runtime
             .spawn(node_task(state_clone, node, startup.node_rx, weak, mdns_rx));
     }
+    // Repaint the LAN list AFTER mDNS has started, so the first
+    // paint reflects the real state. (Previously this ran before
+    // `start_mdns`, painting "unavailable" before the daemon had
+    // a chance to start, and nothing ever repainted it.)
+    refresh_lan_peers(app, &state);
 }
 
 /// Show the unlock screen: the store is passphrase-protected and no
@@ -6785,6 +7096,12 @@ fn run_unlock_flow(data_dir: PathBuf) -> anyhow::Result<()> {
         let passphrase = passphrase.to_string();
         let weak = weak.clone();
         let data_dir = data_dir.clone();
+        // Argon2id takes seconds: show the busy line while the
+        // worker thread runs.
+        if let Some(app) = weak.upgrade() {
+            app.set_unlocking(true);
+            app.set_unlock_error(SharedString::from(""));
+        }
         std::thread::spawn(move || {
             let result = obtain_store_key_with(&data_dir, Some(passphrase.as_str()))
                 .and_then(|store_key| startup_with_key(data_dir, store_key));
@@ -6792,12 +7109,14 @@ fn run_unlock_flow(data_dir: PathBuf) -> anyhow::Result<()> {
                 Ok(startup) => {
                     if let Some(app) = weak.upgrade() {
                         app.set_locked(false);
+                        app.set_unlocking(false);
                         app.set_unlock_error(SharedString::from(""));
                         init_app(&app, startup);
                     }
                 }
                 Err(e) => {
                     if let Some(app) = weak.upgrade() {
+                        app.set_unlocking(false);
                         app.set_unlock_error(SharedString::from(format!("{e}")));
                     }
                 }
@@ -7451,6 +7770,8 @@ mod tests {
             expected_fingerprints: Mutex::new(HashMap::new()),
             lan_peers: Mutex::new(HashMap::new()),
             mdns_available: Mutex::new(false),
+            mdns_error: Mutex::new(None),
+            mdns_lock_held: Mutex::new(true),
             pending_handshake_frames: Mutex::new(HashMap::new()),
             handshake_inflight: Mutex::new(HashSet::new()),
             pending_group_keys: Mutex::new(Vec::new()),
