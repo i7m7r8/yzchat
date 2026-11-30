@@ -39,9 +39,12 @@ import java.nio.ByteBuffer;
  * (pixel stride 2) are handled here, in {@link #packPlane}.
  *
  * If the user declines the system dialog, no frames ever arrive
- * and the Rust side times out on the receiver. The activity is
- * declared with a translucent theme in AndroidManifest.xml so the
- * user never sees a flash of UI.
+ * and the Rust side times out on the receiver. If the share ends
+ * while the dialog is still up, the result is dropped (see the
+ * {@code stopped} flag) instead of creating a projection nobody
+ * would ever stop. The activity is declared with a translucent
+ * theme in AndroidManifest.xml so the user never sees a flash
+ * of UI.
  */
 public class ScreenCaptureActivity extends Activity {
     private static final int REQUEST_CODE = 0x797b;
@@ -52,6 +55,17 @@ public class ScreenCaptureActivity extends Activity {
     private static HandlerThread thread;
     private static int width;
     private static int height;
+    /**
+     * Set by {@link #stopCapture()} and cleared by
+     * {@link #requestCapture(Activity, int, int)}: when the call
+     * (or the share) ends while the system permission dialog is
+     * still up, the dialog's result arrives after the stop — and
+     * without this flag {@link #onActivityResult} would create a
+     * MediaProjection / VirtualDisplay nobody ever stops, capturing
+     * the screen with no receiver until the app is killed. A
+     * stopped result is dropped instead.
+     */
+    private static boolean stopped;
 
     /** Implemented in Rust (registered by the caller before use). */
     private static native void onFrame(
@@ -62,8 +76,13 @@ public class ScreenCaptureActivity extends Activity {
      * capture. Call from any thread; the activity is started on
      * the caller's context. The permission dialog appears; frames
      * start flowing to the native {@code onFrame} once granted.
+     * Any previous capture is released first, so starting a new
+     * share while an old projection lingers cannot leave two
+     * captures running or mix the old size into the new flow.
      */
     public static void requestCapture(Activity activity, int w, int h) {
+        stopCapture();
+        stopped = false;
         width = w;
         height = h;
         Intent intent = new Intent(activity, ScreenCaptureActivity.class);
@@ -76,6 +95,7 @@ public class ScreenCaptureActivity extends Activity {
      * Rust when screen sharing ends.
      */
     public static void stopCapture() {
+        stopped = true;
         if (display != null) {
             display.release();
             display = null;
@@ -108,6 +128,14 @@ public class ScreenCaptureActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQUEST_CODE || resultCode != RESULT_OK || data == null) {
+            finish();
+            return;
+        }
+        if (stopped) {
+            // The call (or the share) ended while the permission
+            // dialog was up: do not create a projection nobody
+            // will ever stop — the Rust side already dropped its
+            // frame channel.
             finish();
             return;
         }
