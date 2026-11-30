@@ -1668,21 +1668,65 @@ mod tests {
         assert_eq!(opus_frame_20ms(pcm.clone()), pcm);
     }
 
+    /// Fake speaker for the pipeline tests: records every PCM
+    /// sample handed to it, so a test can prove a decoded frame
+    /// was actually played, not just counted.
+    struct FakeSpeaker {
+        recorded: Arc<Mutex<Vec<i16>>>,
+    }
+
+    impl FakeSpeaker {
+        fn new() -> Self {
+            Self {
+                recorded: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded(&self) -> Arc<Mutex<Vec<i16>>> {
+            Arc::clone(&self.recorded)
+        }
+    }
+
+    impl SpeakerSink for FakeSpeaker {
+        fn play_pcm(&self, samples: &[i16]) -> crate::Result<()> {
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.extend_from_slice(samples);
+            }
+            Ok(())
+        }
+
+        fn output_name(&self) -> Option<&str> {
+            Some("test speaker")
+        }
+    }
+
     #[tokio::test]
     async fn pipeline_counts_audio_decode_errors_and_played() {
-        let runtime = tokio::runtime::Handle::current();
-        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
-        let audio_track = add_audio_track(&pc).await.unwrap();
+        // No real devices are opened here. The previous version
+        // of this test called `MediaPipeline::start`, which opens
+        // the machine's default mic/speaker, and asserted
+        // `remote_audio_played == 0` because "the sandbox has no
+        // speaker". That assumption is false on macOS: CoreAudio
+        // always presents default input/output devices, even on
+        // a headless runner, so the frame was really played and
+        // the assertion failed (run #229: played 1, sent 2
+        // pkts). The remote-audio loop is driven directly on a
+        // test-only pipeline instead, with the speaker chosen
+        // explicitly, so both directions are deterministic on
+        // every platform.
+        //
+        // Phase 1 — no speaker: the valid packet decodes and
+        // counts as arrived, the invalid packet counts as a
+        // decode error, and nothing counts as played.
+        let pipeline = MediaPipeline::new_for_test();
         let sink = RemoteTrackSink::new();
         let sender = sink.sender();
-        let config = PipelineConfig {
-            video_enabled: false,
-            ..PipelineConfig::default()
-        };
-        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
-        // One valid Opus packet: it decodes, but the sandbox
-        // has no speaker, so it counts as arrived, never as
-        // played — the two counters must not be conflated.
+        let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        drop(video_frame_rx);
+        let loop_pipeline = Arc::clone(&pipeline);
+        let handle = tokio::spawn(async move {
+            remote_media_loop(loop_pipeline, sink, None, video_frame_tx).await;
+        });
         let mut opus = OpusAudio::new().unwrap();
         let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
         sender.send(("audio".to_string(), packet)).await.unwrap();
@@ -1705,25 +1749,68 @@ mod tests {
         assert_eq!(stats.remote_audio_decode_errors, 1, "stats: {stats:?}");
         assert_eq!(stats.remote_audio_played, 0, "stats: {stats:?}");
         pipeline.stop();
-        pc.close().await.unwrap();
+        handle.abort();
+        // Phase 2 — a recording speaker: the same valid packet
+        // must count as played, proving `remote_audio_played`
+        // tracks real playback, not just arrival.
+        let speaker = Arc::new(FakeSpeaker::new());
+        let recorded = speaker.recorded();
+        let pipeline = MediaPipeline::new_for_test();
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        drop(video_frame_rx);
+        let loop_pipeline = Arc::clone(&pipeline);
+        let speaker_for_loop = Arc::clone(&speaker) as Arc<dyn SpeakerSink>;
+        let handle = tokio::spawn(async move {
+            remote_media_loop(loop_pipeline, sink, Some(speaker_for_loop), video_frame_tx).await;
+        });
+        let mut opus = OpusAudio::new().unwrap();
+        let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        sender.send(("audio".to_string(), packet)).await.unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if pipeline.stats().remote_audio_played >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let stats = pipeline.stats();
+        assert_eq!(stats.remote_audio_frames, 1, "stats: {stats:?}");
+        assert_eq!(stats.remote_audio_played, 1, "stats: {stats:?}");
+        assert_eq!(stats.remote_audio_decode_errors, 0, "stats: {stats:?}");
+        let recorded = recorded.lock().expect("test speaker lock");
+        assert_eq!(recorded.len(), 960 * 2);
+        assert!(recorded.iter().all(|&s| s.abs() < 1000));
+        pipeline.stop();
+        handle.abort();
     }
 
     #[tokio::test]
     async fn pipeline_audio_status_text_names_the_broken_leg() {
-        let runtime = tokio::runtime::Handle::current();
-        let pc = Box::pin(create_peer_connection(None)).await.unwrap();
-        let audio_track = add_audio_track(&pc).await.unwrap();
+        // Same platform trap as the test above, and the same
+        // root cause — not a second bug. The previous version
+        // called `MediaPipeline::start` and assumed the machine
+        // had no mic or speaker, but macOS always has both, so
+        // the status correctly read "Mic on · sent 2 pkts ·
+        // Heard 1 frames, played 1" and the "No microphone" /
+        // "No speaker" assertions failed (run #229). The loop is
+        // driven directly on a test-only pipeline with no
+        // devices at all, so the broken legs are real on every
+        // platform and the text must name them.
+        let pipeline = MediaPipeline::new_for_test();
         let sink = RemoteTrackSink::new();
         let sender = sink.sender();
-        let config = PipelineConfig {
-            video_enabled: false,
-            ..PipelineConfig::default()
-        };
-        let pipeline = MediaPipeline::start(&runtime, audio_track, sink, config).await;
-        // Headless sandbox: no mic, no speaker. Feed one valid
-        // Opus packet so the "arrived" branch is exercised: the
-        // text must name both missing legs and the arrival,
-        // instead of saying nothing while the call is silent.
+        let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        drop(video_frame_rx);
+        let loop_pipeline = Arc::clone(&pipeline);
+        let handle = tokio::spawn(async move {
+            remote_media_loop(loop_pipeline, sink, None, video_frame_tx).await;
+        });
+        // Feed one valid Opus packet so the "arrived" branch is
+        // exercised: the text must name both missing legs and
+        // the arrival, instead of saying nothing while the call
+        // is silent.
         let mut opus = OpusAudio::new().unwrap();
         let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
         sender.send(("audio".to_string(), packet)).await.unwrap();
@@ -1739,7 +1826,7 @@ mod tests {
         assert!(text.contains("No speaker"), "status: {text}");
         assert!(text.contains("arrived"), "status: {text}");
         pipeline.stop();
-        pc.close().await.unwrap();
+        handle.abort();
     }
 
     /// Audio frames keep flowing while remote video decodes:
