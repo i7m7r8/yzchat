@@ -224,6 +224,20 @@ export component AppWindow inherits Window {
     in-out property <string> max-video-quality: "1080p";
     in-out property <string> relay-url: "";
     in-out property <bool> use-relay: false;
+    // Opt-in STUN for calls (off by default): when on, calls ask
+    // the public Google STUN server for this device's public
+    // address to help cross NAT. It never sees call content.
+    in-out property <bool> use-stun: false;
+    // Opt-in DHT discovery for worldwide lookup by endpoint id
+    // (off by default): when on, this device publishes its direct
+    // IP address in a public signed DHT record and contacts the
+    // four public DHT bootstrap nodes to join the peer network.
+    // It never stores messages or accounts anywhere.
+    in-out property <bool> use-dht: false;
+    // Current DHT status text, set from Rust ("DHT discovery is
+    // off — …" when disabled, "DHT discovery is working" /
+    // "DHT discovery unavailable — <reason>" when enabled).
+    in-out property <string> dht-status: "";
     in-out property <string> turn-url: "";
     in-out property <string> turn-username: "";
     in-out property <string> turn-credential: "";
@@ -290,7 +304,7 @@ export component AppWindow inherits Window {
     callback toggle-mute();
     callback toggle-camera();
     callback toggle-screen-share();
-    callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool);
+    callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool, bool, bool);
     callback set-identity-passphrase(string, string);
     callback unlock(string);
     callback export-backup();
@@ -1179,7 +1193,7 @@ export component AppWindow inherits Window {
                     padding: is-narrow ? 16px : 24px;
                     spacing: 10px;
                     Text { text: "Contacts"; font-size: 20px; font-weight: 700; color: #eaf4ef; }
-                    Text { text: "Paste a peer's invite (endpoint id, optionally with direct addresses) to add them. Tap a contact to select it, then tap Chat to open the conversation."; font-size: 13px; color: #8fa89e; wrap: word-wrap; }
+                    Text { text: "Paste a peer's invite (endpoint id, optionally with direct addresses) to add them. With DHT discovery on (Settings), a bare endpoint ID is looked up on the DHT instead of needing addresses. Tap a contact to select it, then tap Chat to open the conversation."; font-size: 13px; color: #8fa89e; wrap: word-wrap; }
                     Text { text: "Invite:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
                     Rectangle {
                         height: 48px;
@@ -1902,7 +1916,7 @@ export component AppWindow inherits Window {
                             selection-foreground-color: #06281f;
                         }
                     }
-                    Text { text: "Relay URL (custom user-run relay, empty for none):"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
+                    Text { text: "Relay URL (your own relay server, empty for none — only used when the opt-in relay below is on):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
                     Rectangle {
                         height: 48px;
                         background: #14231d;
@@ -1928,7 +1942,7 @@ export component AppWindow inherits Window {
                         color: #f5b544;
                         wrap: word-wrap;
                     }
-                    Text { text: "TURN server (calls across NAT; empty for STUN only — e.g. turn:turn.example.org:3478):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
+                    Text { text: "TURN server (your own server for calls across NAT; empty for direct calls only — e.g. turn:turn.example.org:3478). Only contacted if you enter one; the app never uses a TURN server otherwise:"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
                     Rectangle {
                         height: 48px;
                         background: #14231d;
@@ -1994,6 +2008,19 @@ export component AppWindow inherits Window {
                         Text { text: turn-relay-only ? "TURN relay only: on" : "TURN relay only: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { turn-relay-only = !turn-relay-only; } }
                     }
+                    Rectangle {
+                        width: 220px; height: 44px; background: use-stun ? #0e9f7a : #244138; border-radius: 8px;
+                        Text { text: use-stun ? "STUN (Google): on" : "STUN (Google): off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { use-stun = !use-stun; } }
+                    }
+                    Text { text: "STUN is off by default. When on, calls ask the public Google STUN server (stun.l.google.com:19302) for this phone's public address, to help calls cross NAT. It never sees call content or media — it only learns your public address. Off means calls use direct and LAN addresses only."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    Rectangle {
+                        width: 220px; height: 44px; background: use-dht ? #0e9f7a : #244138; border-radius: 8px;
+                        Text { text: use-dht ? "DHT discovery: on" : "DHT discovery: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { use-dht = !use-dht; } }
+                    }
+                    Text { text: "DHT discovery is off by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts the four DHT bootstrap nodes (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Takes effect after a restart."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    if dht-status != "": Text { text: dht-status; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     // Read receipts is real (gated in Rust); the
                     // opt-in relay is real too, and typing
                     // indicators are real now: the toggle gates
@@ -2025,7 +2052,7 @@ export component AppWindow inherits Window {
                     Rectangle {
                         width: 180px; height: 48px; background: #0e9f7a; border-radius: 8px;
                         Text { text: "Save settings"; color: white; horizontal-alignment: center; vertical-alignment: center; }
-                        TouchArea { clicked => { root.save-settings(display-name, notifications, read-receipts, typing-indicators, max-video-quality, relay-url, use-relay, turn-url, turn-username, turn-credential, turn-relay-only); } }
+                        TouchArea { clicked => { root.save-settings(display-name, notifications, read-receipts, typing-indicators, max-video-quality, relay-url, use-relay, turn-url, turn-username, turn-credential, turn-relay-only, use-stun, use-dht); } }
                     }
                     if settings-status != "": Text { text: settings-status; font-size: 12px; color: #6ee7b7; wrap: word-wrap; }
                     Text { text: "Your invite (share this text with a peer so they can add you):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
@@ -2169,7 +2196,7 @@ export component AppWindow inherits Window {
                         color: #f87171;
                         wrap: word-wrap;
                     }
-                    Text { text: "Relay: off by default (local / direct only). Enable the opt-in relay only if you need NAT traversal."; font-size: 12px; color: #5f7a70; wrap: word-wrap; }
+                    Text { text: "Relay: off by default (local / direct only). Enable the opt-in relay only if you need NAT traversal. STUN is off by default too: calls use direct and LAN addresses only unless you turn STUN on above. DHT discovery is off by default too: with it on, your direct IP is published in a public signed DHT record so peers can find you by endpoint ID."; font-size: 12px; color: #5f7a70; wrap: word-wrap; }
                     Rectangle {
                         width: 120px; height: 48px; background: #244138; border-radius: 8px;
                         Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
