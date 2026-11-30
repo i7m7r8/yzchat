@@ -43,7 +43,9 @@ use yzchat_store::Store;
 use crate::envelope::{Envelope, ReactionFrame};
 use crate::group::GroupSession;
 use crate::queue::OfflineQueue;
-use crate::types::{Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt};
+use crate::types::{
+    Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt, TypingIndicator,
+};
 use crate::{now_millis, Result};
 
 /// AAD bound into every ratchet-encrypted 1:1 message envelope.
@@ -165,6 +167,35 @@ pub struct MessagingSession {
     /// Peers' public keys (and handshake hashes) for established or
     /// in-progress sessions, keyed by peer id.
     peer_keys: Mutex<HashMap<String, PeerSessionKeys>>,
+}
+
+/// What one incoming P2P frame carried, after decryption:
+/// a message (persisted), a typing indicator, or neither
+/// (a receipt or reaction, applied to the store on receipt).
+#[derive(Clone, Debug, Default)]
+pub struct HandledFrame {
+    /// The message the frame carried, if any.
+    pub message: Option<Message>,
+    /// The typing indicator the frame carried, if any.
+    pub typing: Option<TypingIndicator>,
+}
+
+impl HandledFrame {
+    /// A frame that carried a message.
+    fn with_message(message: Message) -> Self {
+        Self {
+            message: Some(message),
+            typing: None,
+        }
+    }
+
+    /// A frame that carried a typing indicator.
+    fn with_typing(typing: TypingIndicator) -> Self {
+        Self {
+            message: None,
+            typing: Some(typing),
+        }
+    }
 }
 
 impl MessagingSession {
@@ -921,7 +952,8 @@ impl MessagingSession {
 
     /// Handle one incoming P2P frame: decrypt it under the sender's
     /// ratchet, verify the sender, persist the message (or apply a
-    /// receipt), and return the message, if the frame carried one.
+    /// receipt / reaction / typing indicator), and return what the
+    /// frame carried, if anything.
     ///
     /// A handshake frame is rejected here with an error naming the
     /// peer: handshake frames need the peer's public keys, so route
@@ -934,7 +966,7 @@ impl MessagingSession {
     // The owned-frame signature is contractual (callers hand over a
     // frame they no longer need); taking it by value is intentional.
     #[allow(clippy::needless_pass_by_value)]
-    pub fn handle_frame(&self, frame: IncomingFrame) -> Result<Option<Message>> {
+    pub fn handle_frame(&self, frame: IncomingFrame) -> Result<HandledFrame> {
         if HandshakeFrame::is_handshake_frame(&frame.payload) {
             return Err(crate::MessagingError::Invalid(format!(
                 "handshake frame from peer {} needs peer public keys; use handle_handshake_frame",
@@ -951,7 +983,7 @@ impl MessagingSession {
         }
         if let Some(receipt) = envelope.receipt {
             self.mark_status(&receipt.message_id, receipt.status)?;
-            return Ok(None);
+            return Ok(HandledFrame::default());
         }
         if let Some(reaction) = envelope.reaction {
             self.apply_remote_reaction(
@@ -960,10 +992,13 @@ impl MessagingSession {
                 &reaction.emoji,
                 reaction.added,
             )?;
-            return Ok(None);
+            return Ok(HandledFrame::default());
+        }
+        if let Some(typing) = envelope.typing {
+            return Ok(HandledFrame::with_typing(typing));
         }
         let Some(message) = envelope.message else {
-            return Ok(None);
+            return Ok(HandledFrame::default());
         };
         if message.sender_id != envelope.sender {
             return Err(crate::MessagingError::Invalid(
@@ -971,7 +1006,7 @@ impl MessagingSession {
             ));
         }
         self.persist_message(&message, DeliveryStatus::Delivered)?;
-        Ok(Some(message))
+        Ok(HandledFrame::with_message(message))
     }
 
     /// Persist a message record in the store.
@@ -1106,6 +1141,24 @@ impl MessagingSession {
                 added,
             },
         );
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Send a typing indicator to a peer over a live node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encryption or the transport fails.
+    pub async fn send_typing_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        typing: TypingIndicator,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope = Envelope::for_typing(self.local_peer_id.clone(), typing);
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         node.send_to(addr, &bytes).await?;
         Ok(())
@@ -1915,7 +1968,11 @@ mod tests {
                 .expect("receive timed out")
                 .expect("node closed");
             (
-                session_b.handle_frame(frame).unwrap().expect("message"),
+                session_b
+                    .handle_frame(frame)
+                    .unwrap()
+                    .message
+                    .expect("message"),
                 true,
             )
         } else {
@@ -1959,7 +2016,11 @@ mod tests {
                 payload: bytes,
             };
             (
-                session_b.handle_frame(frame).unwrap().expect("message"),
+                session_b
+                    .handle_frame(frame)
+                    .unwrap()
+                    .message
+                    .expect("message"),
                 false,
             )
         };
@@ -1992,7 +2053,9 @@ mod tests {
                 .await
                 .expect("receipt receive timed out")
                 .expect("node closed");
-            assert!(session_a.handle_frame(frame).unwrap().is_none());
+            let handled = session_a.handle_frame(frame).unwrap();
+            assert!(handled.message.is_none());
+            assert!(handled.typing.is_none());
         } else {
             let envelope = Envelope::for_receipt(session_b.local_peer_id.clone(), conv, receipt);
             let bytes = session_b
@@ -2002,9 +2065,52 @@ mod tests {
                 peer: node_b.id(),
                 payload: bytes,
             };
-            assert!(session_a.handle_frame(frame).unwrap().is_none());
+            let handled = session_a.handle_frame(frame).unwrap();
+            assert!(handled.message.is_none());
+            assert!(handled.typing.is_none());
         }
         assert_eq!(stored_status(&session_a, conv, message.id), "read");
+        // Typing round-trip: B sends typing=true then typing=false;
+        // A surfaces each as `HandledFrame.typing` with no message
+        // and no new message persisted.
+        let history_before = session_a.history(conv).unwrap().len();
+        for typing in [true, false] {
+            let indicator = TypingIndicator {
+                conversation_id: conv,
+                peer_id: session_b.local_peer_id.clone(),
+                typing,
+            };
+            let handled = if real_path {
+                timeout(
+                    Duration::from_secs(10),
+                    session_b.send_typing_via_node(&node_b, node_a.addr(), indicator),
+                )
+                .await
+                .expect("typing send timed out")
+                .unwrap();
+                let frame = timeout(Duration::from_secs(10), node_a.next_frame())
+                    .await
+                    .expect("typing receive timed out")
+                    .expect("node closed");
+                session_a.handle_frame(frame).unwrap()
+            } else {
+                let envelope = Envelope::for_typing(session_b.local_peer_id.clone(), indicator);
+                let bytes = session_b
+                    .encrypt_envelope_for_peer(&a_id, &envelope)
+                    .unwrap();
+                let frame = IncomingFrame {
+                    peer: node_b.id(),
+                    payload: bytes,
+                };
+                session_a.handle_frame(frame).unwrap()
+            };
+            assert!(handled.message.is_none());
+            let got = handled.typing.expect("typing indicator");
+            assert_eq!(got.conversation_id, conv);
+            assert_eq!(got.peer_id, session_b.local_peer_id);
+            assert_eq!(got.typing, typing);
+        }
+        assert_eq!(session_a.history(conv).unwrap().len(), history_before);
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
         drop(session_a);
