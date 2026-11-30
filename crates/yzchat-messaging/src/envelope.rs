@@ -30,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
+use yzchat_crypto::aead::{decrypt, encrypt};
 
 use crate::types::{Message, Receipt, TypingIndicator};
 use crate::{MessagingError, Result};
@@ -190,18 +190,6 @@ pub fn decrypt_envelope(session_key: &[u8; 32], ciphertext: &[u8]) -> Result<Env
         ));
     }
     Ok(envelope)
-}
-
-/// Derive a per-conversation session key from a shared secret.
-/// v1: `HKDF(shared_secret`, info = conversation id). The Double Ratchet
-/// in `yzchat-crypto` replaces this once session management lands in
-/// `session.rs` — the ratchet path there is now the primary one and
-/// this helper remains for tests and migration.
-#[must_use]
-pub fn session_key_for(shared_secret: &[u8; 32], conversation_id: Uuid) -> [u8; 32] {
-    let mut info = b"yzchat envelope session v1".to_vec();
-    info.extend_from_slice(conversation_id.as_bytes());
-    derive_key(shared_secret, b"", &info)
 }
 
 #[cfg(test)]
