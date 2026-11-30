@@ -81,7 +81,7 @@ pub use capture::{
 };
 #[cfg(not(target_os = "android"))]
 pub use capture::{NokhwaCamera, XcapScreen};
-pub use pipeline::{MediaPipeline, PipelineConfig, ScreenCaptureFactory};
+pub use pipeline::{MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory};
 pub use video::{
     yuv420_to_rgba, TestPatternSource, VideoConfig, VideoFrame, VideoQuality, YuvPlane,
 };
