@@ -748,6 +748,20 @@ mod tests {
     }
 
     #[test]
+    fn opus_encode_rejects_nonstandard_frame_size() {
+        // 957 samples per channel is not a valid Opus frame
+        // (only 120/240/480/960/1920/2880 are): this is the size
+        // a 22 050 Hz mic resamples 20 ms to, so the pipeline
+        // normalises frames to 20 ms before encoding (see
+        // `crate::pipeline::opus_frame_20ms`). A 960-sample
+        // frame encodes; a 957-sample one must fail loudly
+        // here, never silently in a call.
+        let mut audio = OpusAudio::new().unwrap();
+        assert!(audio.encode_pcm(&vec![0i16; 957 * 2]).is_err());
+        assert!(audio.encode_pcm(&vec![0i16; 960 * 2]).is_ok());
+    }
+
+    #[test]
     fn list_audio_devices_never_fails() {
         // May be empty on a headless machine; it must not panic.
         let inputs = list_input_devices();
