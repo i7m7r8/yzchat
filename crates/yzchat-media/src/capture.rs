@@ -46,6 +46,170 @@ pub enum CaptureError {
     Device(String),
 }
 
+/// Startup state of one native Camera2 capture session, shared
+/// between the Android backend (`android_camera.rs`, which feeds
+/// it from the C callbacks) and host tests.
+///
+/// This exists because the NDK session callbacks do **not**
+/// include a "session configured, ready to accept requests"
+/// signal, and mistaking one of them for it breaks startup
+/// outright — that is exactly what happened to the QR scanner:
+/// `AndroidCamera::start` waited up to 2 s for `onReady` before
+/// submitting any request, and the session "never became ready".
+///
+/// The NDK reference
+/// (`ACameraCaptureSession_stateCallbacks`) defines the three
+/// callbacks as:
+///
+/// - `onActive` — "called when the session starts actively
+///   processing capture requests";
+/// - `onReady` — "called every time the session has no more
+///   capture requests to process", i.e. only after requests that
+///   were submitted have all finished, "and no repeating request
+///   or burst is set up";
+/// - `onClosed` — called when the session is closed.
+///
+/// So `onReady` can only fire *after* capture requests have been
+/// submitted and drained. Waiting for it before submitting the
+/// first (repeating) request waits for an event whose
+/// precondition is the very thing being waited on — on a device
+/// whose HAL never fires it spuriously at configuration time, it
+/// never fires at all. The correct contract, matching the NDK
+/// camera samples (which mark the session ready as soon as
+/// `ACameraDevice_createCaptureSession` returns and then call
+/// `ACameraCaptureSession_setRepeatingRequest` immediately), is:
+///
+/// - the session is submittable the moment
+///   `ACameraDevice_createCaptureSession` returns `ACAMERA_OK`
+///   with a non-null session — [`Self::can_submit_request`];
+/// - `onActive` / `onReady` are informational only (streaming /
+///   idle), and never gate startup;
+/// - the first frame arriving through the image reader is the
+///   real proof the camera is streaming; the scan/call loop
+///   already polls for it with its own timeout, so `start` must
+///   return as soon as the repeating request is accepted instead
+///   of blocking on a callback;
+/// - a device error or a session close is the only failure
+///   signal, reported by [`Self::failure_reason`].
+#[derive(Debug, Default)]
+pub struct CaptureSessionState {
+    /// `ACameraDevice_createCaptureSession` returned OK.
+    session_created: bool,
+    /// Whether the session is processing requests (`onActive`)
+    /// or drained and idle (`onReady`). One enum, not two
+    /// bools: the two callbacks are mutually exclusive states
+    /// of the same session.
+    activity: SessionActivity,
+    /// `onClosed` fired: the session is gone.
+    closed: bool,
+    /// Last device error (`onDisconnected` / `onError`), if any.
+    device_error: Option<String>,
+}
+
+/// Whether a capture session is processing requests, idle, or
+/// neither yet (before the first request, or after it closed).
+/// `onActive` and `onReady` are the two transitions of this one
+/// state, not independent flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SessionActivity {
+    /// No request has been processed yet, or the session closed.
+    #[default]
+    Dormant,
+    /// `onActive` fired: the session is processing requests.
+    Active,
+    /// `onReady` fired: the session drained all requests and is
+    /// idle. Informational only; a repeating request means this
+    /// stays false while streaming, which is normal.
+    Idle,
+}
+
+impl CaptureSessionState {
+    /// A fresh session: nothing created, no error.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that `ACameraDevice_createCaptureSession` returned
+    /// `ACAMERA_OK` with a non-null session. From this point the
+    /// session accepts a repeating request.
+    pub fn note_session_created(&mut self) {
+        self.session_created = true;
+    }
+
+    /// Record an `onActive` callback.
+    pub fn note_active(&mut self) {
+        self.activity = SessionActivity::Active;
+    }
+
+    /// Record an `onReady` callback (session drained, idle).
+    /// This never enables or disables submission; it only records
+    /// that the session is momentarily idle.
+    pub fn note_idle(&mut self) {
+        self.activity = SessionActivity::Idle;
+    }
+
+    /// Record an `onClosed` callback.
+    pub fn note_closed(&mut self) {
+        self.closed = true;
+        self.activity = SessionActivity::Dormant;
+    }
+
+    /// Record a device failure (`onDisconnected` / `onError`).
+    pub fn note_device_error(&mut self, error: String) {
+        self.device_error = Some(error);
+    }
+
+    /// Whether a capture request may be submitted right now: the
+    /// session was created, it has not been closed, and the device
+    /// has not errored. Deliberately independent of `onActive`
+    /// and `onReady` — neither callback is a precondition for the
+    /// first request.
+    #[must_use]
+    pub fn can_submit_request(&self) -> bool {
+        self.session_created && !self.closed && self.device_error.is_none()
+    }
+
+    /// Why this session can no longer produce frames, if it
+    /// cannot: the device error, or a session close. `None` while
+    /// the session is usable (or not yet created — creation
+    /// failure is reported by the caller, not here).
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<String> {
+        if let Some(error) = &self.device_error {
+            Some(error.clone())
+        } else if self.closed {
+            Some("capture session closed".to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Whether `onActive` has fired since the last reset.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.activity == SessionActivity::Active
+    }
+
+    /// Whether `onReady` has fired since the last reset.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.activity == SessionActivity::Idle
+    }
+
+    /// Whether `onClosed` has fired since the last reset.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Forget everything (teardown / retry): the next `start`
+    /// begins from a fresh session.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Camera capture.
 pub trait VideoCapture: Send {
     /// Start capturing at the requested size/fps.
@@ -646,6 +810,73 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<XcapScreen>();
         assert_send::<Box<dyn ScreenCapture>>();
+    }
+
+    #[test]
+    fn session_usable_immediately_after_creation_without_on_ready() {
+        // Regression test for the QR scanner's "capture session
+        // never became ready" failure: `onReady` only fires after
+        // submitted requests drain, so it must never gate the
+        // first request. The session is submittable the moment
+        // `createCaptureSession` returns OK — before `onActive`,
+        // before `onReady`, before any frame.
+        let mut state = CaptureSessionState::new();
+        assert!(!state.can_submit_request());
+        state.note_session_created();
+        assert!(state.can_submit_request());
+        assert_eq!(state.failure_reason(), None);
+        // `onActive` and `onReady` change the informational flags
+        // only; neither is needed for, nor revokes, submission.
+        state.note_active();
+        assert!(state.is_active());
+        assert!(state.can_submit_request());
+        state.note_idle();
+        assert!(state.is_idle());
+        assert!(!state.is_active());
+        assert!(state.can_submit_request());
+    }
+
+    #[test]
+    fn session_on_ready_alone_never_makes_it_submittable() {
+        // `onReady` without a created session is meaningless: a
+        // stray or spurious idle callback must not make `start`
+        // believe a session exists.
+        let mut state = CaptureSessionState::new();
+        state.note_idle();
+        assert!(!state.can_submit_request());
+        state.note_active();
+        assert!(!state.can_submit_request());
+    }
+
+    #[test]
+    fn session_close_and_device_error_revoke_submission() {
+        let mut state = CaptureSessionState::new();
+        state.note_session_created();
+        assert!(state.can_submit_request());
+        state.note_device_error("camera error 3".to_string());
+        assert!(!state.can_submit_request());
+        assert_eq!(state.failure_reason().as_deref(), Some("camera error 3"));
+        // A close is also a failure, reported once the device
+        // error is cleared by a reset + fresh creation.
+        state.reset();
+        assert!(!state.can_submit_request());
+        assert_eq!(state.failure_reason(), None);
+        state.note_session_created();
+        state.note_closed();
+        assert!(state.is_closed());
+        assert!(!state.can_submit_request());
+        assert_eq!(
+            state.failure_reason().as_deref(),
+            Some("capture session closed")
+        );
+        // Reset restores a fresh session so a retry starts clean.
+        state.reset();
+        assert!(!state.is_closed());
+        assert!(!state.is_active());
+        assert!(!state.is_idle());
+        assert_eq!(state.failure_reason(), None);
+        state.note_session_created();
+        assert!(state.can_submit_request());
     }
 
     #[test]
