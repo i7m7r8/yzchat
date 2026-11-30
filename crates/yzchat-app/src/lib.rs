@@ -41,11 +41,9 @@ use yzchat_crypto::{
 };
 #[cfg(test)]
 use yzchat_media::webrtc::create_peer_connection;
-#[cfg(test)]
-use yzchat_media::webrtc::DEFAULT_STUN_URL;
 use yzchat_media::webrtc::{
     add_audio_track, add_video_track, create_answer, create_offer,
-    create_peer_connection_configured, handle_answer, handle_ice_candidate,
+    create_peer_connection_configured, handle_answer, handle_ice_candidate, OPT_IN_STUN_URL,
 };
 #[cfg(target_os = "android")]
 use yzchat_media::ChannelScreenCapture;
@@ -60,8 +58,9 @@ use yzchat_messaging::{
     Receipt, TypingIndicator,
 };
 use yzchat_p2p::{
-    advertise_port, safety_number_for_invite, safety_number_from_public_identity, HandshakeFrame,
-    IncomingFrame, KnownPeerCache, MdnsDiscovery, Node, PeerInfo,
+    advertise_port, safety_number_for_invite, safety_number_from_public_identity, DhtStatus,
+    HandshakeFrame, IncomingFrame, KnownPeerCache, MdnsDiscovery, Node, PeerInfo,
+    DHT_BOOTSTRAP_NODES,
 };
 use yzchat_store::records::{
     ContactRecord, ConversationRecord, MediaRecord, MessageRecord, SettingsRecord,
@@ -109,6 +108,21 @@ slint::include_modules!();
 
 /// Maximum text message size: 64 KiB.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// How long a DHT lookup triggered from the app (add-by-ID,
+/// dial-by-ID, call-by-ID) may take before it reports "not found
+/// right now". Shorter than the p2p crate's 20 s default: the
+/// lookup runs while the user waits (a worker thread, never the
+/// UI thread), and a cold DHT bootstrap can still be retried on
+/// the next dial — the dial itself also resolves through iroh's
+/// address lookup, so a record that propagates later still
+/// connects.
+const DHT_APP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a failed DHT lookup suppresses retries for the same
+/// peer: the peer's record may simply not have propagated yet,
+/// and re-asking on every send would stall the caller each time.
+/// The dial itself is unaffected — it still resolves through
+/// iroh's address lookup while connecting.
+const DHT_LOOKUP_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 /// Maximum attached file size: 100 MiB.
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// File transfer chunk size: 64 KiB per frame.
@@ -685,7 +699,8 @@ pub fn set_store_passphrase(
 // ---------------------------------------------------------------------------
 
 /// Settings kept in `app-settings.json` in the data directory:
-/// notifications and the custom relay URL. The other settings live
+/// notifications, the custom relay URL, the opt-in STUN toggle,
+/// and the opt-in DHT discovery toggle. The other settings live
 /// in the store `SettingsRecord`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExtraSettings {
@@ -693,6 +708,25 @@ pub struct ExtraSettings {
     pub notifications: bool,
     /// Custom user-run relay URL (empty means none configured).
     pub relay_url: String,
+    /// Whether the user opted into the public Google STUN server
+    /// (`stun:stun.l.google.com:19302`) for calls. Off by default:
+    /// with it off, calls gather host candidates only and contact
+    /// no STUN server. `#[serde(default)]` so settings files
+    /// saved before this toggle existed still parse (as off).
+    #[serde(default)]
+    pub use_stun: bool,
+    /// Whether the user opted into mainline DHT discovery
+    /// (`NodeMode::WithDht`). Off by default: with it off, the
+    /// node binds local-only, publishes nothing anywhere, and
+    /// contacts none of the DHT bootstrap nodes. With it on, the
+    /// node publishes our direct IP addresses in a public signed
+    /// pkarr record so peers can find us by endpoint id, and
+    /// dialing by endpoint id resolves through the DHT — the
+    /// trade-off is stated on the Settings page. `#[serde(default)]`
+    /// so settings files saved before this toggle existed still
+    /// parse (as off).
+    #[serde(default)]
+    pub use_dht: bool,
 }
 
 impl Default for ExtraSettings {
@@ -700,6 +734,8 @@ impl Default for ExtraSettings {
         Self {
             notifications: true,
             relay_url: String::new(),
+            use_stun: false,
+            use_dht: false,
         }
     }
 }
@@ -1000,6 +1036,16 @@ enum NodeRequest {
         conversation_id: Uuid,
         typing: bool,
     },
+    /// Look a peer up by endpoint id through the node's DHT
+    /// discovery and report the resolved address, if any. The
+    /// node task answers `None` when DHT is off for this node,
+    /// when the DHT cannot be reached, or when the id has no
+    /// record — never a fake address. Used for dial-by-ID (see
+    /// [`AppState::lookup_peer_via_dht`]).
+    LookupPeer {
+        peer_id: iroh::EndpointId,
+        done: tokio::sync::oneshot::Sender<Option<iroh::EndpointAddr>>,
+    },
 }
 
 /// What one P2P send attempt established, from
@@ -1121,6 +1167,20 @@ pub struct AppState {
     /// Group being edited, if any (`None` while creating a new one).
     group_draft_id: Mutex<Option<Uuid>>,
     extra_settings: Mutex<ExtraSettings>,
+    /// Current DHT discovery status text (see [`DhtStatus`]),
+    /// for the Settings page: the full message (`"DHT discovery
+    /// is off — …"` when disabled, `"DHT discovery is working"`
+    /// / `"DHT discovery unavailable — <reason>"` when enabled).
+    /// Set at startup from the bound node and refreshed by the
+    /// node task whenever a lookup changes it.
+    dht_status: Mutex<String>,
+    /// Peers whose DHT lookup recently found nothing, with when
+    /// the lookup failed: a failed lookup is not retried until
+    /// the entry expires (see `DHT_LOOKUP_NEGATIVE_TTL`), so a
+    /// peer whose record has not propagated yet does not stall
+    /// every send. The dial itself is unaffected — it still
+    /// resolves through iroh's address lookup while connecting.
+    dht_lookup_negative: Mutex<HashMap<String, std::time::Instant>>,
     /// In-progress incoming file transfers: transfer id ->
     /// (reassembler, header if it has arrived yet). Chunks can
     /// arrive before the header (separate streams), so the header
@@ -1238,6 +1298,123 @@ impl AppState {
     /// Dialable address for a peer, if one was learned from an invite.
     fn peer_addr(&self, peer_id: &str) -> Option<iroh::EndpointAddr> {
         self.known_peers.lock().ok()?.get(peer_id).cloned()
+    }
+
+    /// Whether the user turned DHT discovery on (see
+    /// [`ExtraSettings::use_dht`]). Off by default.
+    fn dht_enabled(&self) -> bool {
+        self.extra_settings.lock().is_ok_and(|guard| guard.use_dht)
+    }
+
+    /// Current DHT status text for the Settings page (see the
+    /// `dht_status` field); empty only when the state was built
+    /// without a node.
+    fn dht_status_text(&self) -> String {
+        self.dht_status
+            .lock()
+            .map_or_else(|_| String::new(), |guard| guard.clone())
+    }
+
+    /// Refresh the stored DHT status from the node; returns the
+    /// new text when it changed, so the node task can push it to
+    /// the UI. The status moves `NotStarted` -> `Ready` /
+    /// `Unavailable` as lookups answer (or fail), so a single
+    /// startup snapshot would go stale.
+    fn refresh_dht_status(&self, node: &Node) -> Option<String> {
+        let current = node.dht_status().message();
+        let mut guard = self.dht_status.lock().ok()?;
+        if *guard == current {
+            return None;
+        }
+        guard.clone_from(&current);
+        Some(current)
+    }
+
+    /// Remember a peer's dialable address (from an invite, LAN
+    /// discovery, or a DHT lookup) and persist it, so the next
+    /// launch and the next send already know it. The persisted
+    /// `known-peers.json` is re-encoded from the whole map, as in
+    /// `add_contact`, so a v2 fingerprint is never dropped by
+    /// recording one peer.
+    fn remember_peer_addr(&self, peer_id: &str, addr: &iroh::EndpointAddr) {
+        let fingerprints = self
+            .expected_fingerprints
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if let Ok(mut peers) = self.known_peers.lock() {
+            if peers.get(peer_id) == Some(addr) {
+                return;
+            }
+            peers.insert(peer_id.to_string(), addr.clone());
+            let text: HashMap<String, String> = peers
+                .iter()
+                .map(|(id, addr)| {
+                    let fingerprint = fingerprints.get(id).map(String::as_str);
+                    (id.clone(), invite_text_for(addr, fingerprint))
+                })
+                .collect();
+            if let Err(e) = save_known_peers(&self.data_dir, &text) {
+                warn!("could not persist known peers: {e}");
+            }
+        }
+    }
+
+    /// Look a peer up by endpoint id through the node's DHT
+    /// discovery, and cache the address when one is found. This
+    /// is the dial-by-ID path: a peer with no known address (a
+    /// bare endpoint id, or a peer whose invite was lost) is
+    /// resolved here instead of failing outright — but only when
+    /// the user turned DHT discovery on. Returns `None` when DHT
+    /// is off (immediately, no wait), when the id is not a valid
+    /// endpoint id, when the lookup recently failed for this peer
+    /// (see `dht_lookup_negative`), when the node task is gone,
+    /// or when the DHT answers nothing for the id. Never a fake
+    /// address: `None` means "unknown", and the caller falls back
+    /// to the id-only address (which still resolves through
+    /// iroh's address lookup while dialing) or waits, as before.
+    fn lookup_peer_via_dht(&self, peer_id: &str) -> Option<iroh::EndpointAddr> {
+        if !self.dht_enabled() {
+            return None;
+        }
+        let peer: iroh::EndpointId = peer_id.parse().ok()?;
+        if let Ok(guard) = self.dht_lookup_negative.lock() {
+            if let Some(when) = guard.get(peer_id) {
+                if when.elapsed() < DHT_LOOKUP_NEGATIVE_TTL {
+                    return None;
+                }
+            }
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let found = self.runtime.block_on(async {
+            if self
+                .node_tx
+                .send(NodeRequest::LookupPeer {
+                    peer_id: peer,
+                    done: done_tx,
+                })
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            match tokio::time::timeout(DHT_APP_LOOKUP_TIMEOUT + Duration::from_secs(2), done_rx)
+                .await
+            {
+                Ok(Ok(addr)) => addr,
+                _ => None,
+            }
+        });
+        let Some(addr) = found else {
+            if let Ok(mut guard) = self.dht_lookup_negative.lock() {
+                guard.insert(peer_id.to_string(), std::time::Instant::now());
+            }
+            info!("DHT lookup found nothing for {peer_id}");
+            return None;
+        };
+        self.remember_peer_addr(peer_id, &addr);
+        info!("DHT lookup found {peer_id}");
+        Some(addr)
     }
 
     /// Send one frame over P2P from a synchronous context (the
@@ -1753,10 +1930,29 @@ pub fn establish_peer_session(state: &AppState, peer_endpoint_id: &str) -> anyho
     if state.handshake_inflight(peer_endpoint_id) {
         return Ok(());
     }
-    let Some(addr) = state.peer_addr(peer_endpoint_id) else {
-        // No dialable address yet: nothing to send to. The
-        // handshake starts once an invite or LAN discovery provides one.
-        return Ok(());
+    let addr = match state.peer_addr(peer_endpoint_id) {
+        // A known direct address: dial it, as today.
+        Some(addr) if addr.ip_addrs().next().is_some() => addr,
+        // No address at all, or an id-only address (a bare
+        // endpoint id from a v1 invite, or a peer added by ID):
+        // try the DHT lookup. When DHT is off this returns
+        // `None` immediately and behaviour is exactly as before;
+        // when it is on and the peer published, the resolved
+        // address is cached and used. When the lookup finds
+        // nothing, fall back to the id-only address if we have
+        // one — dialing it still resolves through iroh's address
+        // lookup (the DHT) while connecting, so a record that
+        // propagates later still connects — and with no address
+        // at all there is nothing to dial yet, so the handshake
+        // waits as before.
+        Some(addr) => match state.lookup_peer_via_dht(peer_endpoint_id) {
+            Some(found) => found,
+            None => addr,
+        },
+        None => match state.lookup_peer_via_dht(peer_endpoint_id) {
+            Some(found) => found,
+            None => return Ok(()),
+        },
     };
     // The responder needs our public keys before it can accept the
     // Initiate frame, so our identity goes first — every time; it
@@ -3120,14 +3316,16 @@ pub fn validate_relay_url(url: &str) -> anyhow::Result<()> {
 
 /// Warning to show under the relay field on the settings screen:
 /// a custom URL that will be silently ignored because the relay is
-/// off, or a URL that failed at startup and fell back to n0.
+/// off, or a URL that failed at startup — in which case the node
+/// runs without a relay (local-only), never silently on another
+/// relay. See [`bind_node`].
 ///
 /// Returns `None` when there is nothing to warn about.
 #[must_use]
-pub fn relay_warning_for(url: &str, use_relay: bool, startup_fell_back: bool) -> Option<String> {
-    if startup_fell_back {
+pub fn relay_warning_for(url: &str, use_relay: bool, custom_relay_failed: bool) -> Option<String> {
+    if custom_relay_failed {
         return Some(
-            "The custom relay failed at startup — using the opt-in n0 relay instead.              Check the URL and restart to retry it."
+            "The custom relay failed at startup — running without a relay.              Check the URL and restart to retry it."
                 .to_string(),
         );
     }
@@ -4475,32 +4673,150 @@ fn init_logging() {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
-/// Bind the P2P node. When the relay is enabled and a custom relay
-/// URL is set, the node binds through that relay (same endpoint id
-/// as local mode, because the node secret is derived from the store
-/// key); with the relay enabled and no custom URL it uses the opt-in
-/// n0 relay; otherwise it binds local-only with no relay at all.
+/// Short DHT status for the status line (`"DHT: working"`,
+/// `"DHT: starting"`, `"DHT unavailable — <reason>"`). The full
+/// message lives in `AppState::dht_status` for the Settings page.
+fn dht_status_short(status: &DhtStatus) -> String {
+    match status {
+        DhtStatus::Disabled => "DHT: off".to_string(),
+        DhtStatus::NotStarted => "DHT: starting".to_string(),
+        DhtStatus::Ready => "DHT: working".to_string(),
+        DhtStatus::Unavailable { reason } => format!("DHT unavailable — {reason}"),
+    }
+}
+
+/// Inventory of the network endpoints each connectivity mode may
+/// contact, as `(mode, endpoints)` pairs. This is the no-server
+/// proof in code form (see `default_path_contacts_no_server`):
+///
+/// - `default`: nothing. Local mode, relay off, STUN off, DHT
+///   off, no TURN — only loopback / LAN addresses and direct peer
+///   addresses the user supplied (invite / QR / LAN). No
+///   third-party server of any kind.
+/// - `opt-in n0 relay`: iroh's public n0 relay, only when the
+///   user turned the relay on and set no custom URL.
+/// - `opt-in custom relay`: exactly the user's relay URL, only
+///   when one is configured (omitted otherwise).
+/// - `opt-in STUN`: exactly `OPT_IN_STUN_URL`
+///   (`stun:stun.l.google.com:19302`), only when the user turned
+///   STUN on. It never sees call content or media.
+/// - `opt-in DHT`: the four public mainline DHT bootstrap nodes
+///   ([`DHT_BOOTSTRAP_NODES`]), only when the user turned DHT
+///   discovery on — plus, at runtime, the DHT peers the lookup
+///   actually talks to and the direct addresses a looked-up peer
+///   published. The bootstrap nodes only introduce us to the peer
+///   network; they hold no yzchat data, no accounts, no messages.
+/// - `user-configured TURN`: exactly the user's TURN URL, only
+///   when one is configured (omitted otherwise).
+///
+/// The lists are built from the same constants the wiring uses,
+/// so adding a new default server fails this inventory's test
+/// instead of shipping silently.
+#[must_use]
+pub fn network_endpoint_inventory(
+    custom_relay_url: &str,
+    turn_url: &str,
+) -> Vec<(&'static str, Vec<String>)> {
+    let mut inventory: Vec<(&'static str, Vec<String>)> = vec![
+        ("default", Vec::new()),
+        ("opt-in n0 relay", vec!["iroh public n0 relay".to_string()]),
+        ("opt-in STUN", vec![OPT_IN_STUN_URL.to_string()]),
+        (
+            "opt-in DHT",
+            DHT_BOOTSTRAP_NODES
+                .iter()
+                .map(ToString::to_string)
+                .chain([
+                    "DHT peers discovered through the DHT at runtime".to_string(),
+                    "direct addresses published by looked-up peers".to_string(),
+                ])
+                .collect(),
+        ),
+    ];
+    if !custom_relay_url.trim().is_empty() {
+        inventory.push((
+            "opt-in custom relay",
+            vec![custom_relay_url.trim().to_string()],
+        ));
+    }
+    if !turn_url.trim().is_empty() {
+        inventory.push(("user-configured TURN", vec![turn_url.trim().to_string()]));
+    }
+    inventory
+}
+
+/// Bind the P2P node. When DHT discovery is enabled
+/// (`use_dht`), the node binds with DHT (`bind_with_dht_and_key`,
+/// same node secret as local mode, so the endpoint id is
+/// unchanged) and no relay: DHT mode is direct + LAN only, so the
+/// relay settings are ignored for this launch and the status says
+/// so when the relay was on. A DHT node that fails to start does
+/// NOT fail the bind — the node still binds local-only and
+/// `dht_status` reports the failure (see `Node::bind_with_dht`),
+/// so the status line carries the reason instead of pretending
+/// discovery works. When DHT is off, behaviour is exactly as
+/// before: with the relay enabled and a custom relay URL set, the
+/// node binds through that relay (same endpoint id as local mode,
+/// because the node secret is derived from the store key); with
+/// the relay enabled and no custom URL it uses the opt-in n0
+/// relay; otherwise it binds local-only with no relay at all.
+///
+/// A custom relay that fails does NOT fall back to the n0 relay:
+/// the node binds local-only instead (same endpoint id, no relay)
+/// and the returned status says so plainly —
+/// "Custom relay failed — running without a relay; check the URL" —
+/// so the user is never silently moved onto a server they did not
+/// choose. The n0 relay is used only when the user turned the
+/// relay on and set no custom URL.
 fn bind_node(
     runtime: &tokio::runtime::Runtime,
     settings: &SettingsRecord,
     relay_url: &str,
+    use_dht: bool,
     store_key: &[u8; 32],
 ) -> (Option<Node>, String) {
     let node_secret = derive_key(store_key, b"yzchat node", b"yzchat node secret v1");
     let secret = iroh::SecretKey::from_bytes(&node_secret);
-    if settings.use_n0_relay && !relay_url.trim().is_empty() {
+    if use_dht {
+        match runtime.block_on(async { Node::bind_with_dht_and_key(secret).await }) {
+            Ok(node) => {
+                // Read the DHT status before moving the node into
+                // the result: a failed DHT start still binds
+                // (local-only) and the status line must say so.
+                let dht_note = dht_status_short(&node.dht_status());
+                let relay_note = if settings.use_n0_relay {
+                    " (relay off while DHT discovery is on)"
+                } else {
+                    ""
+                };
+                (
+                    Some(node),
+                    format!("Online — direct P2P, no server · {dht_note}{relay_note}"),
+                )
+            }
+            Err(e) => {
+                warn!("P2P node failed to bind ({e}); running offline");
+                (
+                    None,
+                    "Offline — P2P bind failed, messages will queue".to_string(),
+                )
+            }
+        }
+    } else if settings.use_n0_relay && !relay_url.trim().is_empty() {
         let relay_url = relay_url.trim().to_string();
-        match runtime.block_on(async { Node::bind_with_relay_and_key(&relay_url, secret).await }) {
+        match runtime
+            .block_on(async { Node::bind_with_relay_and_key(&relay_url, secret.clone()).await })
+        {
             Ok(node) => (
                 Some(node),
                 format!("Online — direct P2P via custom relay {relay_url}"),
             ),
             Err(e) => {
-                warn!("custom relay {relay_url} failed ({e}); falling back to the opt-in n0 relay");
-                match runtime.block_on(async { Node::bind_with_n0().await }) {
+                warn!("custom relay {relay_url} failed ({e}); binding local-only, no relay");
+                match runtime.block_on(async { Node::bind_local_with_key(secret).await }) {
                     Ok(node) => (
                         Some(node),
-                        "Online — direct P2P via opt-in relay (custom relay failed)".to_string(),
+                        "Custom relay failed — running without a relay; check the URL".to_string(),
                     ),
                     Err(e) => {
                         warn!("P2P node failed to bind ({e}); running offline");
@@ -4603,7 +4919,13 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let (node, status_text) = bind_node(&runtime, &settings, &extra.relay_url, &store_key);
+    let (node, status_text) = bind_node(
+        &runtime,
+        &settings,
+        &extra.relay_url,
+        extra.use_dht,
+        &store_key,
+    );
     // Our own invite is v2: it carries our identity fingerprint,
     // so a peer adding us gets a real safety number right away.
     let invite_text = node.as_ref().map_or_else(String::new, |node| {
@@ -4620,6 +4942,12 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
     // identity once, before any session is established.
     session.set_local_identity(&identity.identity()?)?;
     let (node_tx, node_rx) = tokio::sync::mpsc::channel(64);
+    // DHT status for the Settings page: the bound node's own
+    // status, or Disabled when no node bound (offline).
+    let dht_status = node.as_ref().map_or_else(
+        || DhtStatus::Disabled.message(),
+        |node| node.dht_status().message(),
+    );
     let state = Arc::new(AppState {
         store,
         session,
@@ -4652,6 +4980,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         group_draft_members: Mutex::new(Vec::new()),
         group_draft_id: Mutex::new(None),
         extra_settings: Mutex::new(extra),
+        dht_status: Mutex::new(dht_status),
+        dht_lookup_negative: Mutex::new(HashMap::new()),
         reassemblers: Mutex::new(HashMap::new()),
         voice_recording: Mutex::new(None),
         qr_scan: Mutex::new(None),
@@ -4712,15 +5042,25 @@ fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
     });
 }
 
-/// ICE configuration from the encrypted settings: the default
-/// public STUN server for discovery, plus the user's TURN relay
-/// when one is configured. STUN is discovery-only (it tells a peer
-/// our public address); no media is relayed through it. TURN
-/// credentials live in the encrypted store, never in the
-/// plaintext `app-settings.json`.
+/// ICE configuration from the settings: no STUN by default —
+/// STUN is added only when the user explicitly opted in
+/// (`ExtraSettings::use_stun`, off by default), plus the user's
+/// TURN relay when one is configured. STUN is discovery-only
+/// (it tells a peer our public address); no media is relayed
+/// through it. TURN credentials live in the encrypted store,
+/// never in the plaintext `app-settings.json`.
 fn ice_config_from_settings(state: &AppState) -> IceConfig {
     let Ok(settings) = state.store.settings() else {
         return IceConfig::default();
+    };
+    let use_stun = state
+        .extra_settings
+        .lock()
+        .is_ok_and(|guard| guard.use_stun);
+    let stun_urls = if use_stun {
+        vec![OPT_IN_STUN_URL.to_string()]
+    } else {
+        Vec::new()
     };
     let turn = if settings.turn_url.trim().is_empty() {
         TurnConfig::default()
@@ -4732,9 +5072,9 @@ fn ice_config_from_settings(state: &AppState) -> IceConfig {
         }
     };
     IceConfig {
+        stun_urls,
         turn,
         relay_only: settings.turn_relay_only,
-        ..IceConfig::default()
     }
 }
 
@@ -4794,7 +5134,7 @@ fn screen_capture_factory(video: &VideoConfig) -> Option<yzchat_media::ScreenCap
 }
 
 /// Create the peer connection and media pipeline for one call:
-/// configured ICE (STUN + optional user TURN), a remote-track sink,
+/// configured ICE (no STUN by default, optional user TURN), a remote-track sink,
 /// the shared connected flag, audio (+video) tracks, and the
 /// pipeline (mic -> Opus -> audio track, remote audio -> speaker,
 /// camera/screen -> local preview). The pipeline is stored in app
@@ -5802,6 +6142,25 @@ async fn node_task(
                         warn!("typing indicator could not be sent: {e}");
                     }
                 }
+                NodeRequest::LookupPeer { peer_id, done } => {
+                    // A DHT lookup can take seconds on a cold
+                    // start; it runs here, in the node task, so
+                    // the caller only waits on the oneshot. Other
+                    // sends queue behind it — this is a rare,
+                    // user-initiated lookup (add / dial / call by
+                    // ID), not a per-message path. The answer is
+                    // `None` when DHT is off for this node, when
+                    // the DHT cannot be reached, or when the id
+                    // has no record — never a fake address.
+                    let found = node
+                        .find_peer_with_timeout(peer_id, DHT_APP_LOOKUP_TIMEOUT)
+                        .await
+                        .into_endpoint_addr();
+                    if found.is_some() {
+                        info!("DHT lookup found {peer_id}");
+                    }
+                    let _ = done.send(found);
+                }
             }
         }
         // Poll the call and mDNS state (cheap checks, throttled
@@ -5810,6 +6169,17 @@ async fn node_task(
         // changed -> re-register mDNS, queued messages -> flush.
         // Any change refreshes the UI.
         let (call_changed, messages_changed) = poll_call_and_mdns(&state, &node).await;
+        // DHT status can change after a lookup (starting ->
+        // working / unavailable): push the new text to Settings
+        // when it does, so the page never shows a stale status.
+        if let Some(dht_text) = state.refresh_dht_status(&node) {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_dht_status(SharedString::from(dht_text));
+                }
+            });
+        }
         if call_changed || messages_changed {
             let weak = weak.clone();
             let state_clone = state.clone();
@@ -7603,6 +7973,21 @@ fn call_permissions_granted_for_kind(kind: MediaKind) -> bool {
     })
 }
 
+/// Resolve the address to send a call offer to: the known
+/// address, or a DHT lookup when the peer has none (dial-by-ID).
+/// When DHT is off the lookup returns immediately with `None`
+/// and the call fails as before; when it is on and the peer
+/// published, the resolved address is cached and the call
+/// proceeds. A known id-only address needs no lookup here:
+/// dialing it resolves through iroh's address lookup while
+/// connecting.
+fn call_peer_addr(state: &Arc<AppState>, peer_id: &str) -> Option<iroh::EndpointAddr> {
+    match state.peer_addr(peer_id) {
+        Some(addr) => Some(addr),
+        None => state.lookup_peer_via_dht(peer_id),
+    }
+}
+
 /// Start a call with a peer of the given kind. Returns an error
 /// with a human reason and next step when the call could not start
 /// (no address for the peer, no call permissions on Android, or
@@ -7622,7 +8007,7 @@ fn start_call_with_kind(
     if peer_id != peer_name {
         info!("calling {peer_name} (first member) at {peer_id}");
     }
-    let peer_addr = state.peer_addr(&peer_id);
+    let peer_addr = call_peer_addr(state, &peer_id);
     let mut call = CallSession::outgoing(peer_id, kind);
     // Fail fast when there is no address to send the offer to:
     // otherwise the UI would sit on "Ringing" until the timeout
@@ -7633,10 +8018,13 @@ fn start_call_with_kind(
         if let Ok(mut guard) = state.call.lock() {
             *guard = Some(call);
         }
-        return Err(
+        return Err(if state.dht_enabled() {
+            "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
+                .to_string()
+        } else {
             "No address for this peer yet — ask them to come online or re-add them with a fresh invite."
-                .to_string(),
-        );
+                .to_string()
+        });
     }
     // Calls need the microphone on Android, and the camera too
     // for video; refuse early with a clear error instead of
@@ -7833,7 +8221,9 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
               turn_url,
               turn_username,
               turn_credential,
-              turn_relay_only| {
+              turn_relay_only,
+              use_stun,
+              use_dht| {
             let result = save_settings(
                 &state_clone,
                 &SettingsForm {
@@ -7848,6 +8238,8 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     turn_username: turn_username.as_str(),
                     turn_credential: turn_credential.as_str(),
                     turn_relay_only,
+                    use_stun,
+                    use_dht,
                 },
             );
             match result {
@@ -7856,7 +8248,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     if let Some(app) = weak.upgrade() {
                         set_success_status(
                             &app,
-                            "Settings saved. Relay changes apply after a restart.",
+                            "Settings saved. Relay and DHT changes apply after a restart.",
                         );
                         let warning = relay_warning_for(relay_url.as_str(), use_relay, false);
                         app.set_relay_warning(SharedString::from(warning.unwrap_or_default()));
@@ -8219,7 +8611,7 @@ fn safety_number_for_peer(state: &AppState, peer: &str) -> Option<String> {
 
 /// Form values from the settings screen.
 #[allow(clippy::struct_excessive_bools)]
-// The four booleans are independent user settings, not a state
+// The six booleans are independent user settings, not a state
 // machine; an enum per toggle would be noise.
 pub struct SettingsForm<'a> {
     /// Display name for this identity.
@@ -8244,6 +8636,13 @@ pub struct SettingsForm<'a> {
     pub turn_credential: &'a str,
     /// Whether calls must relay through TURN only (no direct/STUN).
     pub turn_relay_only: bool,
+    /// Whether the user opted into the public Google STUN server
+    /// for calls (off by default; see `ExtraSettings::use_stun`).
+    pub use_stun: bool,
+    /// Whether the user opted into mainline DHT discovery (off
+    /// by default; see `ExtraSettings::use_dht`). Takes effect
+    /// on the next launch, like the relay.
+    pub use_dht: bool,
 }
 
 /// Persist settings from the settings screen.
@@ -8280,6 +8679,8 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
     let extra = ExtraSettings {
         notifications: form.notifications,
         relay_url: form.relay_url.to_string(),
+        use_stun: form.use_stun,
+        use_dht: form.use_dht,
     };
     save_extra_settings(&state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -8356,15 +8757,22 @@ fn init_app(app: &AppWindow, startup: Startup) {
         .ok()
         .map_or(ExtraSettings::default(), |guard| guard.clone());
     app.set_notifications(extra.notifications);
+    app.set_use_stun(extra.use_stun);
+    app.set_use_dht(extra.use_dht);
+    app.set_dht_status(SharedString::from(state.dht_status_text()));
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
     app.set_turn_username(SharedString::from(startup.settings.turn_username.clone()));
     app.set_turn_credential(SharedString::from(startup.settings.turn_credential.clone()));
     app.set_turn_relay_only(startup.settings.turn_relay_only);
-    let fell_back = startup.status_text.contains("custom relay failed");
+    let custom_relay_failed = startup.status_text.contains("Custom relay failed");
     app.set_relay_warning(SharedString::from(
-        relay_warning_for(&extra.relay_url, startup.settings.use_n0_relay, fell_back)
-            .unwrap_or_default(),
+        relay_warning_for(
+            &extra.relay_url,
+            startup.settings.use_n0_relay,
+            custom_relay_failed,
+        )
+        .unwrap_or_default(),
     ));
     app.set_sticker_names(ModelRc::new(VecModel::from(asset_items("stickers", "png"))));
     app.set_gif_names(ModelRc::new(VecModel::from(asset_items("gifs", "gif"))));
@@ -8399,16 +8807,21 @@ fn init_app(app: &AppWindow, startup: Startup) {
             .ok()
             .map(|guard| guard.keys().cloned().collect())
             .unwrap_or_default();
-        for peer_id in known {
-            if let Err(e) = establish_peer_session(&state, &peer_id) {
-                warn!("could not establish session for {peer_id}: {e}");
-            }
-        }
+        // Spawn the node task BEFORE establishing sessions: a
+        // session for a peer with no known address asks the node
+        // task for a DHT lookup (dial-by-ID), and the task must
+        // already be running to answer it — otherwise the lookup
+        // would wait out its whole timeout with nobody listening.
         let state_clone = state.clone();
         let weak = app.as_weak();
         state
             .runtime
             .spawn(node_task(state_clone, node, startup.node_rx, weak, mdns_rx));
+        for peer_id in known {
+            if let Err(e) = establish_peer_session(&state, &peer_id) {
+                warn!("could not establish session for {peer_id}: {e}");
+            }
+        }
     }
     // Repaint the LAN list AFTER mDNS has started, so the first
     // paint reflects the real state. (Previously this ran before
@@ -8630,6 +9043,8 @@ mod tests {
         let settings = ExtraSettings {
             notifications: false,
             relay_url: "https://relay.example.invalid".to_string(),
+            use_stun: true,
+            use_dht: true,
         };
         save_extra_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_extra_settings(dir.path()).unwrap(), settings);
@@ -8637,6 +9052,201 @@ mod tests {
             load_extra_settings(temp_dir().path()).unwrap(),
             ExtraSettings::default()
         );
+        // Settings saved before the STUN toggle existed have no
+        // `use_stun` field; they must still parse — as STUN off.
+        let old = serde_json::json!({
+            "notifications": true,
+            "relay_url": "",
+        });
+        let parsed: ExtraSettings = serde_json::from_value(old).unwrap();
+        assert!(!parsed.use_stun);
+        assert_eq!(parsed, ExtraSettings::default());
+        // Settings saved before the DHT toggle existed have no
+        // `use_dht` field either; they must still parse — as DHT
+        // off, so an upgrade can never silently enable DHT.
+        let old = serde_json::json!({
+            "notifications": true,
+            "relay_url": "",
+            "use_stun": false,
+        });
+        let parsed: ExtraSettings = serde_json::from_value(old).unwrap();
+        assert!(!parsed.use_dht);
+        assert_eq!(parsed, ExtraSettings::default());
+    }
+
+    /// No-server proof: the default path (Local mode, relay off,
+    /// STUN off, DHT off, no TURN) contacts no third-party server.
+    /// This test enumerates every network endpoint the default
+    /// path can touch — from the actual default configs, not a
+    /// hardcoded list — and asserts the list is empty, plus pins
+    /// the opt-in inventories from the same constants the wiring
+    /// uses. It must fail if anyone re-adds a default server:
+    /// a default STUN URL breaks the `IceConfig::default`
+    /// assertion, a default-on DHT breaks the `ExtraSettings`
+    /// assertion, a default relay breaks the `SettingsRecord`
+    /// assertion, and a default DHT/relay bind breaks the
+    /// `bind_node_defaults_bind_local_and_dht_reports_status`
+    /// assertions.
+    #[test]
+    fn default_path_contacts_no_server() {
+        // 1. The default configs carry no server at all.
+        let ice = IceConfig::default();
+        assert!(
+            ice.stun_urls.is_empty(),
+            "default ICE config must not name a STUN server, got {:?}",
+            ice.stun_urls
+        );
+        assert!(
+            !ice.turn.is_configured(),
+            "default ICE config must not name a TURN server"
+        );
+        let extra = ExtraSettings::default();
+        assert!(!extra.use_stun, "STUN must be off by default");
+        assert!(!extra.use_dht, "DHT discovery must be off by default");
+        assert!(
+            extra.relay_url.is_empty(),
+            "no relay URL by default, got {:?}",
+            extra.relay_url
+        );
+        let settings = SettingsRecord::default();
+        assert!(
+            !settings.use_n0_relay,
+            "the n0 relay must be off by default"
+        );
+        assert!(
+            settings.turn_url.is_empty(),
+            "no TURN URL by default, got {:?}",
+            settings.turn_url
+        );
+        // 2. The ICE config the app actually builds from default
+        // settings adds nothing either.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        assert!(!state.store.settings().unwrap().use_n0_relay);
+        let ice = ice_config_from_settings(&state);
+        assert_eq!(ice.stun_urls, Vec::<String>::new());
+        assert!(!ice.turn.is_configured());
+        // 3. The endpoint inventory of the default path is empty,
+        // and each opt-in mode lists exactly its named endpoints.
+        let inventory = network_endpoint_inventory("", "");
+        let row = |mode: &str| {
+            inventory
+                .iter()
+                .find(|(name, _)| *name == mode)
+                .unwrap_or_else(|| panic!("inventory is missing the {mode} row"))
+                .1
+                .clone()
+        };
+        assert!(
+            row("default").is_empty(),
+            "the default path must contact no endpoints, got {:?}",
+            row("default")
+        );
+        assert_eq!(row("opt-in STUN"), vec![OPT_IN_STUN_URL.to_string()]);
+        let dht_row = row("opt-in DHT");
+        assert_eq!(
+            dht_row[..4],
+            DHT_BOOTSTRAP_NODES.map(ToString::to_string),
+            "the DHT inventory must name exactly the four bootstrap nodes first"
+        );
+        assert_eq!(
+            dht_row.len(),
+            6,
+            "the DHT inventory is the four bootstrap nodes plus the two runtime entries, got {dht_row:?}"
+        );
+        assert!(
+            !inventory
+                .iter()
+                .any(|(name, _)| *name == "opt-in custom relay"),
+            "no custom relay row when no relay URL is configured"
+        );
+        assert!(
+            !inventory
+                .iter()
+                .any(|(name, _)| *name == "user-configured TURN"),
+            "no TURN row when no TURN URL is configured"
+        );
+        let inventory =
+            network_endpoint_inventory("https://relay.example.com", "turn:turn.example.com:3478");
+        let row = |mode: &str| {
+            inventory
+                .iter()
+                .find(|(name, _)| *name == mode)
+                .unwrap_or_else(|| panic!("inventory is missing the {mode} row"))
+                .1
+                .clone()
+        };
+        assert_eq!(
+            row("opt-in custom relay"),
+            vec!["https://relay.example.com".to_string()]
+        );
+        assert_eq!(
+            row("user-configured TURN"),
+            vec!["turn:turn.example.com:3478".to_string()]
+        );
+        // 4. With DHT off, dial-by-ID returns immediately with
+        // nothing — no node request, no wait, no fake address.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        assert!(!state.dht_enabled());
+        let unknown = iroh::SecretKey::generate().public().to_string();
+        assert!(state.lookup_peer_via_dht(&unknown).is_none());
+        assert!(state.lookup_peer_via_dht("not an endpoint id").is_none());
+    }
+
+    /// Companion to `default_path_contacts_no_server`: binding
+    /// with default settings binds Local (no DHT handle, no relay
+    /// in the address, status says "no server"), and binding with
+    /// DHT on binds `WithDht` and reports the DHT status honestly
+    /// in the status line — a DHT node that cannot start still
+    /// binds (local-only) and reports Unavailable with the reason
+    /// instead of pretending discovery works. (Local mode is
+    /// `presets::Minimal` — no relay, no DNS/Pkarr lookup, no n0
+    /// servers; see `Node::bind` — and these assertions pin the
+    /// observable consequences.)
+    #[test]
+    fn bind_node_defaults_bind_local_and_dht_reports_status() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (node, status) = bind_node(&runtime, &SettingsRecord::default(), "", false, &[9u8; 32]);
+        let node = node.expect("default bind must succeed");
+        assert_eq!(node.mode(), &yzchat_p2p::NodeMode::Local);
+        assert_eq!(node.dht_status(), DhtStatus::Disabled);
+        assert!(node.dht_discovery().is_none());
+        assert_eq!(
+            node.addr().relay_urls().count(),
+            0,
+            "a Local-mode node must carry no relay URL"
+        );
+        assert!(
+            status.contains("no server"),
+            "default status must say no server, got {status:?}"
+        );
+        runtime.block_on(async {
+            node.shutdown().await.unwrap();
+        });
+        let (node, status) = bind_node(&runtime, &SettingsRecord::default(), "", true, &[9u8; 32]);
+        let node = node.expect("DHT bind must succeed");
+        assert_eq!(node.mode(), &yzchat_p2p::NodeMode::WithDht);
+        assert!(
+            status.contains("DHT"),
+            "DHT status line must mention DHT, got {status:?}"
+        );
+        match node.dht_status() {
+            DhtStatus::Ready | DhtStatus::NotStarted => {}
+            DhtStatus::Unavailable { .. } => {
+                assert!(
+                    status.to_lowercase().contains("unavailable"),
+                    "a failed DHT start must be reported, got {status:?}"
+                );
+            }
+            DhtStatus::Disabled => panic!("a WithDht node must not report DHT Disabled"),
+        }
+        runtime.block_on(async {
+            node.shutdown().await.unwrap();
+        });
     }
 
     #[test]
@@ -9269,6 +9879,8 @@ mod tests {
             group_draft_members: Mutex::new(Vec::new()),
             group_draft_id: Mutex::new(None),
             extra_settings: Mutex::new(ExtraSettings::default()),
+            dht_status: Mutex::new(DhtStatus::Disabled.message()),
+            dht_lookup_negative: Mutex::new(HashMap::new()),
             reassemblers: Mutex::new(HashMap::new()),
             voice_recording: Mutex::new(None),
             qr_scan: Mutex::new(None),
@@ -9531,9 +10143,13 @@ mod tests {
             .contains("ignored"));
         assert!(relay_warning_for("https://relay.example.com", true, false).is_none());
         assert!(relay_warning_for("", false, false).is_none());
-        assert!(relay_warning_for("", true, true)
-            .unwrap()
-            .contains("failed at startup"));
+        // A custom relay that failed at startup runs WITHOUT a
+        // relay — the warning must say so, and must never promise
+        // (or imply) a silent move onto the n0 relay.
+        let warning = relay_warning_for("", true, true).unwrap();
+        assert!(warning.contains("failed at startup"));
+        assert!(warning.contains("running without a relay"));
+        assert!(!warning.contains("n0"));
         // Saving settings with a bad URL is rejected, not fallen back.
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -9549,6 +10165,8 @@ mod tests {
             turn_username: "ada",
             turn_credential: "secret",
             turn_relay_only: false,
+            use_stun: false,
+            use_dht: false,
         };
         assert!(save_settings(&state, &form).is_err());
         // A bad TURN URL is rejected too, even with a good relay URL.
@@ -9564,8 +10182,50 @@ mod tests {
             turn_username: "ada",
             turn_credential: "secret",
             turn_relay_only: false,
+            use_stun: false,
+            use_dht: false,
         };
         assert!(save_settings(&state, &form).is_err());
+    }
+
+    #[test]
+    fn bind_node_custom_relay_failure_binds_local_without_relay() {
+        // A custom relay that cannot even be built (bad scheme, so
+        // the relay map rejects it) must NOT fall back to the n0
+        // relay: the node binds local-only, keeps the same endpoint
+        // id, and says so in the status text.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let mut settings = state.store.settings().unwrap();
+        settings.use_n0_relay = true;
+        state.store.put_settings(&settings).unwrap();
+        let store_key = [7u8; 32];
+        let (node, status) = bind_node(
+            &state.runtime,
+            &settings,
+            "ftp://relay.example.com",
+            false,
+            &store_key,
+        );
+        let node = node.expect("node should bind local-only after relay failure");
+        assert_eq!(node.mode(), &yzchat_p2p::NodeMode::Local);
+        assert_eq!(
+            status,
+            "Custom relay failed — running without a relay; check the URL"
+        );
+        // The endpoint id is the same one the custom relay would
+        // have used: the secret is derived from the store key.
+        let expected = iroh::SecretKey::from_bytes(&derive_key(
+            &store_key,
+            b"yzchat node",
+            b"yzchat node secret v1",
+        ));
+        assert_eq!(node.id(), iroh::EndpointId::from(expected.public()));
+        // And the failure warning names the local-only outcome.
+        assert!(relay_warning_for("ftp://relay.example.com", true, true)
+            .unwrap()
+            .contains("running without a relay"));
+        state.runtime.block_on(node.shutdown()).unwrap();
     }
 
     #[test]
@@ -9589,6 +10249,8 @@ mod tests {
             turn_username: "",
             turn_credential: "",
             turn_relay_only: false,
+            use_stun: false,
+            use_dht: false,
         };
         assert!(save_settings(&state, &form).is_ok());
         assert_eq!(state.store.settings().unwrap().max_video_quality, "4k60");
@@ -9600,11 +10262,33 @@ mod tests {
             info.notice.as_deref(),
             Some("4k60 not supported on this device — using 1080p")
         );
-        // Default ICE: the public STUN server, no TURN relay.
+        // Default ICE: no STUN, no TURN relay — host candidates
+        // only, zero server contact.
         let ice = ice_config_from_settings(&state);
-        assert!(ice.stun_urls.contains(&DEFAULT_STUN_URL.to_string()));
+        assert_eq!(ice.stun_urls, Vec::<String>::new());
+        assert_eq!(ice.ice_servers(), Vec::new());
         assert!(!ice.turn.is_configured());
         assert!(!ice.use_relay_only());
+        // Opting into STUN in Settings adds the public STUN
+        // server — and only then.
+        let form = SettingsForm {
+            display_name: "Test",
+            notifications: true,
+            read_receipts: true,
+            typing_indicators: true,
+            max_quality: "4k60",
+            relay_url: "",
+            use_relay: false,
+            turn_url: "",
+            turn_username: "",
+            turn_credential: "",
+            turn_relay_only: false,
+            use_stun: true,
+            use_dht: false,
+        };
+        assert!(save_settings(&state, &form).is_ok());
+        let ice = ice_config_from_settings(&state);
+        assert_eq!(ice.stun_urls, vec![OPT_IN_STUN_URL.to_string()]);
         // A user-configured TURN server is picked up (and
         // relay-only honoured) from the encrypted settings.
         let mut settings = state.store.settings().unwrap();
@@ -9640,6 +10324,8 @@ mod tests {
                 turn_username: "",
                 turn_credential: "",
                 turn_relay_only: false,
+                use_stun: false,
+                use_dht: false,
             };
             let error = save_settings(&state, &form).unwrap_err();
             assert!(
@@ -9662,6 +10348,8 @@ mod tests {
             turn_username: "",
             turn_credential: "",
             turn_relay_only: false,
+            use_stun: false,
+            use_dht: false,
         };
         assert!(save_settings(&state, &form).is_ok());
     }
