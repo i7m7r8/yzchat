@@ -424,6 +424,67 @@ impl AndroidCamera {
     /// manager cannot be created or no camera exists at that
     /// index.
     pub fn new(index: u32) -> Result<Self, CaptureError> {
+        Self::open_selected(|cameras| {
+            if index == 0 {
+                Some(
+                    cameras
+                        .iter()
+                        .find(|(_, facing)| {
+                            *facing
+                                == Some(
+                                    ffi::acamera_metadata_enum_acamera_lens_facing::ACAMERA_LENS_FACING_FRONT
+                                        .0 as u8,
+                                )
+                        })
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| cameras[0].0.clone()),
+                )
+            } else {
+                cameras
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .map(|(id, _)| id.clone())
+            }
+        })
+    }
+
+    /// Open the back-facing camera — the one a QR scanner points
+    /// at another phone's screen (and the one a call does *not*
+    /// want: calls use [`AndroidCamera::new`] index 0, the front
+    /// camera). Falls back to the first camera when the device
+    /// reports no back-facing camera. This exists because
+    /// [`AndroidCamera::new`] hardwires index 0 to the front
+    /// camera, so on a typical phone (id "0" = back, "1" = front)
+    /// there is no index that selects the back camera at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CaptureError::Unavailable` when the camera
+    /// manager cannot be created or the device reports no
+    /// cameras.
+    pub fn new_back() -> Result<Self, CaptureError> {
+        Self::open_selected(|cameras| {
+            Some(
+                cameras
+                    .iter()
+                    .find(|(_, facing)| {
+                        *facing
+                            == Some(
+                                ffi::acamera_metadata_enum_acamera_lens_facing::ACAMERA_LENS_FACING_BACK
+                                    .0 as u8,
+                            )
+                    })
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_else(|| cameras[0].0.clone()),
+            )
+        })
+    }
+
+    /// Create the manager, list the cameras, pick one with
+    /// `select`, and build the (not yet streaming) camera for it.
+    /// A `None` selection means the requested camera did not exist.
+    fn open_selected(
+        select: impl FnOnce(&[(String, Option<u8>)]) -> Option<String>,
+    ) -> Result<Self, CaptureError> {
         // Safety: the manager is created here and deleted in
         // `Drop`; the id list is freed before returning.
         unsafe {
@@ -440,26 +501,40 @@ impl AndroidCamera {
                     "device reports no cameras".to_string(),
                 ));
             }
-            let camera_id = if index == 0 {
+            let Some(camera_id) = select(&cameras) else {
+                ffi::ACameraManager_delete(manager);
+                return Err(CaptureError::Unavailable(format!(
+                    "no camera at that index (device has {})",
+                    cameras.len()
+                )));
+            };
+            let index = u32::try_from(
                 cameras
                     .iter()
-                    .find(|(_, facing)| {
-                        *facing == Some(ffi::acamera_metadata_enum_acamera_lens_facing::ACAMERA_LENS_FACING_FRONT.0 as u8)
-                    })
-                    .map(|(id, _)| id.clone())
-                    .unwrap_or_else(|| cameras[0].0.clone())
-            } else {
-                match cameras.get(usize::try_from(index).unwrap_or(usize::MAX)) {
-                    Some((id, _)) => id.clone(),
-                    None => {
-                        ffi::ACameraManager_delete(manager);
-                        return Err(CaptureError::Unavailable(format!(
-                            "no camera at index {index} (device has {})",
-                            cameras.len()
-                        )));
-                    }
-                }
-            };
+                    .position(|(id, _)| *id == camera_id)
+                    .unwrap_or(0),
+            )
+            .unwrap_or(0);
+            Self::open(manager, camera_id, index)
+        }
+    }
+
+    /// Build the camera struct for an already-resolved camera id
+    /// and a live manager (owned from here on; deleted in `Drop`).
+    ///
+    /// # Safety
+    ///
+    /// `manager` must be a live `ACameraManager` created by
+    /// `ACameraManager_create`, not owned by anyone else.
+    unsafe fn open(
+        manager: *mut ffi::ACameraManager,
+        camera_id: String,
+        index: u32,
+    ) -> Result<Self, CaptureError> {
+        // Safety: the caller hands over a live manager; the
+        // shared state is leaked for the C callbacks exactly as
+        // `new` did before this refactor, and recovered in `Drop`.
+        unsafe {
             let (frames_tx, frames_rx) = mpsc::sync_channel(2);
             let shared = Arc::new(Shared {
                 frames_tx: Mutex::new(frames_tx),
