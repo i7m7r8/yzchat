@@ -1,7 +1,7 @@
 //! QR code for the invite link, as a grayscale PNG.
 //!
-//! The UI fixer renders the PNG bytes (see the `qr-png-bytes`
-//! property in `lib.rs`); this module only produces the bytes.
+//! The UI renders the PNG bytes as the `invite-qr-image` property
+//! (see `lib.rs`); this module only produces the bytes.
 //! Pure Rust: `qrcode` for the matrix (default features off, so
 //! the `image` crate is not pulled in) + `png` for encoding.
 
