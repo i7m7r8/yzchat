@@ -116,9 +116,18 @@ A peer-to-peer messenger where:
   tests (it needs a live peer and working UDP).
 - **Custom user-run relay**: the relay URL from settings is used at
   startup — the node binds through it with
-  `bind_with_relay_and_key` (same endpoint id as local mode), and
-  falls back to the opt-in n0 relay if the custom relay fails.
-  Changing the URL takes effect on the next launch.
+  `bind_with_relay_and_key` (same endpoint id as local mode). If the
+  custom relay fails, the node binds local-only instead (same
+  endpoint id, no relay) and says so — "Custom relay failed —
+  running without a relay; check the URL" — it never silently
+  falls back to the opt-in n0 relay. The n0 relay is used only
+  when the relay is on and no custom URL is set. Changing the URL
+  takes effect on the next launch.
+- **No STUN by default**: calls gather host candidates only and
+  contact no server. STUN (public Google server
+  `stun:stun.l.google.com:19302`, NAT discovery only) is strictly
+  opt-in in Settings, off by default; TURN is used only when the
+  user configures one.
 - **Identity restore**: the full identity (secrets included) is
   persisted encrypted in `identity.bin` and restored on launch,
   so signing and decapsulation work after a restart; backups store
