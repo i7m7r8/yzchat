@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::{EndpointAddr, EndpointId};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -494,6 +494,117 @@ impl MdnsDiscovery {
             .map_err(|e| crate::P2pError::Transport(format!("mDNS unregister failed: {e}")))?;
         Ok(())
     }
+
+    /// Snapshot the daemon's socket and multicast-group state (see
+    /// [`MdnsStatus`]). Returns `None` when the daemon does not
+    /// answer within 2 s — its thread is stuck, or its command
+    /// channel is closed. A snapshot is the only way to see the
+    /// failure class that matters on Android: the daemon can be
+    /// running, `register` and `browse` can both have returned
+    /// `Ok`, and still no interface has joined 224.0.0.251, in
+    /// which case no peer can ever be found.
+    #[must_use]
+    pub fn daemon_status(&self) -> Option<MdnsStatus> {
+        let receiver = self.daemon.status().ok()?;
+        let status = receiver.recv_timeout(Duration::from_secs(2)).ok()?;
+        let mdns_sd::DaemonStatus::Running(running) = status else {
+            return Some(MdnsStatus {
+                ipv4_bound: false,
+                ipv6_bound: false,
+                ipv4_bind_error: None,
+                ipv6_bind_error: None,
+                joined_lan_ipv4_interfaces: Vec::new(),
+                ipv4_join_errors: Vec::new(),
+                daemon_shutdown: true,
+            });
+        };
+        let mut joined_lan_ipv4_interfaces = Vec::new();
+        let mut ipv4_join_errors = Vec::new();
+        for intf in running.enabled_intfs() {
+            match intf.ipv4() {
+                Some(membership) if membership.is_joined() => {
+                    let has_lan_addr = membership.addrs().iter().any(|ip| match ip {
+                        std::net::IpAddr::V4(v4) => !v4.is_loopback(),
+                        std::net::IpAddr::V6(_) => false,
+                    });
+                    if has_lan_addr {
+                        joined_lan_ipv4_interfaces.push(intf.name().to_string());
+                    }
+                }
+                Some(membership) => {
+                    if let Some(error) = membership.join_error() {
+                        ipv4_join_errors.push(format!("{}: {error}", intf.name()));
+                    }
+                }
+                None => {}
+            }
+        }
+        Some(MdnsStatus {
+            ipv4_bound: running.ipv4_socket().is_bound(),
+            ipv6_bound: running.ipv6_socket().is_bound(),
+            ipv4_bind_error: running.ipv4_socket().bind_error().map(str::to_string),
+            ipv6_bind_error: running.ipv6_socket().bind_error().map(str::to_string),
+            joined_lan_ipv4_interfaces,
+            ipv4_join_errors,
+            daemon_shutdown: false,
+        })
+    }
+}
+
+/// A plain-data snapshot of the mDNS daemon's own setup, from
+/// `ServiceDaemon::status` (see [`MdnsDiscovery::daemon_status`]).
+///
+/// Why this exists: `mdns-sd` 0.22 reports failures at different
+/// layers, and the layers that matter on Android report *nothing*
+/// to `new` / `register` / `browse`:
+/// - `ServiceDaemon::new` only fails when *both* the IPv4 and IPv6
+///   sockets fail to bind UDP 5353.
+/// - `register` and `browse` only enqueue a command; they return
+///   `Ok` even when no interface ever joined the multicast group.
+/// - Joining 224.0.0.251 on an interface happens inside the daemon
+///   thread; a failed join is recorded per interface and is only
+///   visible through `status`.
+/// - On Android, joining can *succeed* at the kernel level while
+///   the Wi-Fi stack still drops every multicast packet because no
+///   `WifiManager.MulticastLock` is held — that failure is invisible
+///   even here, which is why the lock state (see
+///   `yzchat_app::android::multicast_lock_held`) must be reported
+///   alongside this snapshot. Together the two tell the app which
+///   of the three LAN states it is in: daemon down, daemon up but
+///   no LAN interface joined, or daemon up and joined (and then the
+///   lock decides whether packets actually flow).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdnsStatus {
+    /// The IPv4 socket bound to UDP 5353.
+    pub ipv4_bound: bool,
+    /// The IPv6 socket bound to UDP 5353.
+    pub ipv6_bound: bool,
+    /// Why the IPv4 socket failed to bind, when it did.
+    pub ipv4_bind_error: Option<String>,
+    /// Why the IPv6 socket failed to bind, when it did.
+    pub ipv6_bind_error: Option<String>,
+    /// Names of interfaces that joined the IPv4 mDNS group on a
+    /// non-loopback address — the only interfaces LAN peers can be
+    /// found on. Loopback-only membership does not count: it can
+    /// never discover another device.
+    pub joined_lan_ipv4_interfaces: Vec<String>,
+    /// Join failures, one `"iface: error"` string per interface
+    /// whose IPv4 membership failed.
+    pub ipv4_join_errors: Vec<String>,
+    /// The daemon thread has exited; no discovery is possible.
+    pub daemon_shutdown: bool,
+}
+
+impl MdnsStatus {
+    /// Whether LAN discovery can work at the socket level: the IPv4
+    /// socket is bound and at least one non-loopback interface
+    /// joined the multicast group. This says nothing about the
+    /// Android multicast lock — on Android that is a separate,
+    /// additional requirement.
+    #[must_use]
+    pub fn usable_for_lan(&self) -> bool {
+        !self.daemon_shutdown && self.ipv4_bound && !self.joined_lan_ipv4_interfaces.is_empty()
+    }
 }
 
 /// Build a `PeerInfo` from a resolved mDNS service, or `None` when the
@@ -826,5 +937,80 @@ mod tests {
             "expected a 54321 address in {:?}",
             found.direct_addresses
         );
+    }
+
+    #[test]
+    fn mdns_status_lan_usable_needs_a_joined_lan_interface() {
+        // Pure mapping logic: usable only when the daemon is alive,
+        // the IPv4 socket is bound, and a non-loopback interface
+        // joined the group. Each missing piece alone makes it
+        // unusable — this is the three-state distinction the UI
+        // needs ("daemon down" vs "up but joined nowhere" vs "up
+        // and joined").
+        let base = MdnsStatus {
+            ipv4_bound: true,
+            ipv6_bound: true,
+            ipv4_bind_error: None,
+            ipv6_bind_error: None,
+            joined_lan_ipv4_interfaces: vec!["wlan0".to_string()],
+            ipv4_join_errors: Vec::new(),
+            daemon_shutdown: false,
+        };
+        assert!(base.usable_for_lan());
+        assert!(!MdnsStatus {
+            joined_lan_ipv4_interfaces: Vec::new(),
+            ..base.clone()
+        }
+        .usable_for_lan());
+        assert!(!MdnsStatus {
+            ipv4_bound: false,
+            ipv4_bind_error: Some("socket bind to 0.0.0.0:5353 failed".to_string()),
+            ..base.clone()
+        }
+        .usable_for_lan());
+        assert!(!MdnsStatus {
+            daemon_shutdown: true,
+            ..base.clone()
+        }
+        .usable_for_lan());
+        // IPv6 alone never makes LAN discovery usable: peer
+        // addresses are IPv4.
+        assert!(!MdnsStatus {
+            ipv4_bound: false,
+            ipv6_bound: true,
+            ..base.clone()
+        }
+        .usable_for_lan());
+    }
+
+    #[test]
+    fn mdns_status_snapshot_reports_bound_socket() {
+        // A live daemon answers a status snapshot, and — because
+        // `MdnsDiscovery::new` only succeeds when at least one of
+        // the IPv4/IPv6 sockets bound — at least one socket reports
+        // bound. A second snapshot works too (the request is
+        // one-shot, not a subscription). Skipped, like the other
+        // mDNS tests, when the daemon cannot start here.
+        let discovery = match MdnsDiscovery::new() {
+            Ok(discovery) => discovery,
+            Err(e) => {
+                eprintln!("skipping mDNS status test: daemon unavailable: {e}");
+                return;
+            }
+        };
+        for _ in 0..2 {
+            let Some(status) = discovery.daemon_status() else {
+                panic!("mDNS daemon did not answer a status snapshot within 2s");
+            };
+            assert!(!status.daemon_shutdown);
+            assert!(
+                status.ipv4_bound || status.ipv6_bound,
+                "expected a bound socket in {status:?}"
+            );
+            assert_eq!(
+                status.usable_for_lan(),
+                status.ipv4_bound && !status.joined_lan_ipv4_interfaces.is_empty()
+            );
+        }
     }
 }
