@@ -1,13 +1,17 @@
 //! An iroh endpoint bound to the yzchat protocol.
 
+use std::time::Duration;
+
 use iroh::{
     endpoint::{presets, Connection, Endpoint},
     protocol::Router,
     EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey,
 };
 use tokio::sync::mpsc;
+use tracing::warn;
 
 use crate::{
+    dht::{endpoint_data_for, DhtDiscovery, DhtLookup, DhtStatus},
     protocol::{read_frame, write_frame, HandshakeFrame, IncomingFrame, YzchatProtocol, ALPN},
     P2pError, Result,
 };
@@ -18,6 +22,18 @@ pub enum NodeMode {
     /// Direct + LAN only. No relay, no DNS/Pkarr lookup, no n0 servers.
     /// This is the default and the only mode that is truly server-free.
     Local,
+    /// Direct + LAN + worldwide discovery over the `BitTorrent`
+    /// mainline DHT (see `crate::dht`). No relay, no n0 servers:
+    /// our direct addresses are published as a signed pkarr record
+    /// to the DHT, and peers are found by endpoint id from the
+    /// DHT. The DHT is a peer network, not a server; the only
+    /// well-known hosts are the four public DHT bootstrap nodes
+    /// (see `crate::dht::DHT_BOOTSTRAP_NODES`), used solely to
+    /// join the network. Trade-off: our direct IP addresses are
+    /// visible in a public signed record to anyone who knows our
+    /// endpoint id — that is the price of being findable without
+    /// a server, and it is opt-in via this mode.
+    WithDht,
     /// Opt-in: iroh's public (n0) relay + lookup, for NAT traversal.
     /// The relay forwards encrypted QUIC packets only; it cannot read
     /// messages or calls. Use only if you accept that trade-off.
@@ -60,13 +76,20 @@ pub struct Node {
     receiver: mpsc::Receiver<IncomingFrame>,
     handler: YzchatProtocol,
     mode: NodeMode,
+    /// Mainline DHT discovery handle, present only in
+    /// `NodeMode::WithDht` when the DHT node started successfully.
+    dht: Option<DhtDiscovery>,
+    /// Why DHT discovery is unavailable in `WithDht` mode when
+    /// `dht` is `None`: the DHT node itself failed to start (e.g.
+    /// no UDP socket could be bound). `None` in any other mode.
+    dht_error: Option<String>,
 }
 
 impl Node {
     async fn bind(mode: NodeMode, secret: Option<SecretKey>) -> Result<Self> {
         let (handler, receiver) = YzchatProtocol::new(128);
         let endpoint = match &mode {
-            NodeMode::Local => {
+            NodeMode::Local | NodeMode::WithDht => {
                 let mut builder = Endpoint::builder(presets::Minimal);
                 builder = builder.alpns(vec![ALPN.to_vec()]);
                 if let Some(key) = secret {
@@ -103,6 +126,40 @@ impl Node {
                     .map_err(|e| P2pError::Transport(e.to_string()))?
             }
         };
+        // In DHT mode, attach one shared DHT node to the endpoint.
+        // The endpoint's address-lookup services publish our current
+        // addresses to it automatically (including on every address
+        // change — `add` publishes the last-known data immediately),
+        // and `Node::find_peer` resolves through the same handle, so
+        // there is exactly one DHT node per process. If the DHT node
+        // itself cannot start (no UDP socket), the node still binds:
+        // direct dial, mDNS, and invites keep working, and
+        // `dht_status` reports the failure honestly instead of the
+        // bind failing or the DHT silently pretending to work.
+        let (dht, dht_error) = if mode == NodeMode::WithDht {
+            match DhtDiscovery::with_secret(endpoint.secret_key().clone()) {
+                Ok(dht) => match endpoint.address_lookup() {
+                    Ok(services) => {
+                        services.add(dht.clone());
+                        dht.publish(&endpoint_data_for(&endpoint.addr()));
+                        (Some(dht), None)
+                    }
+                    Err(e) => {
+                        let reason =
+                            format!("DHT node started but could not attach to endpoint: {e}");
+                        warn!("{reason}");
+                        (None, Some(reason))
+                    }
+                },
+                Err(e) => {
+                    let reason = format!("DHT node failed to start: {e}");
+                    warn!("{reason}");
+                    (None, Some(reason))
+                }
+            }
+        } else {
+            (None, None)
+        };
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, handler.clone())
             .spawn();
@@ -112,6 +169,8 @@ impl Node {
             receiver,
             handler,
             mode,
+            dht,
+            dht_error,
         })
     }
 
@@ -179,6 +238,97 @@ impl Node {
             Some(secret),
         )
         .await
+    }
+
+    /// Bind a node with mainline DHT discovery (see `NodeMode::WithDht`
+    /// and `crate::dht`): direct + LAN, no relay, no n0 servers, and
+    /// our direct addresses published as a signed pkarr record to
+    /// the `BitTorrent` mainline DHT so any peer can find us by
+    /// endpoint id. If the DHT node itself cannot start, the node
+    /// still binds and [`Node::dht_status`] reports the failure —
+    /// direct dial, mDNS, and invites keep working.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint cannot bind.
+    pub async fn bind_with_dht() -> Result<Self> {
+        Self::bind(NodeMode::WithDht, None).await
+    }
+
+    /// Bind a node with mainline DHT discovery and a persistent
+    /// secret key. The secret must be loaded from encrypted
+    /// storage; a fresh key is generated by the caller if none
+    /// exists. The same key signs the published DHT record, so
+    /// the record is verifiably ours.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint cannot bind.
+    pub async fn bind_with_dht_and_key(secret: SecretKey) -> Result<Self> {
+        Self::bind(NodeMode::WithDht, Some(secret)).await
+    }
+
+    /// This node's DHT discovery handle, when in `WithDht` mode
+    /// and the DHT node started. `None` in every other mode, and
+    /// in `WithDht` mode when the DHT node failed to start (see
+    /// [`Node::dht_status`] for the reason).
+    #[must_use]
+    pub fn dht_discovery(&self) -> Option<&DhtDiscovery> {
+        self.dht.as_ref()
+    }
+
+    /// Honest status of DHT discovery for this node (see
+    /// [`DhtStatus`]): `Disabled` outside `WithDht` mode,
+    /// `Unavailable` with the reason when the DHT node failed to
+    /// start, otherwise the handle's own status.
+    #[must_use]
+    pub fn dht_status(&self) -> DhtStatus {
+        match (&self.dht, &self.dht_error) {
+            (Some(dht), _) => dht.status(),
+            (None, Some(reason)) => DhtStatus::Unavailable {
+                reason: reason.clone(),
+            },
+            (None, None) => DhtStatus::Disabled,
+        }
+    }
+
+    /// Find a peer by endpoint id through the mainline DHT, with
+    /// the default lookup timeout. Returns
+    /// [`DhtLookup::Unavailable`] (never a fake address) when DHT
+    /// discovery is off for this node, when the DHT node failed to
+    /// start, or when the lookup cannot reach the DHT.
+    pub async fn find_peer(&self, peer: EndpointId) -> DhtLookup {
+        self.find_peer_with_timeout(peer, crate::dht::DEFAULT_DHT_LOOKUP_TIMEOUT)
+            .await
+    }
+
+    /// Find a peer by endpoint id through the mainline DHT, giving
+    /// up after `timeout`. A short timeout keeps a UI responsive;
+    /// the result is still honest — `Unavailable` on timeout,
+    /// `NotFound` when the DHT answered and the id has no record.
+    pub async fn find_peer_with_timeout(&self, peer: EndpointId, timeout: Duration) -> DhtLookup {
+        match &self.dht {
+            Some(dht) => dht.lookup_with_timeout(peer, timeout).await,
+            None => match &self.dht_error {
+                Some(reason) => DhtLookup::Unavailable(format!("DHT discovery unavailable — {reason}")),
+                None => DhtLookup::Unavailable(
+                    "DHT discovery is off for this node — bind with DHT discovery to look a peer up by endpoint id".to_string(),
+                ),
+            },
+        }
+    }
+
+    /// Connect to a peer by endpoint id alone, resolving its
+    /// address through this node's address lookups (the DHT in
+    /// `WithDht` mode). In modes without a lookup service this
+    /// fails honestly — there is no address to dial.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the peer cannot be resolved or the
+    /// connection cannot be established.
+    pub async fn connect_by_id(&self, peer: EndpointId) -> Result<Connection> {
+        self.connect(EndpointAddr::new(peer)).await
     }
 
     /// This node's mode.
@@ -387,6 +537,82 @@ mod tests {
         assert_eq!(frame.payload, b"hello frame");
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dht_off_local_node_reports_disabled_and_mdns_still_works() {
+        // DHT-off behaviour: a Local node reports Disabled, a DHT
+        // lookup is honestly Unavailable (never a fake address),
+        // and mDNS + direct dial keep working unchanged.
+        let node = Node::bind_local().await.unwrap();
+        assert_eq!(node.mode(), &NodeMode::Local);
+        assert_eq!(node.dht_status(), DhtStatus::Disabled);
+        assert!(node.dht_discovery().is_none());
+        let unknown: EndpointId = SecretKey::generate().public();
+        let outcome = node
+            .find_peer_with_timeout(unknown, std::time::Duration::from_secs(1))
+            .await;
+        assert!(
+            matches!(outcome, DhtLookup::Unavailable(_)),
+            "DHT-off lookup must be Unavailable, got {outcome:?}"
+        );
+        assert!(outcome.into_endpoint_addr().is_none());
+        // mDNS discovery is unaffected by DHT being off.
+        let mdns = crate::MdnsDiscovery::new().unwrap();
+        let fullname = mdns.register(node.id(), 0).unwrap();
+        mdns.unregister(&fullname).unwrap();
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dht_node_binds_and_unknown_peer_is_never_found() {
+        // A WithDht node binds, publishes (best-effort), and looks
+        // an unknown id up. The outcome is NotFound when the DHT
+        // answers, or Unavailable when bootstrap is unreachable —
+        // in this sandbox external UDP may be blocked, so both are
+        // accepted. Found for a never-published id is never
+        // accepted: that would be a fake result.
+        let node = match Node::bind_with_dht().await {
+            Ok(node) => node,
+            Err(e) => panic!("bind_with_dht failed: {e}"),
+        };
+        assert_eq!(node.mode(), &NodeMode::WithDht);
+        if let Some(dht) = node.dht_discovery() {
+            assert_eq!(
+                dht.bootstrap_nodes(),
+                crate::dht::DHT_BOOTSTRAP_NODES
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let unknown: EndpointId = SecretKey::generate().public();
+        let outcome = node
+            .find_peer_with_timeout(unknown, std::time::Duration::from_secs(8))
+            .await;
+        assert!(
+            !outcome.is_found(),
+            "unknown id must never resolve to an address, got {outcome:?}"
+        );
+        // After a lookup the status is Ready (DHT answered),
+        // Unavailable (bootstrap unreachable / DHT failed to
+        // start), or NotStarted (DHT failed to start leaves no
+        // handle) — but never Disabled, and never a success the
+        // lookup did not earn.
+        match node.dht_status() {
+            DhtStatus::Ready | DhtStatus::Unavailable { .. } | DhtStatus::NotStarted => {}
+            DhtStatus::Disabled => panic!("WithDht node must not report DHT Disabled"),
+        }
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_with_dht_and_key_uses_given_key() {
+        let secret = SecretKey::generate();
+        let node = Node::bind_with_dht_and_key(secret.clone()).await.unwrap();
+        assert_eq!(node.id(), EndpointId::from(secret.public()));
+        assert_eq!(node.mode(), &NodeMode::WithDht);
+        node.shutdown().await.unwrap();
     }
 
     #[tokio::test]
