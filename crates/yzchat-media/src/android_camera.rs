@@ -11,6 +11,26 @@
 //! RGBA8888 in Rust (BT.601 limited-range) before it is handed
 //! to the caller as a `VideoFrame`.
 //!
+//! Session lifecycle — read this before touching `start`:
+//! `ACameraDevice_createCaptureSession` configures the session
+//! synchronously and returns `ACAMERA_OK` with a usable session;
+//! the repeating request is submitted immediately after, with no
+//! wait for any session callback. There is no NDK
+//! "session configured" callback: `onReady` means only "the
+//! session has no more capture requests to process", so it can
+//! only fire *after* requests were submitted and drained, and
+//! waiting for it before the first request deadlocks startup —
+//! on the user's Android 16 phone it never fired within the old
+//! 2 s wait, and every scan failed with "capture session never
+//! became ready". `onActive` / `onReady` are therefore tracked
+//! only as informational flags in [`crate::capture::CaptureSessionState`]
+//! (which also encodes the rule that a created, unclosed,
+//! unerrored session is submittable), and the first frame
+//! arriving through the image reader is the real proof the
+//! camera is streaming. `onClosed` is registered so teardown
+//! can wait (bounded) for the session to actually finish closing
+//! before its outputs are freed and a retry reopens the camera.
+//!
 //! Camera choice: index 0 is the front-facing camera when the
 //! device has one (the self-view camera a call wants), otherwise
 //! the first camera; higher indexes select by sorted camera id.
@@ -25,13 +45,12 @@
 
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use ndk_sys as ffi;
 
-use crate::capture::{CaptureError, VideoCapture};
+use crate::capture::{CaptureError, CaptureSessionState, VideoCapture};
 use crate::video::VideoFrame;
 
 // `ndk-sys` 0.6 declares the `ACameraManager_*` / `AImageReader_*`
@@ -86,10 +105,13 @@ struct Shared {
     /// Frames, newest-wins (bound 2; a slow consumer drops
     /// frames instead of growing a queue).
     frames_tx: Mutex<mpsc::SyncSender<VideoFrame>>,
-    /// Last device/session error, if any.
-    device_error: Mutex<Option<String>>,
-    /// Set by the capture-session `onReady` callback.
-    session_ready: AtomicBool,
+    /// Capture-session lifecycle, fed by the C callbacks below
+    /// and read by `start` / `next_frame` / `teardown`. See
+    /// [`CaptureSessionState`]: a created session is submittable
+    /// immediately — `onReady` is an idle notification, never a
+    /// start gate — and a device error or session close is the
+    /// only failure signal.
+    session: Mutex<CaptureSessionState>,
 }
 
 impl Shared {
@@ -119,8 +141,8 @@ unsafe extern "C" fn on_device_disconnected(
 ) {
     // Safety: the context is the shared state (see `Shared::from_raw`).
     if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        if let Ok(mut error) = shared.device_error.lock() {
-            *error = Some("camera disconnected".to_string());
+        if let Ok(mut state) = shared.session.lock() {
+            state.note_device_error("camera disconnected".to_string());
         }
     }
 }
@@ -133,20 +155,58 @@ unsafe extern "C" fn on_device_error(
 ) {
     // Safety: the context is the shared state (see `Shared::from_raw`).
     if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        if let Ok(mut stored) = shared.device_error.lock() {
-            *stored = Some(format!("camera error {error}"));
+        if let Ok(mut state) = shared.session.lock() {
+            state.note_device_error(format!("camera error {error}"));
         }
     }
 }
 
-/// Capture session became ready: the repeating request may be set.
+/// Capture session started actively processing capture requests.
+/// Informational only: streaming is proven by frames arriving,
+/// not by this callback.
+unsafe extern "C" fn on_session_active(
+    context: *mut c_void,
+    _session: *mut ffi::ACameraCaptureSession,
+) {
+    // Safety: the context is the shared state (see `Shared::from_raw`).
+    if let Some(shared) = unsafe { Shared::from_raw(context) } {
+        if let Ok(mut state) = shared.session.lock() {
+            state.note_active();
+        }
+    }
+}
+
+/// Capture session has no more capture requests to process.
+/// Informational only, and — critically — NOT a "session is
+/// configured" signal: it fires only after submitted requests
+/// drain, so with a repeating request set it stays silent while
+/// streaming, and before any request is submitted it may never
+/// fire at all. Nothing waits on it (see `start`).
 unsafe extern "C" fn on_session_ready(
     context: *mut c_void,
     _session: *mut ffi::ACameraCaptureSession,
 ) {
     // Safety: the context is the shared state (see `Shared::from_raw`).
     if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        shared.session_ready.store(true, Ordering::Release);
+        if let Ok(mut state) = shared.session.lock() {
+            state.note_idle();
+        }
+    }
+}
+
+/// Capture session closed: the session object must no longer be
+/// touched, and teardown's bounded wait for this callback can
+/// finish. Recorded so a close mid-stream is reported as a
+/// device error instead of polling forever with no frames.
+unsafe extern "C" fn on_session_closed(
+    context: *mut c_void,
+    _session: *mut ffi::ACameraCaptureSession,
+) {
+    // Safety: the context is the shared state (see `Shared::from_raw`).
+    if let Some(shared) = unsafe { Shared::from_raw(context) } {
+        if let Ok(mut state) = shared.session.lock() {
+            state.note_closed();
+        }
     }
 }
 
@@ -538,8 +598,7 @@ impl AndroidCamera {
             let (frames_tx, frames_rx) = mpsc::sync_channel(2);
             let shared = Arc::new(Shared {
                 frames_tx: Mutex::new(frames_tx),
-                device_error: Mutex::new(None),
-                session_ready: AtomicBool::new(false),
+                session: Mutex::new(CaptureSessionState::new()),
             });
             let shared_raw = Arc::into_raw(Arc::clone(&shared))
                 .cast_mut()
@@ -564,9 +623,15 @@ impl AndroidCamera {
                 }),
                 session_callbacks: Box::new(ffi::ACameraCaptureSession_stateCallbacks {
                     context: shared_raw,
-                    onClosed: None,
+                    // `onClosed` must be registered: teardown
+                    // waits (bounded) for it, and a close
+                    // mid-stream must be visible to `next_frame`.
+                    // `onActive` is informational. `onReady` is
+                    // registered for completeness but nothing
+                    // waits on it — see `CaptureSessionState`.
+                    onClosed: Some(on_session_closed),
                     onReady: Some(on_session_ready),
-                    onActive: None,
+                    onActive: Some(on_session_active),
                 }),
                 image_listener: Box::new(ffi::AImageReader_ImageListener {
                     context: shared_raw,
@@ -586,11 +651,72 @@ impl AndroidCamera {
         &self.camera_id
     }
 
+    /// Why this camera can no longer produce frames, if it
+    /// cannot: the device error, or a session close (see
+    /// [`CaptureSessionState::failure_reason`]). `None` while the
+    /// session is usable.
+    fn failure_reason(&self) -> Option<String> {
+        self.shared
+            .session
+            .lock()
+            .ok()
+            .and_then(|state| state.failure_reason())
+    }
+
+    /// Wait, bounded, for the session's `onClosed` callback after
+    /// `ACameraCaptureSession_close`. The close completes
+    /// asynchronously on the camera service's thread, and the
+    /// session's outputs must not be freed — nor a new session
+    /// created on the same device — while it may still reference
+    /// them; likewise the `Shared` state must not be reset while
+    /// a late `onClosed` could still arrive. The bound (300 ms)
+    /// keeps a device that never reports the close from stalling
+    /// teardown or a retry forever.
+    fn wait_for_session_closed(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        loop {
+            if self
+                .shared
+                .session
+                .lock()
+                .is_ok_and(|state| state.is_closed())
+            {
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Tear down the capture session, device and reader, if any.
+    /// Order matters: stop the repeating request and close the
+    /// session *first* (and wait, bounded, for `onClosed`), and
+    /// only then free the request / target / outputs the session
+    /// referenced, close the device, and delete the reader. The
+    /// old order freed the request and target while the session
+    /// was still live and freed the outputs after the device was
+    /// closed, which could leave the HAL holding a half-torn-down
+    /// session and make the next open fail.
     fn teardown(&mut self) {
+        let had_session = !self.session.is_null();
         // Safety: every pointer here is either null or a live
         // NDK object created by this struct; each is closed at
         // most once because it is nulled right after closing.
+        unsafe {
+            if !self.session.is_null() {
+                let _ = ffi::ACameraCaptureSession_stopRepeating(self.session);
+                ffi::ACameraCaptureSession_close(self.session);
+                self.session = ptr::null_mut();
+            }
+        }
+        if had_session {
+            self.wait_for_session_closed();
+        }
+        // Safety: as above; the session is closed by now (or the
+        // bounded wait expired), so nothing still references
+        // these objects.
         unsafe {
             if !self.request.is_null() {
                 ffi::ACaptureRequest_free(self.request);
@@ -600,15 +726,6 @@ impl AndroidCamera {
                 ffi::ACameraOutputTarget_free(self.output_target);
                 self.output_target = ptr::null_mut();
             }
-            if !self.session.is_null() {
-                let _ = ffi::ACameraCaptureSession_stopRepeating(self.session);
-                ffi::ACameraCaptureSession_close(self.session);
-                self.session = ptr::null_mut();
-            }
-            if !self.device.is_null() {
-                let _ = ffi::ACameraDevice_close(self.device);
-                self.device = ptr::null_mut();
-            }
             if !self.output.is_null() {
                 ffi::ACaptureSessionOutput_free(self.output);
                 self.output = ptr::null_mut();
@@ -617,13 +734,60 @@ impl AndroidCamera {
                 ffi::ACaptureSessionOutputContainer_free(self.output_container);
                 self.output_container = ptr::null_mut();
             }
+            if !self.device.is_null() {
+                let _ = ffi::ACameraDevice_close(self.device);
+                self.device = ptr::null_mut();
+            }
             if !self.reader.is_null() {
                 ffi::AImageReader_delete(self.reader);
                 self.reader = ptr::null_mut();
             }
         }
         self.started = false;
-        self.shared.session_ready.store(false, Ordering::Release);
+        if let Ok(mut state) = self.shared.session.lock() {
+            state.reset();
+        }
+    }
+
+    /// Open the camera device, retrying once when it is still in
+    /// use. A previous owner — the scan thread of a scan that was
+    /// just cancelled, or a call pipeline that has not finished
+    /// closing — releases the camera asynchronously, so an
+    /// immediately-retried open can report `CAMERA_IN_USE` for a
+    /// camera that is free a moment later. One retry after
+    /// 300 ms covers that window; any other status, or a second
+    /// busy status, fails at once with the NDK code instead of
+    /// spinning on the UI thread.
+    fn open_device(&mut self, camera_id: &CStr) -> Result<*mut ffi::ACameraDevice, CaptureError> {
+        // Safety: the manager, callbacks and id are live for the
+        // whole call; the out-pointer is checked before use.
+        unsafe {
+            let mut attempts = 0;
+            loop {
+                let mut device: *mut ffi::ACameraDevice = ptr::null_mut();
+                let status = ffi::ACameraManager_openCamera(
+                    self.manager,
+                    camera_id.as_ptr(),
+                    &mut *self.device_callbacks,
+                    &mut device,
+                );
+                if status_ok(status) && !device.is_null() {
+                    return Ok(device);
+                }
+                let code = status.0;
+                attempts += 1;
+                let busy = status == ffi::camera_status_t::ACAMERA_ERROR_CAMERA_IN_USE
+                    || status == ffi::camera_status_t::ACAMERA_ERROR_MAX_CAMERA_IN_USE;
+                if busy && attempts < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                }
+                return Err(CaptureError::Unavailable(format!(
+                    "ACameraManager_openCamera failed for {}: status {code}",
+                    self.camera_id
+                )));
+            }
+        }
     }
 }
 
@@ -634,8 +798,8 @@ impl VideoCapture for AndroidCamera {
         }
         // Drain stale frames from a previous run.
         while self.frames_rx.try_recv().is_ok() {}
-        if let Ok(mut error) = self.shared.device_error.lock() {
-            *error = None;
+        if let Ok(mut state) = self.shared.session.lock() {
+            state.reset();
         }
         // Safety: the manager, callbacks and id are live for the
         // whole call; every out-pointer is checked before use.
@@ -643,21 +807,7 @@ impl VideoCapture for AndroidCamera {
             let camera_id = CString::new(self.camera_id.clone()).map_err(|_| {
                 CaptureError::Unavailable("camera id contains a NUL byte".to_string())
             })?;
-            let mut device: *mut ffi::ACameraDevice = ptr::null_mut();
-            let status = ffi::ACameraManager_openCamera(
-                self.manager,
-                camera_id.as_ptr(),
-                &mut *self.device_callbacks,
-                &mut device,
-            );
-            let code = status.0;
-            if !status_ok(status) || device.is_null() {
-                return Err(CaptureError::Unavailable(format!(
-                    "ACameraManager_openCamera failed for {}: status {code}",
-                    self.camera_id
-                )));
-            }
-            self.device = device;
+            self.device = self.open_device(&camera_id)?;
             let mut reader: *mut ffi::AImageReader = ptr::null_mut();
             let status = ffi::AImageReader_new(
                 i32::try_from(width).unwrap_or(0),
@@ -735,18 +885,31 @@ impl VideoCapture for AndroidCamera {
                 )));
             }
             self.session = session;
-            // The session is configured asynchronously: wait up
-            // to 2 s for its `onReady` callback before issuing
-            // the repeating request.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !self.shared.session_ready.load(Ordering::Acquire) {
-                if std::time::Instant::now() >= deadline {
-                    self.teardown();
-                    return Err(CaptureError::Unavailable(
-                        "capture session never became ready".to_string(),
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            // The session is configured and submittable NOW:
+            // `createCaptureSession` returning `ACAMERA_OK`
+            // is the configuration signal — there is no NDK
+            // "configured" callback to wait for. Do NOT wait
+            // for `onReady` here: it fires only after submitted
+            // requests drain, so waiting for it before the first
+            // request is what made every scan fail with
+            // "capture session never became ready" on the
+            // user's Android 16 phone. The repeating request is
+            // submitted immediately, below; the first frame
+            // arriving through the image reader is the real
+            // proof the camera is streaming, and the scan loop
+            // already polls for it with its own 60 s timeout,
+            // so `start` returns as soon as the request is
+            // accepted instead of blocking the UI thread.
+            if let Ok(mut state) = self.shared.session.lock() {
+                state.note_session_created();
+            }
+            // Fallback check, not a wait: if the device errored
+            // or the session closed while it was being
+            // configured, fail now with that reason instead of
+            // returning a dead camera.
+            if let Some(reason) = self.failure_reason() {
+                self.teardown();
+                return Err(CaptureError::Unavailable(reason));
             }
             let mut request: *mut ffi::ACaptureRequest = ptr::null_mut();
             let status = ffi::ACameraDevice_createCaptureRequest(
@@ -797,6 +960,16 @@ impl VideoCapture for AndroidCamera {
                     "ACameraCaptureSession_setRepeatingRequest failed: status {code}"
                 )));
             }
+            // Same fallback check as after session creation: a
+            // device error or session close that landed while
+            // the request was submitted means the camera is
+            // dead despite the accepted request — fail now with
+            // the real reason instead of handing the scan loop
+            // a camera that will never deliver a frame.
+            if let Some(reason) = self.failure_reason() {
+                self.teardown();
+                return Err(CaptureError::Unavailable(reason));
+            }
         }
         self.width = width;
         self.height = height;
@@ -808,10 +981,12 @@ impl VideoCapture for AndroidCamera {
         if !self.started {
             return Ok(None);
         }
-        if let Ok(error) = self.shared.device_error.lock() {
-            if let Some(error) = error.as_ref() {
-                return Err(CaptureError::Device(error.clone()));
-            }
+        // A device error or a session close mid-stream ends the
+        // scan with a real reason instead of polling `None`
+        // until the scan loop's 60 s timeout with a frozen
+        // preview.
+        if let Some(reason) = self.failure_reason() {
+            return Err(CaptureError::Device(reason));
         }
         match self.frames_rx.try_recv() {
             Ok(frame) => Ok(Some(frame)),
