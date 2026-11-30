@@ -59,8 +59,8 @@ pub use audio::{
 };
 pub use call::{CallDirection, CallId, CallSession, CallState, MediaKind, RING_TIMEOUT_MILLIS};
 pub use capture::{
-    create_camera, create_screen_capture, list_cameras, list_screens, CaptureError,
-    ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
+    create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,
+    CaptureError, ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
 };
 #[cfg(not(target_os = "android"))]
 pub use capture::{NokhwaCamera, XcapScreen};
