@@ -21,6 +21,31 @@
 //! when the device gives something else, so a device that only
 //! does 44.1 kHz mono still works.
 //!
+//! Routing, as the API-26 AAudio surface leaves it: the output
+//! stream requests no usage, so Android plays remote audio with
+//! the `Media` usage — through the loudspeaker at the media
+//! volume, not the earpiece — and the input stream takes the
+//! default `VoiceRecognition` preset, which has no echo
+//! cancellation. Neither the `VoiceCommunication` usage /
+//! preset nor the content-type setters exist below API 28 in
+//! the `ndk` crate, so this crate cannot request call routing
+//! itself. The app must put `AudioManager` into
+//! `MODE_IN_COMMUNICATION` and drive the speakerphone from the
+//! Java side for true call routing (earpiece by default,
+//! speakerphone on request, echo-cancelled mic); until it does,
+//! a call held to the ear plays through the loudspeaker, and a
+//! phone with its media volume at zero plays nothing at all.
+//! This module only guarantees the streams themselves open,
+//! start, and move samples.
+//!
+//! A stream that dies mid-call (route change, device switch,
+//! Bluetooth connect) is reopened once per `capture_frame` /
+//! `play_pcm` call, same negotiated format, and the read /
+//! write retried — a dead stream must not silence the rest of
+//! the call, and a reopen that negotiates a different format
+//! is refused (the pipeline resamples from the format reported
+//! at open).
+//!
 //! This module is Android-only (`#[cfg(target_os = "android")]`
 //! in `lib.rs`); it cannot be exercised on a host build, and the
 //! app must surface its errors instead of faking audio.
@@ -150,6 +175,9 @@ impl MicSource for AndroidMic {
         let want = self.frame_len();
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
         let channels = usize::from(self.channels);
+        // One reopen per call: a stream that dies on every read
+        // must not spin stream opens until the deadline.
+        let mut reopened = false;
         while self.pending.len() < want {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -182,7 +210,34 @@ impl MicSource for AndroidMic {
                         .saturating_mul(channels);
                     self.pending.extend(buf.iter().take(got).copied());
                 }
-                Err(error) => return Err(audio_unavailable(error)),
+                // A dead stream (route change, device switch,
+                // Bluetooth connect) must not silence the rest
+                // of the call: reopen once, same format, and
+                // retry the read. A reopen that negotiates a
+                // different rate / channel count is refused —
+                // the pipeline resamples from the format this
+                // mic reported at open, and the pending samples
+                // are in that format — so the error stands and
+                // the mic loop retries on the next frame.
+                Err(error) => {
+                    if reopened {
+                        return Err(audio_unavailable(error));
+                    }
+                    reopened = true;
+                    let same_format = open_input_stream().map_or(false, |stream| {
+                        let (rate, stream_channels) = negotiated(&stream);
+                        if rate == self.sample_rate && stream_channels == self.channels {
+                            self.stream = stream;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if same_format {
+                        continue;
+                    }
+                    return Err(audio_unavailable(error));
+                }
             }
         }
         Ok(self.pending.drain(..want).collect())
@@ -210,7 +265,11 @@ impl MicSource for AndroidMic {
 
 /// Android speaker via AAudio.
 pub struct AndroidSpeaker {
-    stream: AudioStream,
+    /// Behind a mutex so a failed write can reopen the stream
+    /// (see `play_pcm`): the stream handle itself is replaced
+    /// on a route change, under the same `write_lock` that
+    /// serialises all writes.
+    stream: Mutex<AudioStream>,
     sample_rate: u32,
     channels: u16,
     /// Serialises `write` calls: `play_pcm` may be called from
@@ -222,9 +281,11 @@ pub struct AndroidSpeaker {
 // Safety: as for `AndroidMic`, AAudio stream I/O is safe from any
 // thread; every `write` here is serialised by `write_lock`, and
 // the stream is closed by `ndk::audio`'s `Drop` only when the
-// last owner goes away. The `ndk::audio` wrapper does not declare
-// `Send`/`Sync` because it holds a raw pointer, so both are
-// declared here with that justification.
+// last owner goes away. The stream mutex itself is only ever
+// locked while `write_lock` is already held (in `play_pcm`), so
+// no second lock ordering exists. The `ndk::audio` wrapper does
+// not declare `Send`/`Sync` because it holds a raw pointer, so
+// both are declared here with that justification.
 unsafe impl Send for AndroidSpeaker {}
 unsafe impl Sync for AndroidSpeaker {}
 
@@ -239,7 +300,7 @@ impl AndroidSpeaker {
         let stream = open_output_stream()?;
         let (sample_rate, channels) = negotiated(&stream);
         Ok(Self {
-            stream,
+            stream: Mutex::new(stream),
             sample_rate,
             channels,
             write_lock: Mutex::new(()),
@@ -257,6 +318,11 @@ impl SpeakerSink for AndroidSpeaker {
                 "playback lock poisoned".to_string(),
             ));
         };
+        let Ok(mut stream) = self.stream.lock() else {
+            return Err(MediaError::AudioUnavailable(
+                "playback stream lock poisoned".to_string(),
+            ));
+        };
         // The pipeline resamples decoded audio to this sink's
         // negotiated rate/channels (see `output_sample_rate` /
         // `output_channels` below), so the frames written here
@@ -264,6 +330,11 @@ impl SpeakerSink for AndroidSpeaker {
         let channels = usize::from(self.channels);
         let total_frames = samples.len() / channels;
         let mut written_frames = 0usize;
+        // One reopen per call, as for the microphone: a dead
+        // stream (route change, device switch) is reopened
+        // once, same format, and the write retried — a stream
+        // that dies on every write must not spin stream opens.
+        let mut reopened = false;
         // The write timeout covers the audio being written plus
         // 50 ms slack, so a slow device does not stall the caller
         // forever: duration_ns = samples / (rate * channels) * 1e9.
@@ -278,7 +349,7 @@ impl SpeakerSink for AndroidSpeaker {
             // call and holds at least `frames_left * channels`
             // samples; the stream is open and owned by this struct.
             let written = unsafe {
-                self.stream.write(
+                stream.write(
                     samples[offset..].as_ptr().cast::<c_void>(),
                     i32::try_from(frames_left).unwrap_or(i32::MAX),
                     timeout_nanos,
@@ -293,7 +364,25 @@ impl SpeakerSink for AndroidSpeaker {
                 Ok(frames) => {
                     written_frames += usize::try_from(frames).unwrap_or(0);
                 }
-                Err(error) => return Err(audio_unavailable(error)),
+                Err(error) => {
+                    if reopened {
+                        return Err(audio_unavailable(error));
+                    }
+                    reopened = true;
+                    let same_format = open_output_stream().map_or(false, |new_stream| {
+                        let (rate, stream_channels) = negotiated(&new_stream);
+                        if rate == self.sample_rate && stream_channels == self.channels {
+                            *stream = new_stream;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if same_format {
+                        continue;
+                    }
+                    return Err(audio_unavailable(error));
+                }
             }
         }
         Ok(())
