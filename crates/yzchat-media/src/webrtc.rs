@@ -897,6 +897,36 @@ mod tests {
     /// asserted here: they depend on network timing.
     #[tokio::test]
     #[allow(clippy::large_futures)]
+    async fn offer_answer_negotiates_opus_on_payload_type_111() {
+        // The pipeline hardcodes Opus PT 111 when it writes RTP
+        // (`pipeline::OPUS_PAYLOAD_TYPE`), so the SDP the stack
+        // negotiates must agree: if the offer or the answer put
+        // Opus on any other payload type, the peer's stack would
+        // not recognise our audio packets as Opus and both
+        // directions would go silent while video (PT 96) still
+        // flowed. Both directions are asserted: the offer the
+        // caller sends and the answer the callee returns.
+        let (initiator, responder, _initiator_rx, _responder_rx) = make_pair().await;
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let _video = add_video_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        assert!(
+            offer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "offer SDP must negotiate Opus on PT 111: {}",
+            offer.sdp
+        );
+        let answer = create_answer(&responder, &offer).await.unwrap();
+        assert!(
+            answer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "answer SDP must negotiate Opus on PT 111: {}",
+            answer.sdp
+        );
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
     async fn offer_answer_exchange_with_ice() {
         let (initiator, responder, mut initiator_rx, mut responder_rx) = make_pair().await;
         let audio = add_audio_track(&initiator).await.unwrap();
@@ -913,9 +943,25 @@ mod tests {
             "offer SDP: {}",
             offer.sdp
         );
+        // Opus is negotiated on payload type 111: the
+        // pipeline's Opus sender hardcodes that PT, so the SDP
+        // must agree on both sides — otherwise the peer would
+        // never deliver the audio track's packets as Opus and
+        // the call would be silent with a healthy-looking
+        // "Connected".
+        assert!(
+            offer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "offer SDP: {}",
+            offer.sdp
+        );
         let answer = create_answer(&responder, &offer).await.unwrap();
         assert_eq!(answer.sdp_type, "answer");
         assert_ne!(answer.sdp, "");
+        assert!(
+            answer.sdp.contains("a=rtpmap:111 opus/48000/2"),
+            "answer SDP: {}",
+            answer.sdp
+        );
         handle_answer(&initiator, &answer).await.unwrap();
         assert!(initiator.remote_description().await.is_some());
         assert!(responder.remote_description().await.is_some());
@@ -1232,6 +1278,550 @@ mod tests {
             [] as [i16; 0]
         );
         advancer.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Fake microphone for the end-to-end audio tests: produces
+    /// a continuous 440 Hz tone at the configured sample rate /
+    /// channel count, 20 ms a frame, and counts the frames it
+    /// produced (so the test can prove the mic kept being
+    /// drained while muted). The frame length uses the same
+    /// integer math as the real backends (`rate / 1000 * 20`),
+    /// so a 44.1 kHz mic yields 880 samples per channel — the
+    /// short frame that used to fail Opus encoding outright.
+    struct FakeToneMic {
+        phase: u32,
+        sample_rate: u32,
+        channels: u16,
+        frames_produced: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl FakeToneMic {
+        fn new() -> Self {
+            Self::with_rate(48_000, 2)
+        }
+
+        fn with_rate(sample_rate: u32, channels: u16) -> Self {
+            Self {
+                phase: 0,
+                sample_rate,
+                channels,
+                frames_produced: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            }
+        }
+
+        fn frames_produced(&self) -> Arc<std::sync::atomic::AtomicU64> {
+            Arc::clone(&self.frames_produced)
+        }
+    }
+
+    impl crate::audio::MicSource for FakeToneMic {
+        fn capture_frame(&mut self) -> crate::Result<Vec<i16>> {
+            let per_channel = usize::try_from(self.sample_rate / 1000 * 20).unwrap_or(0);
+            let channels = usize::from(self.channels);
+            let pcm: Vec<i16> = (0..per_channel)
+                .flat_map(|_| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let phase = self.phase as f32 * 440.0 * 2.0 * std::f32::consts::PI
+                        / self.sample_rate as f32;
+                    self.phase = self.phase.wrapping_add(1);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sample = (phase.sin() * 8000.0) as i16;
+                    (0..channels).map(move |_| sample)
+                })
+                .collect();
+            self.frames_produced
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(pcm)
+        }
+
+        fn frame_len(&self) -> usize {
+            usize::try_from(self.sample_rate / 1000 * 20)
+                .unwrap_or(0)
+                .saturating_mul(usize::from(self.channels))
+        }
+
+        fn input_sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        fn input_channels(&self) -> u16 {
+            self.channels
+        }
+
+        fn input_name(&self) -> Option<&str> {
+            Some("test tone mic")
+        }
+    }
+
+    /// Fake speaker for the end-to-end audio tests: records
+    /// every PCM sample handed to it, so the test can prove the
+    /// tone survived the whole chain and was played, not just
+    /// decoded.
+    struct FakeRecordingSpeaker {
+        recorded: Arc<std::sync::Mutex<Vec<i16>>>,
+    }
+
+    impl FakeRecordingSpeaker {
+        fn new() -> Self {
+            Self {
+                recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded(&self) -> Arc<std::sync::Mutex<Vec<i16>>> {
+            Arc::clone(&self.recorded)
+        }
+    }
+
+    impl crate::audio::SpeakerSink for FakeRecordingSpeaker {
+        fn play_pcm(&self, samples: &[i16]) -> crate::Result<()> {
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.extend_from_slice(samples);
+            }
+            Ok(())
+        }
+
+        fn output_name(&self) -> Option<&str> {
+            Some("test recording speaker")
+        }
+    }
+
+    /// Root-mean-square amplitude of recorded i16 samples.
+    fn recorded_rms(recorded: &std::sync::Mutex<Vec<i16>>) -> f64 {
+        let Ok(guard) = recorded.lock() else {
+            return 0.0;
+        };
+        if guard.is_empty() {
+            return 0.0;
+        }
+        let count = f64::from(u32::try_from(guard.len()).unwrap_or(u32::MAX));
+        (guard.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / count).sqrt()
+    }
+
+    /// End-to-end audio chain on the mock network, both
+    /// directions at once, with the real pipeline loops:
+    /// fake tone mic -> `mic_loop` (Opus encode + RTP) -> mock
+    /// network -> `on_track` pump -> `remote_media_loop` (Opus
+    /// decode) -> fake recording speaker. The loops start
+    /// before ICE/DTLS completes, as in production (the pipeline
+    /// starts when the call starts), so the first frames hit the
+    /// DTLS window and are dropped — the tone must still arrive
+    /// once DTLS completes, proving the window only eats the
+    /// start of a call, never the whole call. `with_video`
+    /// adds VP8 tracks on both sides first, so the same chain is
+    /// proven for a video call's audio: adding video must not
+    /// drop, mute, or starve the audio track.
+    // The helper drives both directions, both pipelines, and
+    // both wait loops; splitting it would scatter that setup
+    // across helpers and make the assertions harder to follow.
+    #[allow(clippy::large_futures)]
+    #[allow(clippy::too_many_lines)]
+    async fn run_full_audio_chain(with_video: bool) {
+        use crate::pipeline::{mic_loop, remote_media_loop, MediaPipeline};
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        if with_video {
+            let _initiator_video = add_video_track(&initiator.pc).await.unwrap();
+            let _responder_video = add_video_track(&responder.pc).await.unwrap();
+        }
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        assert_eq!(
+            offer.sdp.contains("m=video"),
+            with_video,
+            "offer SDP: {}",
+            offer.sdp
+        );
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+
+        let initiator_pipeline = MediaPipeline::new_for_test();
+        let responder_pipeline = MediaPipeline::new_for_test();
+        let initiator_mic = FakeToneMic::new();
+        let responder_mic = FakeToneMic::new();
+        let initiator_mic_frames = initiator_mic.frames_produced();
+        let responder_mic_frames = responder_mic.frames_produced();
+        let initiator_speaker = Arc::new(FakeRecordingSpeaker::new());
+        let responder_speaker = Arc::new(FakeRecordingSpeaker::new());
+        let initiator_recorded = initiator_speaker.recorded();
+        let responder_recorded = responder_speaker.recorded();
+
+        let runtime = tokio::runtime::Handle::current();
+        let initiator_ssrc = initiator_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        let responder_ssrc = responder_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        // Microphone loops on blocking threads, as in
+        // production (`MediaPipeline::start` spawns plain
+        // threads for them); remote-audio loops as tasks.
+        let initiator_mic_task = {
+            let pipeline = Arc::clone(&initiator_pipeline);
+            let track = Arc::clone(&initiator_audio);
+            let handle = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                mic_loop(
+                    pipeline,
+                    Box::new(initiator_mic),
+                    track,
+                    initiator_ssrc,
+                    &handle,
+                );
+            })
+        };
+        let responder_mic_task = {
+            let pipeline = Arc::clone(&responder_pipeline);
+            let track = Arc::clone(&responder_audio);
+            let handle = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                mic_loop(
+                    pipeline,
+                    Box::new(responder_mic),
+                    track,
+                    responder_ssrc,
+                    &handle,
+                );
+            })
+        };
+        let initiator_remote_task = {
+            let pipeline = Arc::clone(&initiator_pipeline);
+            let sink = initiator.sink.clone();
+            let speaker = Arc::clone(&initiator_speaker) as Arc<dyn crate::audio::SpeakerSink>;
+            // This chain sends no video (no VP8 encoder runs
+            // here), so the decode task has nothing to do: the
+            // receiver is dropped and the loop drops any frame
+            // that ever arrives. The decode task itself is
+            // covered by the pipeline tests.
+            let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            drop(video_frame_rx);
+            tokio::spawn(async move {
+                remote_media_loop(pipeline, sink, Some(speaker), video_frame_tx).await;
+            })
+        };
+        let responder_remote_task = {
+            let pipeline = Arc::clone(&responder_pipeline);
+            let sink = responder.sink.clone();
+            let speaker = Arc::clone(&responder_speaker) as Arc<dyn crate::audio::SpeakerSink>;
+            let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            drop(video_frame_rx);
+            tokio::spawn(async move {
+                remote_media_loop(pipeline, sink, Some(speaker), video_frame_tx).await;
+            })
+        };
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "mock pair never reached ICE Connected"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "mock pair never reached DTLS Connected"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        // Wait for the tone to arrive at both speakers (10 s
+        // deadline): each side must have played real tone PCM,
+        // not just counted a packet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let initiator_rms = recorded_rms(&initiator_recorded);
+            let responder_rms = recorded_rms(&responder_recorded);
+            if initiator_rms > 1000.0 && responder_rms > 1000.0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tone never arrived: initiator RMS {initiator_rms}, responder RMS {responder_rms}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Both directions really sent and received: the mic was
+        // drained, Opus packets left on the audio track, and the
+        // remote loop decoded them.
+        assert!(
+            initiator_mic_frames.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "initiator mic was never drained"
+        );
+        assert!(
+            responder_mic_frames.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "responder mic was never drained"
+        );
+        assert!(
+            initiator_pipeline.stats().sent_audio_packets >= 1,
+            "initiator sent no audio packets"
+        );
+        assert!(
+            responder_pipeline.stats().sent_audio_packets >= 1,
+            "responder sent no audio packets"
+        );
+        assert!(
+            initiator_pipeline.stats().remote_audio_frames >= 1,
+            "initiator decoded no remote audio"
+        );
+        assert!(
+            responder_pipeline.stats().remote_audio_frames >= 1,
+            "responder decoded no remote audio"
+        );
+        advancer.abort();
+        initiator_pipeline.stop();
+        responder_pipeline.stop();
+        initiator_mic_task.abort();
+        responder_mic_task.abort();
+        initiator_remote_task.abort();
+        responder_remote_task.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Audio-only call: the full chain carries a live tone both
+    /// ways.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_full_audio_chain_audio_call_carries_tone() {
+        run_full_audio_chain(false).await;
+    }
+
+    /// Video call: the full chain carries a live tone both ways
+    /// with VP8 tracks negotiated — adding video must not drop
+    /// the audio.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_full_audio_chain_video_call_carries_tone() {
+        run_full_audio_chain(true).await;
+    }
+
+    /// A 44.1 kHz microphone sends audio: the frame length uses
+    /// the backends' integer math (`44100 / 1000 * 20` = 880
+    /// samples per channel), which resamples to 957 frames at
+    /// 48 kHz — not a valid Opus frame size, so `encode_pcm`
+    /// used to reject every outbound frame and a call on such
+    /// a device was silently one-way (the mic was drained, the
+    /// counters stayed at zero, no error anywhere). The mic
+    /// loop must normalise the frame first (`opus_frame_20ms`),
+    /// so packets leave, the peer hears the tone, and no encode
+    /// error is counted. Same mechanism as a 22.05 kHz mic.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_44khz_mic_sends_audio() {
+        use crate::pipeline::{mic_loop, remote_media_loop, MediaPipeline};
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let _responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+
+        let pipeline = MediaPipeline::new_for_test();
+        let responder_pipeline = MediaPipeline::new_for_test();
+        let responder_speaker = Arc::new(FakeRecordingSpeaker::new());
+        let responder_recorded = responder_speaker.recorded();
+        let runtime = tokio::runtime::Handle::current();
+        let ssrc = initiator_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        let pipeline_for_loop = Arc::clone(&pipeline);
+        let track = Arc::clone(&initiator_audio);
+        let handle = runtime.clone();
+        let mic_task = tokio::task::spawn_blocking(move || {
+            mic_loop(
+                pipeline_for_loop,
+                Box::new(FakeToneMic::with_rate(44_100, 2)),
+                track,
+                ssrc,
+                &handle,
+            );
+        });
+        let responder_remote_task = {
+            let pipeline = Arc::clone(&responder_pipeline);
+            let sink = responder.sink.clone();
+            let speaker = Arc::clone(&responder_speaker) as Arc<dyn crate::audio::SpeakerSink>;
+            let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            drop(video_frame_rx);
+            tokio::spawn(async move {
+                remote_media_loop(pipeline, sink, Some(speaker), video_frame_tx).await;
+            })
+        };
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "mock pair never reached ICE Connected"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "mock pair never reached DTLS Connected"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = pipeline.stats();
+            if stats.sent_audio_packets >= 5 && responder_pipeline.stats().remote_audio_frames >= 1
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "44.1 kHz mic sent nothing: stats {stats:?}, responder heard {}",
+                responder_pipeline.stats().remote_audio_frames
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            pipeline.stats().mic_encode_errors,
+            0,
+            "44.1 kHz frames must encode: {:?}",
+            pipeline.stats()
+        );
+        assert_eq!(
+            pipeline.stats().mic_capture_errors,
+            0,
+            "44.1 kHz mic must not fail capture: {:?}",
+            pipeline.stats()
+        );
+        assert!(
+            recorded_rms(&responder_recorded) > 1000.0,
+            "peer heard no tone from the 44.1 kHz mic"
+        );
+        advancer.abort();
+        pipeline.stop();
+        responder_pipeline.stop();
+        mic_task.abort();
+        responder_remote_task.abort();
+        initiator.pc.close().await.unwrap();
+        responder.pc.close().await.unwrap();
+    }
+
+    /// Stops a mute-test mic pipeline when dropped, so a failing
+    /// assertion mid-test can never leave the `mic_loop` blocking
+    /// thread running: `pipeline.stop()` is what makes the loop
+    /// exit, and without it the tokio runtime shutdown hangs
+    /// waiting for the blocking thread. The normal path drops the
+    /// guard at the end of the test (same stop + abort); the
+    /// panic path drops it during unwind.
+    struct MicMuteTestTeardown {
+        pipeline: Arc<crate::pipeline::MediaPipeline>,
+        mic_task: tokio::task::JoinHandle<()>,
+        advancer: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl MicMuteTestTeardown {
+        fn new(
+            pipeline: Arc<crate::pipeline::MediaPipeline>,
+            mic_task: tokio::task::JoinHandle<()>,
+        ) -> Self {
+            Self {
+                pipeline,
+                mic_task,
+                advancer: None,
+            }
+        }
+    }
+
+    impl Drop for MicMuteTestTeardown {
+        fn drop(&mut self) {
+            self.pipeline.stop();
+            self.mic_task.abort();
+            if let Some(advancer) = &self.advancer {
+                advancer.abort();
+            }
+        }
+    }
+
+    /// Mute stops the send but keeps draining the mic, so
+    /// un-muting is instant and no stale audio is sent: on a
+    /// connected mock pair, muting freezes `sent_audio_packets`
+    /// while the mic frame counter keeps growing, and un-muting
+    /// resumes sending.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn mock_mute_freezes_send_but_keeps_draining_mic() {
+        use crate::pipeline::{mic_loop, MediaPipeline};
+        let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
+        let mut initiator = make_mock_peer(&network).await;
+        let mut responder = make_mock_peer(&network).await;
+        let initiator_audio = add_audio_track(&initiator.pc).await.unwrap();
+        let _responder_audio = add_audio_track(&responder.pc).await.unwrap();
+        let offer = create_offer(&initiator.pc).await.unwrap();
+        let answer = create_answer(&responder.pc, &offer).await.unwrap();
+        handle_answer(&initiator.pc, &answer).await.unwrap();
+        let pipeline = MediaPipeline::new_for_test();
+        let mic = FakeToneMic::new();
+        let mic_frames = mic.frames_produced();
+        let runtime = tokio::runtime::Handle::current();
+        let ssrc = initiator_audio
+            .ssrcs()
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        let pipeline_for_loop = Arc::clone(&pipeline);
+        let track = Arc::clone(&initiator_audio);
+        let handle = runtime.clone();
+        let mic_task = tokio::task::spawn_blocking(move || {
+            mic_loop(pipeline_for_loop, Box::new(mic), track, ssrc, &handle);
+        });
+        // Teardown guard: stops the mic loop even if an assert
+        // below panics (see `MicMuteTestTeardown`).
+        let mut teardown = MicMuteTestTeardown::new(Arc::clone(&pipeline), mic_task);
+        assert!(
+            drive_mock_pair(&mut initiator, &mut responder).await,
+            "mock pair never reached ICE Connected"
+        );
+        assert!(
+            drive_mock_pair_dtls(&mut initiator, &mut responder).await,
+            "mock pair never reached DTLS Connected"
+        );
+        let advancer = spawn_clock_advancer(&initiator.rt, &responder.rt);
+        teardown.advancer = Some(advancer);
+        // Let a few frames flow first: the send path is proven
+        // live before mute is applied.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pipeline.stats().sent_audio_packets < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "audio never started flowing before mute"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        pipeline.set_muted(true);
+        assert!(pipeline.is_muted());
+        let sent_while_muted = pipeline.stats().sent_audio_packets;
+        let frames_while_muted = mic_frames.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            pipeline.stats().sent_audio_packets,
+            sent_while_muted,
+            "muted mic still sent audio packets"
+        );
+        assert!(
+            mic_frames.load(std::sync::atomic::Ordering::Relaxed) > frames_while_muted,
+            "muted mic stopped being drained"
+        );
+        pipeline.set_muted(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pipeline.stats().sent_audio_packets <= sent_while_muted {
+            assert!(
+                Instant::now() < deadline,
+                "audio did not resume after un-mute"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The guard owns the stop + abort: dropping it here
+        // stops the mic loop and aborts its tasks before the
+        // peer connections close.
+        drop(teardown);
         initiator.pc.close().await.unwrap();
         responder.pc.close().await.unwrap();
     }
