@@ -70,6 +70,11 @@ robius-file-picker = "0.3.1"
 # fax/tiff decoders) into the APK for nothing.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 png = "0.18"
+# Image decoding for formats Slint's bundled `image` build does
+# not cover (GIF: Slint enables only PNG + JPEG — see
+# `decode_image_bytes`). Default features off, only the formats
+# the UI previews; pure Rust, no native deps.
+image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg"] }
 # QR decoding for the camera scanner (`src/qr_scan.rs`): `rqrr`
 # 0.10 is pure Rust (detects + decodes QR codes from a grayscale
 # buffer, no `image` crate needed — default features off, so the
