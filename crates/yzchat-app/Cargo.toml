@@ -70,6 +70,16 @@ robius-file-picker = "0.3.1"
 # fax/tiff decoders) into the APK for nothing.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 png = "0.18"
+# QR decoding for the camera scanner (`src/qr_scan.rs`): `rqrr`
+# 0.10 is pure Rust (detects + decodes QR codes from a grayscale
+# buffer, no `image` crate needed — default features off, so the
+# optional `image` dependency is not pulled in). Its only
+# transitive dependencies are `g2p` (Reed–Solomon, pure Rust, one
+# proc-macro helper) and `lru` over `hashbrown` (pure Rust): no C
+# library, no JNI, nothing that can break the Android (aarch64)
+# build — verified with `cargo tree -p rqrr` (no `image`, no
+# native crates in its tree).
+rqrr = { version = "0.10", default-features = false }
 
 [build-dependencies]
 slint-build = "1.19"
@@ -207,6 +217,11 @@ categories = ["android.intent.category.LAUNCHER"]
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = "3"
+# Temporary diagnostic only (settings blank-page geometry test):
+# headless Slint testing backend + element search API. The
+# `renderer-software` feature turns on headless rendering so
+# `Window::take_snapshot()` paints for real.
+i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
 
 [lints]
 workspace = true
