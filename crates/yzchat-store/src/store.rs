@@ -7,8 +7,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
 
 use crate::records::{
-    ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord, ReactionRecord,
-    SettingsRecord,
+    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, ReactionRecord, SettingsRecord,
 };
 use crate::Result;
 
@@ -710,24 +709,6 @@ impl Store {
             }
         }
         Ok(media)
-    }
-
-    /// Store a group.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn put_group(&self, group: &GroupRecord) -> Result<()> {
-        self.put(GROUPS, &group.id, group)
-    }
-
-    /// List all groups.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    pub fn list_groups(&self) -> Result<Vec<GroupRecord>> {
-        self.list(GROUPS)
     }
 
     /// Store a media record.
