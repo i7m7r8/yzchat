@@ -565,6 +565,20 @@ static MULTICAST_LOCK: std::sync::Mutex<
     Option<jni::objects::Global<jni::objects::JObject<'static>>>,
 > = std::sync::Mutex::new(None);
 
+/// Whether the Wi-Fi multicast lock is currently held (see
+/// [`acquire_multicast_lock`]). The app reports this alongside the
+/// mDNS daemon status (`yzchat_p2p::discovery::MdnsStatus`): the
+/// daemon can be up and joined while the lock is missing, and on
+/// Android that combination discovers nothing — the Wi-Fi stack
+/// drops every multicast packet without the lock, with no error
+/// anywhere. Returns `false` on a poisoned lock mutex (treated as
+/// "not held").
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn multicast_lock_held() -> bool {
+    MULTICAST_LOCK.lock().is_ok_and(|guard| guard.is_some())
+}
+
 /// Acquire the Wi-Fi multicast lock for mDNS discovery. Returns
 /// `true` when the lock is held afterwards (including when it was
 /// already held). Returns `false` when the activity is not
@@ -579,9 +593,14 @@ pub fn acquire_multicast_lock() -> bool {
         }
     }
     let Some(app) = android_app() else {
+        eprintln!(
+            "yzchat: cannot acquire multicast lock: Android app not published yet \
+             (set_android_app was not called before mDNS started)"
+        );
         return false;
     };
     let Some(vm) = java_vm(&app) else {
+        eprintln!("yzchat: cannot acquire multicast lock: no JavaVM available");
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
