@@ -123,6 +123,20 @@ impl Envelope {
             reaction: Some(reaction),
         }
     }
+
+    /// Create an envelope carrying a typing indicator.
+    #[must_use]
+    pub fn for_typing(sender: String, typing: TypingIndicator) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id: typing.conversation_id,
+            message: None,
+            receipt: None,
+            typing: Some(typing),
+            reaction: None,
+        }
+    }
 }
 
 /// Encrypt an envelope with a 32-byte session key.
