@@ -56,7 +56,7 @@ use yzchat_media::{
 };
 use yzchat_messaging::{
     Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
-    Receipt,
+    Receipt, TypingIndicator,
 };
 use yzchat_p2p::{
     advertise_port, safety_number_for_invite, safety_number_from_public_identity, HandshakeFrame,
@@ -991,6 +991,14 @@ enum NodeRequest {
         emoji: String,
         added: bool,
     },
+    /// Send a typing indicator to a peer (best-effort,
+    /// fire-and-forget, like a reaction): a failure only means
+    /// the peer does not see "typing…" this time.
+    SendTyping {
+        addr: iroh::EndpointAddr,
+        conversation_id: Uuid,
+        typing: bool,
+    },
 }
 
 /// Header frame sent before the chunks of a file transfer.
@@ -1068,6 +1076,17 @@ pub struct AppState {
     pending_handshake_frames: Mutex<HashMap<String, Vec<u8>>>,
     /// Peers with a handshake Initiate sent and a Respond awaited.
     handshake_inflight: Mutex<HashSet<String>>,
+    /// Typing indicators received from peers, keyed by
+    /// conversation id: (peer's display name, when it arrived).
+    /// A peer is shown as typing for 6 s after its last
+    /// `typing: true` frame, or until a `typing: false` frame
+    /// clears it (see [`sync_typing_ui`]).
+    peer_typing: Mutex<HashMap<Uuid, (String, std::time::Instant)>>,
+    /// Last typing indicator we sent: (conversation, typing,
+    /// when). Throttles repeat `typing: true` frames while the
+    /// user keeps typing, so the peer is not sent one frame per
+    /// keystroke (see [`send_typing`]).
+    typing_sent: Mutex<Option<(Uuid, bool, std::time::Instant)>>,
     /// Group keys waiting for a 1:1 session with the member:
     /// (group id, member peer id). Flushed when a handshake with
     /// that member completes.
@@ -1183,7 +1202,17 @@ impl AppState {
         if self.node_tx.send(request).await.is_err() {
             return false;
         }
-        done_rx.await.unwrap_or(false)
+        // Bound the wait: the node task dials the peer to send, and
+        // a dial to an unreachable peer can take seconds; without a
+        // timeout a caller waiting here would hang indefinitely.
+        // The node task keeps the request and may still complete
+        // it — the caller just stops waiting and treats the send
+        // as unconfirmed.
+        tokio::time::timeout(std::time::Duration::from_secs(10), done_rx)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or(false)
     }
 
     /// Send a text message through the node task (ratchet
@@ -1207,9 +1236,22 @@ impl AppState {
             if self.node_tx.send(request).await.is_err() {
                 return Some("P2P node task is not running".to_string());
             }
-            done_rx
-                .await
-                .unwrap_or(Some("P2P node task stopped while sending".to_string()))
+            // Bound the wait like `send_envelope_async`: the node
+            // task's dial has no timeout of its own, and an
+            // unbounded wait here used to freeze the UI thread.
+            // The message was already persisted as Queued before
+            // the dial, so timing out here only reports it queued;
+            // the node task may still deliver it, and the offline
+            // queue flush retries it.
+            match tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await {
+                Ok(received) => {
+                    received.unwrap_or(Some("P2P node task stopped while sending".to_string()))
+                }
+                Err(_) => Some(
+                    "P2P send timed out after 10s — the message stays Queued and the queue flush retries it"
+                        .to_string(),
+                ),
+            }
         })
     }
 }
@@ -2490,26 +2532,37 @@ fn wire_group_form(app: &AppWindow, state: &Arc<AppState>) {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        match create_group(&state_clone, name.as_str(), members) {
-            Ok(conversation) => {
-                clear_error(&weak);
-                if let Ok(mut draft) = state_clone.group_draft_members.lock() {
-                    draft.clear();
-                }
-                if let Ok(mut draft_id) = state_clone.group_draft_id.lock() {
-                    *draft_id = None;
-                }
-                if let Some(app) = weak.upgrade() {
+        // `create_group` distributes the group key to every member
+        // (`establish_peer_session` + `send_envelope`, which blocks
+        // on each dial): a group with slow or unreachable members
+        // would freeze the UI for seconds. Run it on a worker
+        // thread; the UI thread only clears the form and refreshes.
+        let name = name.to_string();
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || create_group(&state_for_work, name.as_str(), members),
+            move |app, result| match result {
+                Ok(conversation) => {
+                    clear_error(&weak_for_done);
+                    if let Ok(mut draft) = state_for_done.group_draft_members.lock() {
+                        draft.clear();
+                    }
+                    if let Ok(mut draft_id) = state_for_done.group_draft_id.lock() {
+                        *draft_id = None;
+                    }
                     app.set_group_name_input(SharedString::from(""));
                     app.set_group_editing_id(SharedString::from(""));
                     app.set_current_chat(SharedString::from(conversation.title));
-                    refresh_chats(&app, &state_clone);
-                    refresh_messages(&app, &state_clone);
-                    refresh_groups(&app, &state_clone);
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
+                    refresh_groups(app, &state_for_done);
                 }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -2577,38 +2630,40 @@ fn wire_group_edit(app: &AppWindow, state: &Arc<AppState>) {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let current = state_clone.session.group_members(id).unwrap_or_default();
-        let mut result: anyhow::Result<()> = Ok(());
-        for member in current
-            .iter()
-            .filter(|member| *member != &state_clone.local_peer_id)
-        {
-            if !draft.contains(member) {
-                if let Err(e) = remove_group_member(&state_clone, id, member) {
-                    result = Err(e);
-                    break;
-                }
-            }
-        }
-        if result.is_ok() {
-            for member in &draft {
-                if !current.contains(member) {
-                    if let Err(e) = add_group_member(&state_clone, id, member) {
-                        result = Err(e);
-                        break;
+        // Adding/removing a member rotates the group key and
+        // distributes it (`send_envelope` blocks on each dial):
+        // run the whole member update on a worker thread so it
+        // cannot freeze the UI.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || -> anyhow::Result<()> {
+                for member in current
+                    .iter()
+                    .filter(|member| *member != &state_for_work.local_peer_id)
+                {
+                    if !draft.contains(member) {
+                        remove_group_member(&state_for_work, id, member)?;
                     }
                 }
-            }
-        }
-        match result {
-            Ok(()) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    refresh_chats(&app, &state_clone);
-                    refresh_groups(&app, &state_clone);
+                for member in &draft {
+                    if !current.contains(member) {
+                        add_group_member(&state_for_work, id, member)?;
+                    }
                 }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
+                Ok(())
+            },
+            move |app, result| match result {
+                Ok(()) => {
+                    clear_error(&weak_for_done);
+                    refresh_chats(app, &state_for_done);
+                    refresh_groups(app, &state_for_done);
+                }
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            },
+        );
     });
 }
 
@@ -2617,19 +2672,28 @@ fn wire_group_edit(app: &AppWindow, state: &Arc<AppState>) {
 fn wire_lan_peers(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_add_lan_peer(
-        move |peer_id| match add_lan_peer(&state_clone, peer_id.as_str()) {
-            Ok(()) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    refresh_chats(&app, &state_clone);
-                    refresh_messages(&app, &state_clone);
-                    refresh_lan_peers(&app, &state_clone);
+    app.on_add_lan_peer(move |peer_id| {
+        // `add_lan_peer` funnels into `add_contact`, which dials
+        // the peer (see `on_add_contact`): run it on a worker
+        // thread so tapping a LAN peer cannot freeze the UI.
+        let peer_id = peer_id.to_string();
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || add_lan_peer(&state_for_work, peer_id.as_str()),
+            move |app, result| match result {
+                Ok(()) => {
+                    clear_error(&weak_for_done);
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
+                    refresh_lan_peers(app, &state_for_done);
                 }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        },
-    );
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            },
+        );
+    });
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -2668,10 +2732,11 @@ fn clear_error(weak: &Weak<AppWindow>) {
 }
 
 /// Show a busy / progress line in the UI (cleared with
-/// [`clear_busy`]). Slint callbacks run on the UI thread, so a busy
-/// line set around a blocking send or import is state the user can
-/// see before and after the work, even though it cannot animate
-/// while the UI thread itself is busy.
+/// [`clear_busy`]). Set it on the UI thread before handing the real
+/// work to [`run_in_background`]: because the UI thread is free
+/// while the worker runs, the line actually paints and the app
+/// stays responsive, instead of freezing with the text invisible
+/// until the work finishes.
 fn set_busy(weak: &Weak<AppWindow>, text: &str) {
     if let Some(app) = weak.upgrade() {
         app.set_busy_text(SharedString::from(text));
@@ -2683,6 +2748,54 @@ fn clear_busy(weak: &Weak<AppWindow>) {
     if let Some(app) = weak.upgrade() {
         app.set_busy_text(SharedString::from(""));
     }
+}
+
+/// Run `work` on a dedicated background thread and deliver its
+/// result to `done` on the Slint UI thread.
+///
+/// ANR fix: Slint callbacks run on the UI thread, and several of
+/// them used to do seconds-long blocking work inline — Argon2id key
+/// derivation (setting the identity passphrase runs it twice, once
+/// to check the current passphrase and once to wrap the key;
+/// backup export/import run it once each), the file picker's
+/// `rx.recv()` wait (export, import and media pick: unbounded,
+/// the user can spend minutes in the system picker), and
+/// `Runtime::block_on` dials (`send_envelope` /
+/// `send_text_via_node`, and WebRTC call setup). Android raises
+/// "app isn't responding" after ~5 s of an unresponsive main
+/// thread, which is what happened on the Settings page while the
+/// user was at the backup-passphrase area. Nothing in `work` may
+/// touch the `AppWindow`; everything UI-facing happens in `done`,
+/// which runs via `invoke_from_event_loop`. This mirrors the
+/// unlock flow (`run_unlock_flow`), which already used this
+/// thread-then-repaint shape for its Argon2id work.
+fn run_in_background<T: Send + 'static>(
+    weak: Weak<AppWindow>,
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&AppWindow, T) + Send + 'static,
+) {
+    run_in_background_with_deliver(work, move |result| {
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                done(&app, result);
+            }
+        });
+    });
+}
+
+/// Testable core of [`run_in_background`]: the work runs on a fresh
+/// thread and `deliver` receives its result from that thread. The
+/// real helper's `deliver` posts to the Slint event loop; tests
+/// pass a channel sender instead, so the handoff is checkable
+/// without a running UI.
+fn run_in_background_with_deliver<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    deliver: impl FnOnce(T) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let result = work();
+        deliver(result);
+    });
 }
 
 /// Strip the " (N chunks)" suffix media messages carry in their
@@ -3226,7 +3339,7 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
         if let Some(path) = &media.local_path {
             let path = Path::new(path);
             if media.size_bytes <= 8 * 1024 * 1024 && path.exists() {
-                if let Ok(image) = Image::load_from_path(path) {
+                if let Some(image) = load_image_path(path) {
                     return image;
                 }
             }
@@ -3240,7 +3353,7 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
                 };
                 let ext = if record.kind == "gif" { "gif" } else { "png" };
                 if let Ok(bytes) = asset_bytes(subdir, name) {
-                    if let Ok(image) = Image::load_from_data(&bytes, Some(ext)) {
+                    if let Some(image) = load_image_bytes(&bytes, Some(ext)) {
                         return image;
                     }
                 }
@@ -3473,6 +3586,7 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
 /// the sender's name and a snippet, never a UUID; senders show
 /// the contact display name; reactions are their own field.
 fn refresh_messages(app: &AppWindow, state: &AppState) {
+    sync_typing_ui(app, state);
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -4015,6 +4129,59 @@ fn asset_names(subdir: &str, extension: &str) -> Vec<String> {
     names
 }
 
+/// Decode image bytes with the `image` crate into a Slint image
+/// from raw RGBA pixels. This is the fallback for formats Slint's
+/// own loader does not cover: Slint's bundled `image` build
+/// enables only PNG + JPEG, so GIFs (the shipped GIF assets and
+/// received `.gif` files) fail there with "The image format Gif
+/// is not supported" and render as empty rows. First frame only —
+/// enough for a thumbnail / preview; animated GIFs are not
+/// animated in the UI. Returns `None` when the bytes are not a
+/// decodable image.
+fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), width, height);
+    Some(Image::from_rgba8(buffer))
+}
+
+/// Load an image from bytes for the UI: Slint's loader first
+/// (PNG / JPEG, the formats it covers), the Rust decoder as a
+/// fallback. GIFs skip Slint's loader outright — it only logs a
+/// decode error for them — and go straight to the fallback.
+fn load_image_bytes(bytes: &[u8], format: Option<&str>) -> Option<Image> {
+    if format != Some("gif") {
+        if let Ok(image) = Image::load_from_data(bytes, format) {
+            if image.size().width > 0 && image.size().height > 0 {
+                return Some(image);
+            }
+        }
+    }
+    decode_image_bytes(bytes)
+}
+
+/// Load an image from a file for the UI, with the same GIF
+/// fallback as [`load_image_bytes`].
+fn load_image_path(path: &Path) -> Option<Image> {
+    if path.extension().is_some_and(|ext| ext == "gif") {
+        return std::fs::read(path)
+            .ok()
+            .and_then(|bytes| decode_image_bytes(&bytes));
+    }
+    if let Ok(image) = Image::load_from_path(path) {
+        if image.size().width > 0 && image.size().height > 0 {
+            return Some(image);
+        }
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| decode_image_bytes(&bytes))
+}
+
 /// Picker rows for one shipped asset pack: the full file name (what
 /// is sent), a human label with the extension stripped, and a real
 /// thumbnail image loaded from the asset bytes when one decodes.
@@ -4028,7 +4195,7 @@ fn asset_items(subdir: &str, extension: &str) -> Vec<AssetItem> {
                 .to_string();
             let (image, has_image) = asset_bytes(subdir, &name)
                 .ok()
-                .and_then(|bytes| Image::load_from_data(&bytes, Some(extension)).ok())
+                .and_then(|bytes| load_image_bytes(&bytes, Some(extension)))
                 .map_or((Image::default(), false), |image| {
                     let has_image = image.size().width > 0 && image.size().height > 0;
                     (image, has_image)
@@ -4239,6 +4406,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         mdns_lock_held: Mutex::new(true),
         pending_handshake_frames: Mutex::new(HashMap::new()),
         handshake_inflight: Mutex::new(HashSet::new()),
+        peer_typing: Mutex::new(HashMap::new()),
+        typing_sent: Mutex::new(None),
         pending_group_keys: Mutex::new(Vec::new()),
         group_draft_members: Mutex::new(Vec::new()),
         group_draft_id: Mutex::new(None),
@@ -4758,7 +4927,12 @@ pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
 
 /// Handle one incoming P2P frame: try a media chunk first, then a
 /// messaging envelope. Returns `true` when the UI should refresh.
-async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: IncomingFrame) -> bool {
+async fn handle_incoming_frame(
+    state: &Arc<AppState>,
+    node: &Node,
+    frame: IncomingFrame,
+    weak: &Weak<AppWindow>,
+) -> bool {
     // Blocked peers are dropped before anything else: no call,
     // media, handshake or message from them is processed.
     if is_blocked(state, &frame.peer.to_string()) {
@@ -4831,7 +5005,16 @@ async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: Incomi
         return false;
     }
     match state.session.handle_frame(frame) {
-        Ok(Some(message)) => {
+        Ok(handled) => {
+            if let Some(typing) = handled.typing {
+                record_peer_typing(state, weak, &typing);
+                return true;
+            }
+            let Some(message) = handled.message else {
+                // A receipt or reaction: applied to the store by
+                // `handle_frame`, nothing to show.
+                return true;
+            };
             let peer = message.sender_id.clone();
             let conversation_id = message.conversation_id;
             ensure_conversation(state, &conversation_id.to_string(), &peer);
@@ -4860,11 +5043,129 @@ async fn handle_incoming_frame(state: &Arc<AppState>, node: &Node, frame: Incomi
             }
             true
         }
-        Ok(None) => true,
         Err(e) => {
             warn!("incoming frame rejected: {e}");
             false
         }
+    }
+}
+
+/// How long a peer is shown as typing after its last
+/// `typing: true` frame.
+const TYPING_INDICATOR_TTL: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Record a typing indicator from a peer: a `typing: true` frame
+/// stores the peer (display name + arrival time) for the
+/// conversation; a `typing: false` frame removes it. The chat
+/// view refreshes right away (the node task refreshes after this
+/// returns); the indicator also clears on its own if the peer
+/// goes quiet without sending `typing: false` — a thread wakes
+/// after the TTL and re-syncs, which drops the stale entry.
+fn record_peer_typing(state: &Arc<AppState>, weak: &Weak<AppWindow>, typing: &TypingIndicator) {
+    let conversation_id = typing.conversation_id;
+    if typing.typing {
+        let name = display_name_for(state, &typing.peer_id);
+        if let Ok(mut guard) = state.peer_typing.lock() {
+            guard.insert(conversation_id, (name, std::time::Instant::now()));
+        }
+        let weak = weak.clone();
+        let state_clone = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(TYPING_INDICATOR_TTL);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    sync_typing_ui(&app, &state_clone);
+                }
+            });
+        });
+    } else if let Ok(mut guard) = state.peer_typing.lock() {
+        guard.remove(&conversation_id);
+    }
+}
+
+/// Sync the "X is typing…" line under the chat header with the
+/// recorded peer typing state: shown only for the open
+/// conversation, only while typing indicators are enabled, and
+/// only while the indicator is fresh (a stale one is dropped
+/// here, so a peer that vanished mid-typing stops showing).
+fn sync_typing_ui(app: &AppWindow, state: &AppState) {
+    let text = (|| -> Option<String> {
+        if !state
+            .store
+            .settings()
+            .is_ok_and(|settings| settings.typing_indicators)
+        {
+            return None;
+        }
+        let conversation_id = state
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)?;
+        let mut guard = state.peer_typing.lock().ok()?;
+        let (name, when) = guard.get(&conversation_id)?.clone();
+        if when.elapsed() > TYPING_INDICATOR_TTL {
+            guard.remove(&conversation_id);
+            return None;
+        }
+        Some(format!("{name} is typing…"))
+    })()
+    .unwrap_or_default();
+    app.set_typing_text(SharedString::from(text));
+}
+
+/// Send our typing state to the peer of the open direct chat,
+/// best-effort and throttled: repeat `typing: true` frames go out
+/// at most once every 5 s while the user keeps typing; a change
+/// (start / stop) always goes out at once. Does nothing when
+/// typing indicators are off, when no direct chat is open, or
+/// when the peer has no known address — the indicator is purely
+/// informational, so a failure is only logged, never shown as an
+/// error.
+fn send_typing(state: &AppState, typing: bool) {
+    if !state
+        .store
+        .settings()
+        .is_ok_and(|settings| settings.typing_indicators)
+    {
+        return;
+    }
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        return;
+    };
+    let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) else {
+        return;
+    };
+    let Some(addr) = state.peer_addr(&peer_id) else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = state.typing_sent.lock() {
+        if let Some((sent_conv, sent_typing, sent_at)) = *guard {
+            if sent_conv == conversation_id
+                && sent_typing == typing
+                && sent_at.elapsed() < Duration::from_secs(5)
+            {
+                return;
+            }
+        }
+        *guard = Some((conversation_id, typing, now));
+    }
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendTyping {
+            addr,
+            conversation_id,
+            typing,
+        })
+        .is_err()
+    {
+        warn!("typing indicator could not be queued for sending");
     }
 }
 
@@ -5116,6 +5417,24 @@ async fn node_task(
                         warn!("reaction to {message_id} could not be sent: {e}");
                     }
                 }
+                NodeRequest::SendTyping {
+                    addr,
+                    conversation_id,
+                    typing,
+                } => {
+                    let indicator = TypingIndicator {
+                        conversation_id,
+                        peer_id: state.local_peer_id.clone(),
+                        typing,
+                    };
+                    if let Err(e) = state
+                        .session
+                        .send_typing_via_node(&node, addr, indicator)
+                        .await
+                    {
+                        warn!("typing indicator could not be sent: {e}");
+                    }
+                }
             }
         }
         // Poll the call and mDNS state (cheap checks, throttled
@@ -5183,7 +5502,7 @@ async fn node_task(
         }
         match tokio::time::timeout(std::time::Duration::from_millis(50), node.next_frame()).await {
             Ok(Some(frame)) => {
-                if handle_incoming_frame(&state, &node, frame).await {
+                if handle_incoming_frame(&state, &node, frame, &weak).await {
                     // A frame from a peer means the peer is
                     // reachable: flush the offline queue to it
                     // (throttled to once per 5 s).
@@ -5243,21 +5562,37 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             return;
         }
         set_busy(&weak, "Sending…");
-        match send_text_message(&state_clone, &text) {
-            Ok(()) => {
-                clear_error(&weak);
-                clear_busy(&weak);
-                if let Some(app) = weak.upgrade() {
-                    refresh_chats(&app, &state_clone);
-                    refresh_messages(&app, &state_clone);
-                    app.set_message_input(SharedString::from(""));
+        // `send_text_message` dials the peer through the node task
+        // (`send_text_via_node` blocks on the send, bounded by a
+        // 10 s timeout) and the dial can take seconds: it must not
+        // run on the UI thread. The worker sends; the UI thread
+        // only refreshes and clears the input on success, so a
+        // failed send keeps the text for a retry.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || send_text_message(&state_for_work, &text),
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    Ok(()) => {
+                        clear_error(&weak_for_done);
+                        // The message went out: we are no longer
+                        // typing, so the peer's indicator clears
+                        // at once instead of after its 6 s TTL.
+                        send_typing(&state_for_done, false);
+                        refresh_chats(app, &state_for_done);
+                        refresh_messages(app, &state_for_done);
+                        app.set_message_input(SharedString::from(""));
+                    }
+                    Err(e) => {
+                        show_error(&weak_for_done, &e.to_string());
+                    }
                 }
-            }
-            Err(e) => {
-                clear_busy(&weak);
-                show_error(&weak, &e.to_string());
-            }
-        }
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -5289,18 +5624,28 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     app.on_add_contact(move |invite, name| {
         let invite = invite.trim().to_string();
         let name = name.trim().to_string();
-        match add_contact(&state_clone, &invite, &name) {
-            Ok(()) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    refresh_chats(&app, &state_clone);
-                    refresh_messages(&app, &state_clone);
+        // `add_contact` starts the handshake, which sends our
+        // public identity over P2P (`send_envelope` blocks on the
+        // dial): seconds on the UI thread when the peer is slow or
+        // unreachable. Run it on a worker thread; the UI thread
+        // only refreshes and clears the inputs on success.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || add_contact(&state_for_work, &invite, &name),
+            move |app, result| match result {
+                Ok(()) => {
+                    clear_error(&weak_for_done);
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
                     app.set_invite_input(SharedString::from(""));
                     app.set_contact_name_input(SharedString::from(""));
                 }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            },
+        );
     });
 
     wire_contacts(app, state);
@@ -5826,8 +6171,16 @@ pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyho
     Ok(())
 }
 
-/// Wire reaction and reply callbacks.
+/// Wire reaction, reply and typing-indicator callbacks.
 fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
+    // The composer's `edited` hook reports typing through here:
+    // `send_typing` throttles and gates on the setting (see its
+    // docs), so every keystroke does not become a P2P frame.
+    let state_clone = state.clone();
+    app.on_notify_typing(move |typing| {
+        send_typing(&state_clone, typing);
+    });
+
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_react_to_message(move |id, emoji| {
@@ -6104,50 +6457,78 @@ fn save_backup_bytes(bytes: Vec<u8>) -> anyhow::Result<bool> {
 }
 
 /// Open a file dialog and send the chosen file as a media message.
-fn pick_and_send(weak: &Weak<AppWindow>, state: &AppState, force_kind: Option<&str>) {
-    let local = match pick_file_to_send(force_kind) {
-        Ok(local) => local,
-        Err(e) => {
-            show_error(weak, &e.to_string());
-            return;
-        }
-    };
-    let Some(local) = local else {
-        return;
-    };
-    // `local` stays alive until `send_media_message` has read the
-    // bytes; on Android that is when the staged temp copy is
-    // deleted.
-    let path = local.path();
-    let kind = force_kind.unwrap_or_else(|| kind_for_path(path));
-    match send_media_message(state, path, kind) {
-        Ok(()) => {
-            clear_error(weak);
-            if let Some(app) = weak.upgrade() {
-                refresh_chats(&app, state);
-                refresh_messages(&app, state);
+///
+/// The picker blocks in `rx.recv()` for as long as the user spends
+/// in the system picker, and the send dials the peer once per 64 KiB
+/// chunk (`send_envelope` blocks on each dial): both used to run on
+/// the UI thread. Both now run on a worker thread; the UI thread
+/// only refreshes on success.
+fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, force_kind: Option<&str>) {
+    let force_kind = force_kind.map(str::to_string);
+    set_busy(weak, "Picking file…");
+    let weak_for_done = weak.clone();
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || -> anyhow::Result<bool> {
+            let local = pick_file_to_send(force_kind.as_deref())?;
+            let Some(local) = local else {
+                return Ok(false);
+            };
+            // `local` stays alive until `send_media_message` has
+            // read the bytes; on Android that is when the staged
+            // temp copy is deleted.
+            let path = local.path();
+            let kind = force_kind.as_deref().unwrap_or_else(|| kind_for_path(path));
+            send_media_message(&state_for_work, path, kind)?;
+            Ok(true)
+        },
+        move |app, result| {
+            clear_busy(&weak_for_done);
+            match result {
+                Ok(true) => {
+                    clear_error(&weak_for_done);
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
+                }
+                Ok(false) => {}
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
             }
-        }
-        Err(e) => show_error(weak, &e.to_string()),
-    }
+        },
+    );
 }
 
 /// Send a shipped sticker or GIF asset as a media message. The
 /// bytes come from the APK's `assets/` on Android (see
 /// [`asset_bytes`]) and from the crate directory on desktop.
-fn send_asset(weak: &Weak<AppWindow>, state: &AppState, subdir: &str, name: &str, kind: &str) {
-    let result = asset_bytes(subdir, name)
-        .and_then(|bytes| send_media_bytes(state, name, &bytes, kind, None));
-    match result {
-        Ok(()) => {
-            clear_error(weak);
-            if let Some(app) = weak.upgrade() {
-                refresh_chats(&app, state);
-                refresh_messages(&app, state);
+///
+/// The send dials the peer once per 64 KiB chunk (`send_envelope`
+/// blocks on each dial): it used to run on the UI thread and now
+/// runs on a worker thread; the UI thread only refreshes on
+/// success.
+fn send_asset(weak: &Weak<AppWindow>, state: &Arc<AppState>, subdir: &str, name: &str, kind: &str) {
+    let subdir = subdir.to_string();
+    let name = name.to_string();
+    let kind = kind.to_string();
+    let weak_for_done = weak.clone();
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || -> anyhow::Result<()> {
+            let bytes = asset_bytes(&subdir, &name)?;
+            send_media_bytes(&state_for_work, &name, &bytes, &kind, None)
+        },
+        move |app, result| match result {
+            Ok(()) => {
+                clear_error(&weak_for_done);
+                refresh_chats(app, &state_for_done);
+                refresh_messages(app, &state_for_done);
             }
-        }
-        Err(e) => show_error(weak, &e.to_string()),
-    }
+            Err(e) => show_error(&weak_for_done, &e.to_string()),
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -6521,16 +6902,28 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             }
         }
         set_busy(&weak, "Setting up call…");
-        let started = start_call(&state_clone, &peer);
-        clear_busy(&weak);
-        match started {
-            Ok(()) => clear_error(&weak),
-            Err(message) => show_error(&weak, &message),
-        }
-        if let Some(app) = weak.upgrade() {
-            app.set_call_peer(SharedString::from(peer));
-            sync_call_ui(&app, &state_clone);
-        }
+        // `start_call` opens the camera and builds the WebRTC peer
+        // connection (`Runtime::block_on` over setup + offer): it
+        // can take seconds and must not run on the UI thread. The
+        // worker starts the call; the UI thread only reports the
+        // outcome and syncs the call screen.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        let peer_for_done = peer.clone();
+        run_in_background(
+            weak.clone(),
+            move || start_call(&state_for_work, &peer),
+            move |app, started| {
+                clear_busy(&weak_for_done);
+                match started {
+                    Ok(()) => clear_error(&weak_for_done),
+                    Err(message) => show_error(&weak_for_done, &message),
+                }
+                app.set_call_peer(SharedString::from(peer_for_done));
+                sync_call_ui(app, &state_for_done);
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -6538,47 +6931,75 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     app.on_start_audio_call(move |peer| {
         let peer = peer.to_string();
         set_busy(&weak, "Setting up call…");
-        let started = start_audio_call(&state_clone, &peer);
-        clear_busy(&weak);
-        match started {
-            Ok(()) => clear_error(&weak),
-            Err(message) => show_error(&weak, &message),
-        }
-        if let Some(app) = weak.upgrade() {
-            app.set_call_peer(SharedString::from(peer));
-            sync_call_ui(&app, &state_clone);
-        }
+        // As `on_start_call` above: WebRTC setup blocks for
+        // seconds, so it runs on a worker thread.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        let peer_for_done = peer.clone();
+        run_in_background(
+            weak.clone(),
+            move || start_audio_call(&state_for_work, &peer),
+            move |app, started| {
+                clear_busy(&weak_for_done);
+                match started {
+                    Ok(()) => clear_error(&weak_for_done),
+                    Err(message) => show_error(&weak_for_done, &message),
+                }
+                app.set_call_peer(SharedString::from(peer_for_done));
+                sync_call_ui(app, &state_for_done);
+            },
+        );
     });
 
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_accept_call(move || {
         set_busy(&weak, "Answering call…");
-        let accepted = accept_pending_call(&state_clone);
-        clear_busy(&weak);
-        if accepted {
-            clear_error(&weak);
-            if let Some(app) = weak.upgrade() {
-                sync_call_ui(&app, &state_clone);
-            }
-        } else {
-            show_error(&weak, "no incoming call to accept");
-        }
+        // Answering builds the WebRTC answer (`Runtime::block_on`
+        // over peer-connection setup): seconds on the UI thread if
+        // run inline. The worker answers; the UI thread only syncs
+        // the call screen.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || accept_pending_call(&state_for_work),
+            move |app, accepted| {
+                clear_busy(&weak_for_done);
+                if accepted {
+                    clear_error(&weak_for_done);
+                    sync_call_ui(app, &state_for_done);
+                } else {
+                    show_error(&weak_for_done, "no incoming call to accept");
+                }
+            },
+        );
     });
 
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_decline_call(move || {
-        if decline_pending_call(&state_clone) {
-            clear_error(&weak);
-            if let Some(app) = weak.upgrade() {
-                app.set_incoming_call(false);
-                app.set_call_state(SharedString::from("Idle"));
-                app.set_current_page(SharedString::from("chats"));
-            }
-        } else {
-            show_error(&weak, "no incoming call to decline");
-        }
+        // Declining sends a Hangup over P2P (`send_envelope`
+        // blocks on the dial): run it on a worker thread; the UI
+        // thread only clears the incoming-call panel.
+        let weak_for_done = weak.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || decline_pending_call(&state_for_work),
+            move |app, declined| {
+                if declined {
+                    clear_error(&weak_for_done);
+                    app.set_incoming_call(false);
+                    app.set_call_state(SharedString::from("Idle"));
+                    app.set_current_page(SharedString::from("chats"));
+                } else {
+                    show_error(&weak_for_done, "no incoming call to decline");
+                }
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -6593,7 +7014,15 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut call) = state_clone.call.lock() {
             if let Some(call) = call.as_mut() {
                 if let Some(addr) = state_clone.peer_addr(&call.peer_id) {
-                    send_signaling(&state_clone, &addr, &CallSignaling::Hangup);
+                    // The Hangup dials the peer (`send_envelope`
+                    // blocks on the dial): send it from a worker
+                    // thread so ending a call cannot freeze the UI
+                    // for the dial duration. Best-effort — the
+                    // call is ended locally regardless.
+                    let state_for_hangup = state_clone.clone();
+                    std::thread::spawn(move || {
+                        send_signaling(&state_for_hangup, &addr, &CallSignaling::Hangup);
+                    });
                 }
                 call.end();
             }
@@ -6889,21 +7318,36 @@ fn wire_identity_passphrase(app: &AppWindow, state: &Arc<AppState>) {
     app.on_set_identity_passphrase(move |current, new| {
         let current = current.to_string();
         let new = new.to_string();
-        match set_store_passphrase(&state_clone, &current, &new) {
-            Ok(()) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    app.set_identity_passphrase(SharedString::from(""));
-                    app.set_identity_current_passphrase(SharedString::from(""));
-                    app.set_store_passphrase_protected(true);
-                    app.set_passphrase_status(SharedString::from(
-                        "Passphrase set. It will be asked for on the next launch; \
-                         your address and invite stay the same.",
-                    ));
+        // `set_store_passphrase` runs Argon2id twice when the store
+        // is already protected (once to check the current
+        // passphrase, once to wrap the key with the new one) plus a
+        // keychain delete over JNI: seconds on a phone if run on
+        // the UI thread, which is the ANR this round fixes. Run it
+        // on a worker thread; the UI stays responsive and the busy
+        // line paints while it runs.
+        set_busy(&weak, "Setting passphrase…");
+        let state_for_work = state_clone.clone();
+        let weak_for_done = weak.clone();
+        run_in_background(
+            weak.clone(),
+            move || set_store_passphrase(&state_for_work, &current, &new),
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    Ok(()) => {
+                        clear_error(&weak_for_done);
+                        app.set_identity_passphrase(SharedString::from(""));
+                        app.set_identity_current_passphrase(SharedString::from(""));
+                        app.set_store_passphrase_protected(true);
+                        app.set_passphrase_status(SharedString::from(
+                            "Passphrase set. It will be asked for on the next launch; \
+                             your address and invite stay the same.",
+                        ));
+                    }
+                    Err(e) => show_error(&weak_for_done, &e.to_string()),
                 }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
+            },
+        );
     });
 }
 
@@ -6925,31 +7369,36 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
             .lock()
             .ok()
             .map_or(ExtraSettings::default(), |guard| guard.clone());
-        // Build the encrypted bytes first: the native save picker
-        // (`save_data`) takes bytes and writes them to the location
-        // the user picks, so there is no path to hand it beforehand.
-        let bytes = match export_backup_bytes(
-            &state_clone.store,
-            &state_clone.identity,
-            &extra,
-            &passphrase,
-        ) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                show_error(&weak, &e.to_string());
-                return;
-            }
-        };
-        match save_backup_bytes(bytes) {
-            Ok(true) => {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    set_success_status(&app, "Backup exported.");
+        // Build the encrypted bytes first, then hand them to the
+        // native save picker — both steps block for seconds and
+        // must not run on the UI thread: the export runs Argon2id
+        // over the whole store (every message serialised to JSON
+        // and encrypted), and the save picker blocks in `rx.recv()`
+        // for as long as the user spends in the system picker
+        // (unbounded). Both now run on a worker thread; the UI
+        // stays responsive and the busy line paints while they run.
+        set_busy(&weak, "Exporting backup…");
+        let store = state_clone.store.clone();
+        let identity = state_clone.identity.clone();
+        let weak_for_done = weak.clone();
+        run_in_background(
+            weak.clone(),
+            move || {
+                let bytes = export_backup_bytes(&store, &identity, &extra, &passphrase)?;
+                save_backup_bytes(bytes)
+            },
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    Ok(true) => {
+                        clear_error(&weak_for_done);
+                        set_success_status(app, "Backup exported.");
+                    }
+                    Ok(false) => {}
+                    Err(e) => show_error(&weak_for_done, &e.to_string()),
                 }
-            }
-            Ok(false) => {}
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -6975,61 +7424,64 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "enter the backup passphrase first");
             return;
         }
+        // The whole import blocks for seconds and must not run on
+        // the UI thread: the file picker blocks in `rx.recv()`
+        // for as long as the user spends in the system picker
+        // (unbounded), and the import itself runs Argon2id, then
+        // decrypts and writes every record back into the store.
+        // All of it runs on a worker thread now; the UI stays
+        // responsive and the busy line paints while it runs.
+        // (Previously the picker wait and the import both ran
+        // inline here, and a cancelled pick left the "Importing
+        // backup…" line stuck, because the early return never
+        // cleared it.)
         set_busy(&weak, "Importing backup…");
-        let local = match pick_backup_file() {
-            Ok(local) => local,
-            Err(e) => {
-                show_error(&weak, &e.to_string());
-                return;
-            }
-        };
-        let Some(local) = local else {
-            return;
-        };
-        // `local` stays alive until `import_backup` has read the
-        // bytes; on Android that is when the staged temp copy is
-        // deleted.
-        match import_backup(&state_clone.store, local.path(), &passphrase) {
-            Ok(summary) => {
-                let saved = save_identity(
-                    &state_clone.data_dir,
-                    &state_clone.store_key,
-                    &summary.identity,
-                );
-                match saved {
-                    Ok(()) => {
-                        clear_error(&weak);
-                        clear_busy(&weak);
-                        if let Some(app) = weak.upgrade() {
-                            // The restored identity only takes effect
-                            // after a restart: the in-memory session
-                            // still runs the old identity. The
-                            // settings page now offers a real
-                            // Restart button instead of a bare
-                            // instruction.
-                            app.set_backup_restart_needed(true);
-                            set_success_status(
-                                &app,
-                                &format!(
-                                    "Backup imported: {} contacts, {} conversations, {} messages. Restart to use the restored identity.",
-                                    summary.contacts, summary.conversations, summary.messages
-                                ),
-                            );
-                            refresh_chats(&app, &state_clone);
-                            refresh_messages(&app, &state_clone);
-                        }
+        let store = state_clone.store.clone();
+        let data_dir = state_clone.data_dir.clone();
+        let store_key = state_clone.store_key;
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || -> anyhow::Result<Option<BackupSummary>> {
+                let local = pick_backup_file()?;
+                let Some(local) = local else {
+                    return Ok(None);
+                };
+                // `local` stays alive until `import_backup` has
+                // read the bytes; on Android that is when the
+                // staged temp copy is deleted.
+                let summary = import_backup(&store, local.path(), &passphrase)?;
+                save_identity(&data_dir, &store_key, &summary.identity)?;
+                Ok(Some(summary))
+            },
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    Ok(Some(summary)) => {
+                        clear_error(&weak_for_done);
+                        // The restored identity only takes effect
+                        // after a restart: the in-memory session
+                        // still runs the old identity. The
+                        // settings page now offers a real
+                        // Restart button instead of a bare
+                        // instruction.
+                        app.set_backup_restart_needed(true);
+                        set_success_status(
+                            app,
+                            &format!(
+                                "Backup imported: {} contacts, {} conversations, {} messages. Restart to use the restored identity.",
+                                summary.contacts, summary.conversations, summary.messages
+                            ),
+                        );
+                        refresh_chats(app, &state_for_done);
+                        refresh_messages(app, &state_for_done);
                     }
-                    Err(e) => {
-                        clear_busy(&weak);
-                        show_error(&weak, &e.to_string());
-                    }
+                    Ok(None) => {}
+                    Err(e) => show_error(&weak_for_done, &e.to_string()),
                 }
-            }
-            Err(e) => {
-                clear_busy(&weak);
-                show_error(&weak, &e.to_string());
-            }
-        }
+            },
+        );
     });
 }
 
@@ -7478,6 +7930,46 @@ mod tests {
         assert_eq!(key_a.len(), 32);
     }
 
+    /// Regression test for the Settings-page ANR (2026-11-30):
+    /// the slow work the Settings callbacks do (Argon2id key
+    /// derivation here, standing in for passphrase set / backup
+    /// export / import) must run on a worker thread, never on the
+    /// calling thread, and its result must still be delivered.
+    /// `run_in_background` is the same handoff with the delivery
+    /// posted to the Slint event loop instead of a channel.
+    #[test]
+    fn background_work_runs_off_the_calling_thread_and_delivers() {
+        let caller = std::thread::current().id();
+        let work_thread: Arc<std::sync::Mutex<Option<std::thread::ThreadId>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let work_thread_clone = work_thread.clone();
+        run_in_background_with_deliver(
+            move || {
+                *work_thread_clone.lock().unwrap() = Some(std::thread::current().id());
+                derive_store_key("background-work", b"salt-one-1234567").unwrap()
+            },
+            move |key| {
+                let _ = tx.send(key);
+            },
+        );
+        let key = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("background work should deliver its result");
+        assert_eq!(
+            key,
+            derive_store_key("background-work", b"salt-one-1234567").unwrap()
+        );
+        let work = work_thread
+            .lock()
+            .unwrap()
+            .expect("background work should have run");
+        assert_ne!(
+            work, caller,
+            "slow work must not run on the calling (UI) thread"
+        );
+    }
+
     #[test]
     fn text_and_file_limits() {
         assert!(validate_text_message("hello").is_ok());
@@ -7752,6 +8244,31 @@ mod tests {
             );
         }
         assert!(asset_path("stickers", "../secret").is_err());
+    }
+
+    #[test]
+    fn gif_assets_decode_to_preview_images() {
+        // Slint's own loader covers only PNG + JPEG, so GIF
+        // thumbnails used to come back empty (`has_image` false)
+        // and the picker rows showed bare names. The Rust
+        // decoder fallback must give every shipped GIF a real
+        // non-empty preview image.
+        for item in asset_items("gifs", "gif") {
+            assert!(item.has_image, "GIF {} has no preview image", item.name);
+            assert!(
+                item.image.size().width > 0,
+                "GIF {} has zero width",
+                item.name
+            );
+            assert!(
+                item.image.size().height > 0,
+                "GIF {} has zero height",
+                item.name
+            );
+        }
+        for item in asset_items("stickers", "png") {
+            assert!(item.has_image, "sticker {} has no preview image", item.name);
+        }
     }
 
     #[test]
@@ -8114,6 +8631,8 @@ mod tests {
             mdns_lock_held: Mutex::new(true),
             pending_handshake_frames: Mutex::new(HashMap::new()),
             handshake_inflight: Mutex::new(HashSet::new()),
+            peer_typing: Mutex::new(HashMap::new()),
+            typing_sent: Mutex::new(None),
             pending_group_keys: Mutex::new(Vec::new()),
             group_draft_members: Mutex::new(Vec::new()),
             group_draft_id: Mutex::new(None),
