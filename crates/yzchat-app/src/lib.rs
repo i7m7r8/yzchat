@@ -50,9 +50,10 @@ use yzchat_media::webrtc::{
 #[cfg(target_os = "android")]
 use yzchat_media::ChannelScreenCapture;
 use yzchat_media::{
-    create_camera_back, AudioDevice, CallSession, CallSignaling, CallState, IceConfig, MediaKind,
-    MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, RemoteTrackSink, TurnConfig,
-    VideoCapture, VideoConfig, VideoQuality,
+    create_camera_back, platform_video_caps, resolve_video_tier, tier_for_quality,
+    video_config_for_tier, AudioDevice, CallSession, CallSignaling, CallState, IceConfig,
+    MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, RemoteTrackSink,
+    TurnConfig, VideoCapture, VideoConfig, VideoQuality,
 };
 use yzchat_messaging::{
     Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
@@ -1001,6 +1002,29 @@ enum NodeRequest {
     },
 }
 
+/// What one P2P send attempt established, from
+/// [`AppState::send_envelope_async_outcome`]. Callers that must
+/// tell "the peer is definitely unreachable" apart from "the
+/// dial may still be completing" match on this instead of a
+/// bare bool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendOutcome {
+    /// The node task confirmed the frame was delivered.
+    Sent,
+    /// The node task attempted the dial and it failed: the peer
+    /// is definitely unreachable right now.
+    Failed,
+    /// No reply within 10 s: the dial may still complete, so the
+    /// send is unconfirmed, not failed.
+    TimedOut,
+    /// The node task is gone (its channel closed): in production
+    /// this only happens while the app is shutting down, so the
+    /// caller keeps the current behaviour and lets the ring
+    /// timeout bound the call instead of failing it on a
+    /// shutdown artefact.
+    NodeGone,
+}
+
 /// Header frame sent before the chunks of a file transfer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FileHeader {
@@ -1129,6 +1153,16 @@ pub struct AppState {
     /// shared because there is only ever one call at a time; it is
     /// cleared when a call starts and when it ends.
     call_connected: Arc<AtomicBool>,
+    /// The video tier the current call is actually running at
+    /// (see [`CallVideoInfo`]), resolved when the call's media
+    /// is set up. `None` when no call is running; cleared when
+    /// the call ends, so a stale tier can never describe the
+    /// next call.
+    call_video: Mutex<Option<CallVideoInfo>>,
+    /// Whether the peer is sharing their screen right now, from
+    /// the `CallSignaling::ScreenShare` message the peer sends
+    /// when toggling screen share. Cleared when the call ends.
+    remote_sharing_screen: AtomicBool,
     /// mDNS discovery handle, kept alive in app state: dropping it
     /// unregisters the advertisement and stops browsing. The node
     /// task re-registers through it when the node's direct
@@ -1143,6 +1177,29 @@ pub struct AppState {
     last_queue_flush_millis: Mutex<u64>,
     /// Last time mDNS registration was checked (millis).
     last_mdns_check_millis: Mutex<u64>,
+}
+
+/// What the call screen shows about the current call's video:
+/// the tier the encoder is actually running at, whether video
+/// can be sent at all on this device, and the fallback notice
+/// when the running tier is not the tier the user asked for.
+/// Built once in `setup_call_media` from the saved quality
+/// setting and the platform caps, so the status line can never
+/// describe a tier the encoder is not running.
+#[derive(Clone, Debug)]
+struct CallVideoInfo {
+    /// Label of the tier the encoder runs at ("720p", "1080p",
+    /// "4k", "4k60", or "device maximum").
+    tier_label: String,
+    /// Whether video can be sent on this device. `false` means
+    /// the call is audio-only with a local preview (no VP8
+    /// encoder on this device — the capability probe found
+    /// none); the notice then carries the reason.
+    send_available: bool,
+    /// Why the running tier differs from the request, if it
+    /// does — e.g. "4K not supported on this device — using
+    /// 1080p". `None` when the request is honoured exactly.
+    notice: Option<String>,
 }
 
 /// A voice-note recording in progress.
@@ -1191,8 +1248,25 @@ impl AppState {
     }
 
     /// Send one frame over P2P from an async context, via the node
-    /// task. Returns `true` on success.
+    /// task. Returns `true` when the node task confirmed delivery.
     async fn send_envelope_async(&self, addr: &iroh::EndpointAddr, payload: &[u8]) -> bool {
+        matches!(
+            self.send_envelope_async_outcome(addr, payload).await,
+            SendOutcome::Sent
+        )
+    }
+
+    /// Send one frame over P2P from an async context, via the node
+    /// task, and report what the attempt established. A caller
+    /// that must know whether the peer is definitely unreachable
+    /// (a call offer, where silence means 45 s of ringing) uses
+    /// this instead of [`Self::send_envelope_async`], which
+    /// conflates a definite dial failure with a timeout.
+    async fn send_envelope_async_outcome(
+        &self,
+        addr: &iroh::EndpointAddr,
+        payload: &[u8],
+    ) -> SendOutcome {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let request = NodeRequest::Send {
             addr: addr.clone(),
@@ -1200,7 +1274,7 @@ impl AppState {
             done: done_tx,
         };
         if self.node_tx.send(request).await.is_err() {
-            return false;
+            return SendOutcome::NodeGone;
         }
         // Bound the wait: the node task dials the peer to send, and
         // a dial to an unreachable peer can take seconds; without a
@@ -1208,11 +1282,12 @@ impl AppState {
         // The node task keeps the request and may still complete
         // it — the caller just stops waiting and treats the send
         // as unconfirmed.
-        tokio::time::timeout(std::time::Duration::from_secs(10), done_rx)
-            .await
-            .ok()
-            .and_then(std::result::Result::ok)
-            .unwrap_or(false)
+        match tokio::time::timeout(std::time::Duration::from_secs(10), done_rx).await {
+            Ok(Ok(true)) => SendOutcome::Sent,
+            Ok(Ok(false)) => SendOutcome::Failed,
+            Ok(Err(_)) => SendOutcome::NodeGone,
+            Err(_) => SendOutcome::TimedOut,
+        }
     }
 
     /// Send a text message through the node task (ratchet
@@ -3694,18 +3769,63 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     app.set_incoming_call(false);
     let Some(call) = state.call.lock().ok().and_then(|guard| guard.clone()) else {
         app.set_call_state(SharedString::from("Idle"));
+        app.set_call_is_video(false);
+        app.set_call_camera_off(false);
+        app.set_call_sharing_screen(false);
+        app.set_remote_sharing_screen(false);
+        app.set_call_video_status(SharedString::from(""));
         return;
     };
-    let state_text = match call.state {
-        CallState::Idle => "Idle",
-        CallState::Ringing => "Ringing",
-        CallState::Connecting => "Connecting",
-        CallState::Connected => "Connected",
-        CallState::Ended => "Ended",
-        CallState::Failed => "Failed",
-    };
-    app.set_call_state(SharedString::from(state_text));
+    app.set_call_state(SharedString::from(call.state.label()));
     app.set_call_muted(call.muted);
+    app.set_call_is_video(call.media == MediaKind::Video);
+    app.set_call_camera_off(call.camera_off);
+    app.set_call_sharing_screen(call.screen_sharing);
+    let remote_sharing = state.remote_sharing_screen.load(Ordering::SeqCst);
+    app.set_remote_sharing_screen(remote_sharing);
+    // The status line: what our video is doing (camera / screen
+    // share / off, at which tier) and what the peer's video is
+    // doing (live / waiting / sharing). It is recomputed from
+    // live state on every sync, so it can never go stale.
+    let video_info = state.call_video.lock().ok().and_then(|guard| guard.clone());
+    let (remote_arrived, remote_decoded) = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.as_ref().map(|pipeline| {
+                let pipeline_stats = pipeline.stats();
+                (
+                    pipeline_stats.remote_video_frames,
+                    pipeline_stats.remote_video_decoded,
+                )
+            })
+        })
+        .unwrap_or((0, 0));
+    app.set_call_video_status(SharedString::from(call_video_status_text(
+        call.media,
+        call.state,
+        call.screen_sharing,
+        call.camera_off,
+        video_info.as_ref(),
+        remote_sharing,
+        remote_arrived,
+        remote_decoded,
+        platform_video_caps().decoder_supported,
+    )));
+    // A screen share that produced no frames (the user declined
+    // the system screen-capture dialog, or capture failed) is a
+    // live problem, not a stale warning: surface the pipeline's
+    // screen-specific error while sharing is still on.
+    if call.screen_sharing {
+        if let Some(error) = state.media_pipeline.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|pipeline| pipeline.screen_share_error())
+        }) {
+            app.set_call_error(SharedString::from(error));
+        }
+    }
     // A bare "Failed" says nothing: give the reason and the next
     // step, unless a more specific error (permissions, no address)
     // is already showing. A connected call clears any stale
@@ -3717,6 +3837,126 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     } else if call.state == CallState::Connected {
         app.set_call_error(SharedString::from(""));
     }
+}
+
+/// The call screen's video status line, as pure text from live
+/// state: what our video is doing, at which tier, and what the
+/// peer's video is doing. No state is invented here — every
+/// branch reads a value the caller measured (tier, flags,
+/// counters, decoder availability).
+///
+/// Examples: "Camera — 1080p · Waiting for peer video…",
+/// "Sharing your screen — 1080p · Peer video is live",
+/// "4k60 not supported on this device — using 1080p" (as the
+/// second sentence of the local part), "Audio call — Opus
+/// 48 kHz." for audio calls, and "" when there is no live call
+/// to describe.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::fn_params_excessive_bools)]
+// Nine plain inputs, one per measured value: grouping them
+// into a struct would hide the test matrix behind a
+// constructor and make the call sites harder to read. The
+// bools are five independent flags (sharing, camera off,
+// remote sharing, remote live, decoder available) — a struct
+// would not make them any less boolean.
+fn call_video_status_text(
+    media: MediaKind,
+    state: CallState,
+    screen_sharing: bool,
+    camera_off: bool,
+    video: Option<&CallVideoInfo>,
+    remote_sharing: bool,
+    remote_frames: u64,
+    remote_decoded: u64,
+    decode_available: bool,
+) -> String {
+    if media != MediaKind::Video {
+        return "Audio call — Opus 48 kHz.".to_string();
+    }
+    if matches!(
+        state,
+        CallState::Idle | CallState::Ended | CallState::Failed
+    ) {
+        return String::new();
+    }
+    let Some(video) = video else {
+        return "Video call — setting up…".to_string();
+    };
+    let mut local = if !video.send_available {
+        // The notice already carries the honest reason.
+        video
+            .notice
+            .clone()
+            .unwrap_or_else(|| "Video sending is not available on this device.".to_string())
+    } else if matches!(state, CallState::Ringing | CallState::Connecting) {
+        format!(
+            "Connecting — video starts when the call connects ({})",
+            video.tier_label
+        )
+    } else if screen_sharing {
+        format!("Sharing your screen — {}", video.tier_label)
+    } else if camera_off {
+        "Camera off".to_string()
+    } else {
+        format!("Camera — {}", video.tier_label)
+    };
+    if video.send_available {
+        if let Some(notice) = &video.notice {
+            local.push_str(". ");
+            local.push_str(notice);
+        }
+    }
+    if state != CallState::Connected {
+        return local;
+    }
+    let remote = if remote_sharing {
+        "Peer is sharing their screen".to_string()
+    } else if remote_decoded > 0 {
+        "Peer video is live".to_string()
+    } else if remote_frames > 0 && !decode_available {
+        "Receiving peer video, but this build cannot decode it yet".to_string()
+    } else if remote_frames > 0 {
+        "Receiving peer video…".to_string()
+    } else {
+        "Waiting for peer video…".to_string()
+    };
+    format!("{local} · {remote}")
+}
+
+/// Refresh the call screen's video images from the pipeline:
+/// the local preview (camera or screen, downscaled) and the
+/// decoded remote video, when one has arrived. Called from the
+/// node task at most twice a second while the call page is
+/// showing — the PNG encode of a full-size frame on every poll
+/// would be wasteful, and the images only matter on that page.
+/// Also re-syncs the call UI, so the status line (which depends
+/// on remote-frame counters) updates even without a state
+/// transition.
+fn refresh_call_video(app: &AppWindow, state: &AppState) {
+    let Some(pipeline) = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    else {
+        app.set_call_remote_video_live(false);
+        return;
+    };
+    if let Some(png) = pipeline.local_preview_png_scaled(320) {
+        app.set_call_local_preview_image(
+            Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+        );
+    }
+    match pipeline.remote_preview_png_scaled(640) {
+        Some(png) => {
+            app.set_call_remote_video_image(
+                Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+            );
+            app.set_call_remote_video_live(true);
+        }
+        None => app.set_call_remote_video_live(false),
+    }
+    sync_call_ui(app, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -4419,6 +4659,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         pending_call_offer: Mutex::new(None),
         media_pipeline: Mutex::new(None),
         call_connected: Arc::new(AtomicBool::new(false)),
+        call_video: Mutex::new(None),
+        remote_sharing_screen: AtomicBool::new(false),
         mdns_discovery: Mutex::new(None),
         mdns_fullname: Mutex::new(None),
         mdns_port: Mutex::new(0),
@@ -4496,17 +4738,45 @@ fn ice_config_from_settings(state: &AppState) -> IceConfig {
     }
 }
 
-/// Video configuration from the encrypted settings: the saved
-/// maximum quality (720p / 1080p / 4k / 4k60) drives the capture
-/// size and frame rate the pipeline requests.
-fn video_config_from_settings(state: &AppState) -> VideoConfig {
+/// Video configuration from the encrypted settings, resolved
+/// against what this device can actually encode: the saved
+/// maximum quality (720p / 1080p / 4k / 4k60) is the request,
+/// the platform caps decide what runs, and the returned
+/// [`CallVideoInfo`] names the running tier (and the fallback,
+/// when the request had to be capped) for the call screen.
+/// 4K is a device ceiling, never a promise: a device that
+/// cannot encode the requested tier runs the highest tier it
+/// can, and says so — it never upscales and never claims 4K it
+/// did not encode. When this build has no encoder at all, the
+/// config still requests the saved quality for the local
+/// preview, but `send_available` is false and the call is
+/// audio-only.
+fn video_config_from_settings(state: &AppState) -> (VideoConfig, CallVideoInfo) {
     let quality = state
         .store
         .settings()
         .map_or(VideoQuality::P1080, |settings| {
             VideoQuality::from_settings(&settings.max_video_quality)
         });
-    VideoConfig::new(quality)
+    let caps = platform_video_caps();
+    match resolve_video_tier(quality, caps.max_resolution, caps.encoder_supported) {
+        Ok(resolved) => (
+            video_config_for_tier(&resolved.tier),
+            CallVideoInfo {
+                tier_label: resolved.tier.label.to_string(),
+                send_available: true,
+                notice: resolved.notice,
+            },
+        ),
+        Err(message) => (
+            VideoConfig::new(quality),
+            CallVideoInfo {
+                tier_label: tier_for_quality(quality).label.to_string(),
+                send_available: false,
+                notice: Some(message),
+            },
+        ),
+    }
 }
 
 /// Screen-capture factory for the call pipeline, Android only:
@@ -4515,7 +4785,7 @@ fn video_config_from_settings(state: &AppState) -> VideoConfig {
 /// has no factory (the pipeline's default xcap capturer).
 #[cfg(target_os = "android")]
 fn screen_capture_factory(video: &VideoConfig) -> Option<yzchat_media::ScreenCaptureFactory> {
-    let (width, height, _fps) = video.quality.dimensions();
+    let (width, height, _fps) = video.capture_dimensions();
     Some(Arc::new(move || {
         let receiver = crate::android::start_android_screen_capture(width, height)
             .map_err(yzchat_media::CaptureError::Unavailable)?;
@@ -4536,7 +4806,11 @@ async fn setup_call_media(
     kind: MediaKind,
 ) -> Result<Arc<dyn PeerConnection>, yzchat_media::MediaError> {
     let ice = ice_config_from_settings(state);
-    let video = video_config_from_settings(state);
+    let (video, video_info) = video_config_from_settings(state);
+    if let Ok(mut guard) = state.call_video.lock() {
+        *guard = Some(video_info);
+    }
+    state.remote_sharing_screen.store(false, Ordering::SeqCst);
     let sink = RemoteTrackSink::new();
     state.call_connected.store(false, Ordering::SeqCst);
     let pc = Box::pin(create_peer_connection_configured(
@@ -4547,14 +4821,21 @@ async fn setup_call_media(
     ))
     .await?;
     let audio_track = add_audio_track(&pc).await?;
-    if kind == MediaKind::Video {
-        if let Err(e) = add_video_track(&pc).await {
-            warn!("video track setup failed: {e}; call continues audio-only");
+    let video_track = if kind == MediaKind::Video {
+        match add_video_track(&pc).await {
+            Ok(track) => Some(track),
+            Err(e) => {
+                warn!("video track setup failed: {e}; call continues audio-only");
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
     let config = PipelineConfig {
         video,
         video_enabled: kind == MediaKind::Video,
+        video_track,
         #[cfg(target_os = "android")]
         screen_capture_factory: screen_capture_factory(&video),
         #[cfg(not(target_os = "android"))]
@@ -4584,6 +4865,14 @@ fn end_call_cleanup(state: &AppState) {
         *pc = None;
     }
     state.call_connected.store(false, Ordering::SeqCst);
+    // The call's video tier and the peer's screen-share flag
+    // belong to this call only: clear them so the next call
+    // cannot inherit a stale tier or a stale "peer is sharing"
+    // indicator.
+    if let Ok(mut guard) = state.call_video.lock() {
+        *guard = None;
+    }
+    state.remote_sharing_screen.store(false, Ordering::SeqCst);
     #[cfg(target_os = "android")]
     {
         let _ = crate::android::stop_call_service();
@@ -4732,31 +5021,60 @@ pub fn invite_qr_png(invite_text: &str) -> Option<Vec<u8>> {
 }
 
 /// Answer an incoming call offer: create a peer connection with
-/// audio and video tracks, generate an SDP answer, send it back
-/// over P2P, and forward gathered ICE candidates the same way.
-/// Returns `true` when the call is now Connecting.
+/// audio and (for a video offer) video tracks, generate an SDP
+/// answer, send it back over P2P, and forward gathered ICE
+/// candidates the same way. The media kind comes from the offer
+/// SDP, not from an assumption: an audio-only offer is answered
+/// with audio only, so answering a voice call never opens the
+/// camera (and never shows the callee a video call screen for a
+/// voice call). Returns `Ok(())` when the call is now
+/// Connecting; on failure the media is torn down and the error
+/// carries the human reason, so the caller can show it instead
+/// of "no incoming call to accept".
 async fn answer_call_offer(
     state: &Arc<AppState>,
     peer_id: &str,
     addr: &iroh::EndpointAddr,
     offer: &yzchat_media::SdpOffer,
-) -> bool {
+) -> Result<(), String> {
     info!("incoming call offer from {peer_id}");
+    let kind = if offer.has_video() {
+        MediaKind::Video
+    } else {
+        MediaKind::Audio
+    };
+    // Answering needs the same permissions as calling, for the
+    // same kind: a callee who denied the microphone must be told
+    // so, not left in a Connecting call that can never carry
+    // audio. (Desktop has no runtime permission model.)
+    #[cfg(target_os = "android")]
+    if !call_permissions_granted_for_kind(kind) {
+        warn!("call answer refused: required permissions are not granted");
+        return Err(if kind == MediaKind::Audio {
+            "Couldn't answer the call — microphone permission is off. Turn it on in Android Settings, then ask them to call again.".to_string()
+        } else {
+            "Couldn't answer the call — camera and microphone permission are off. Turn them on in Android Settings, then ask them to call again.".to_string()
+        });
+    }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
     let setup = Box::pin(async {
-        let pc = setup_call_media(state, signalling_tx, MediaKind::Video).await?;
+        let pc = setup_call_media(state, signalling_tx, kind).await?;
         let answer = create_answer(&pc, offer).await?;
         Ok::<_, yzchat_media::MediaError>((pc, answer))
     })
     .await;
     let Ok((pc, answer)) = setup else {
         warn!("could not answer incoming call");
-        return false;
+        end_call_cleanup(state);
+        return Err(
+            "Couldn't answer the call — the call setup failed on this device. Try again, and if it keeps failing, restart the app."
+                .to_string(),
+        );
     };
     if let Ok(mut stored) = state.peer_connection.lock() {
         *stored = Some(pc);
     }
-    let mut call = CallSession::incoming(peer_id.to_string(), MediaKind::Video);
+    let mut call = CallSession::incoming(peer_id.to_string(), kind);
     if let Err(e) = call.connect() {
         warn!("incoming call could not move to Connecting: {e}");
     }
@@ -4767,9 +5085,28 @@ async fn answer_call_offer(
     {
         let _ = crate::android::start_call_service();
     }
-    send_signaling_async(state, addr, &CallSignaling::Answer(answer)).await;
+    // A definitely-failed answer send means the call can never
+    // connect: fail it now instead of showing Connecting until
+    // the ring timeout. A timeout is unconfirmed, not failed —
+    // the node task may still deliver the answer — so the call
+    // stays Connecting and the timeout bounds it.
+    if send_signaling_async_outcome(state, addr, &CallSignaling::Answer(answer)).await
+        == SendOutcome::Failed
+    {
+        warn!("could not deliver call answer to {peer_id}: peer unreachable");
+        if let Ok(mut guard) = state.call.lock() {
+            if let Some(call) = guard.as_mut() {
+                call.fail();
+            }
+        }
+        end_call_cleanup(state);
+        return Err(
+            "Couldn't reach the caller to answer — they may have gone offline. Ask them to call again."
+                .to_string(),
+        );
+    }
     spawn_ice_forwarder(state, signalling_rx, addr.clone());
-    true
+    Ok(())
 }
 
 /// Apply an incoming SDP answer to the stored peer connection.
@@ -4884,28 +5221,55 @@ async fn handle_call_signaling(
         CallSignaling::Answer(answer) => apply_call_answer(state, &peer_id, &answer).await,
         CallSignaling::IceCandidate(json) => apply_ice_candidate(state, &json).await,
         CallSignaling::Hangup => end_call_from_peer(state, &peer_id),
+        // The peer started / stopped sharing their screen: the
+        // video itself arrives on the VP8 track either way, but
+        // this tells our call screen which one is live, so it
+        // can say "Peer is sharing their screen" instead of
+        // showing a screen as if it were a camera.
+        CallSignaling::ScreenShare(sharing) => {
+            state.remote_sharing_screen.store(sharing, Ordering::SeqCst);
+            info!(
+                "peer {peer_id} {} sharing their screen",
+                if sharing { "started" } else { "stopped" }
+            );
+            true
+        }
     }
 }
 
 /// Accept the pending incoming call: answer the stored offer for
 /// real (peer connection + SDP answer + ICE forwarding, via
-/// [`answer_call_offer`]). Returns `true` when the call is now
-/// Connecting.
-pub fn accept_pending_call(state: &Arc<AppState>) -> bool {
+/// [`answer_call_offer`]). Returns `Ok(true)` when the call is
+/// now Connecting, `Ok(false)` when there was no offer to
+/// accept.
+///
+/// # Errors
+///
+/// Returns `Err` with the human reason when answering was
+/// refused (permissions, setup failure, or the caller
+/// unreachable) — in which case a Hangup is sent to the caller
+/// so they do not ring for 45 s.
+pub fn accept_pending_call(state: &Arc<AppState>) -> Result<bool, String> {
     let Some(offer) = state
         .pending_call_offer
         .lock()
         .ok()
         .and_then(|mut guard| guard.take())
     else {
-        return false;
+        return Ok(false);
     };
-    state.runtime.block_on(answer_call_offer(
+    match state.runtime.block_on(answer_call_offer(
         state,
         &offer.peer_id,
         &offer.addr,
         &offer.offer,
-    ))
+    )) {
+        Ok(()) => Ok(true),
+        Err(message) => {
+            send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+            Err(message)
+        }
+    }
 }
 
 /// Decline the pending incoming call: tell the caller we hung up
@@ -5346,6 +5710,9 @@ async fn node_task(
     // Last voice-timer text pushed to the UI, so the timer updates
     // once a second instead of every 50 ms poll.
     let mut voice_timer_shown = String::new();
+    // Last call-video preview refresh (millis): the preview
+    // images refresh at most twice a second (see below).
+    let mut last_call_preview_millis = 0u64;
     loop {
         // Drain pending send requests first.
         while let Ok(request) = rx.try_recv() {
@@ -5453,6 +5820,25 @@ async fn node_task(
                         refresh_messages(&app, &state_clone);
                     }
                     sync_call_ui(&app, &state_clone);
+                }
+            });
+        }
+        // Call video preview refresh: twice a second while the
+        // call page is showing, so the local preview and the
+        // remote video move without a state transition to
+        // trigger them. The 500 ms throttle keeps the PNG
+        // encodes cheap; `refresh_call_video` itself is a
+        // no-op when no pipeline is running.
+        let now = now_millis();
+        if now.saturating_sub(last_call_preview_millis) >= 500 {
+            last_call_preview_millis = now;
+            let weak = weak.clone();
+            let state_clone = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    if app.get_current_page() == "call" {
+                        refresh_call_video(&app, &state_clone);
+                    }
                 }
             });
         }
@@ -6968,11 +7354,18 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             move || accept_pending_call(&state_for_work),
             move |app, accepted| {
                 clear_busy(&weak_for_done);
-                if accepted {
-                    clear_error(&weak_for_done);
-                    sync_call_ui(app, &state_for_done);
-                } else {
-                    show_error(&weak_for_done, "no incoming call to accept");
+                match accepted {
+                    Ok(true) => {
+                        clear_error(&weak_for_done);
+                        sync_call_ui(app, &state_for_done);
+                    }
+                    Ok(false) => {
+                        show_error(&weak_for_done, "no incoming call to accept");
+                    }
+                    Err(message) => {
+                        show_error(&weak_for_done, &message);
+                        sync_call_ui(app, &state_for_done);
+                    }
                 }
             },
         );
@@ -7062,27 +7455,127 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
-    // The camera and screen-share toggles are intentionally not
-    // wired to the UI: video sending does not exist yet (no VP8
-    // encoder), so the call screen has no such buttons and the
-    // `toggle-camera` / `toggle-screen-share` callbacks were
-    // removed from `app.slint`. The capture-layer toggles
-    // (`CallSession::toggle_camera`, `toggle_screen_share`, and the
-    // pipeline setters) stay for the media layer and its tests.
+    // Camera toggle: flips the session flag and the real
+    // capture source in the pipeline (the video thread stops /
+    // restarts the camera). It never touches screen sharing:
+    // turning the camera off while sharing leaves the share
+    // live, and stopping the share with the camera off does not
+    // turn the camera back on (see `active_video_source`).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_camera(move || {
+        let camera_off = if let Ok(mut call) = state_clone.call.lock() {
+            if let Some(call) = call.as_mut() {
+                call.toggle_camera();
+                Some(call.camera_off)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(camera_off) = camera_off {
+            if let Ok(pipeline) = state_clone.media_pipeline.lock() {
+                if let Some(pipeline) = pipeline.as_ref() {
+                    pipeline.set_camera_off(camera_off);
+                }
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    // Screen-share toggle: flips the session flag and the
+    // pipeline's live source. Starting a share stops camera
+    // encoding and stopping it resumes the camera (unless the
+    // camera is off) — one video track, one source at a time.
+    // On Android, starting a share opens the MediaProjection
+    // permission flow through the pipeline's screen-capture
+    // factory; declining it produces no frames, and the
+    // pipeline records that as a screen-share error for the
+    // call screen instead of showing a share that is not live.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_toggle_screen_share(move || {
+        let (sharing, peer_id) = {
+            let Ok(mut guard) = state_clone.call.lock() else {
+                return;
+            };
+            let Some(call) = guard.as_mut() else {
+                return;
+            };
+            match call.toggle_screen_share() {
+                Ok(()) => (call.screen_sharing, call.peer_id.clone()),
+                Err(e) => {
+                    show_error(&weak, &e.to_string());
+                    return;
+                }
+            }
+        };
+        let pipeline_running = if let Ok(pipeline) = state_clone.media_pipeline.lock() {
+            if let Some(pipeline) = pipeline.as_ref() {
+                pipeline.set_screen_sharing(sharing);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !pipeline_running {
+            // No media pipeline: undo the flag flip so the UI
+            // cannot show a share that is not happening.
+            if let Ok(mut guard) = state_clone.call.lock() {
+                if let Some(call) = guard.as_mut() {
+                    let _ = call.toggle_screen_share();
+                }
+            }
+            show_error(&weak, "Call media is not running — try calling again.");
+            return;
+        }
+        if !sharing {
+            // Stopping a share must release the capture itself:
+            // dropping the pipeline's screen source does not
+            // stop MediaProjection (see `end_call_cleanup`).
+            #[cfg(target_os = "android")]
+            crate::android::stop_android_screen_capture();
+        }
+        // Tell the peer which source is live, best effort on a
+        // worker thread (the dial blocks): their call screen
+        // shows "Peer is sharing their screen".
+        if let Some(addr) = state_clone.peer_addr(&peer_id) {
+            let state_for_signal = state_clone.clone();
+            std::thread::spawn(move || {
+                send_signaling(
+                    &state_for_signal,
+                    &addr,
+                    &CallSignaling::ScreenShare(sharing),
+                );
+            });
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
 }
 
 /// Start a video call with a peer. The "Video" button uses this;
-/// the "Call" button uses [`start_audio_call`]. Video is not sent
-/// yet (no VP8 encoder), so a video call is audio-only for now —
-/// see the call screen. Returns an error with a human reason and
-/// next step when the call could not start.
+/// the "Call" button uses [`start_audio_call`]. Video is sent
+/// over the VP8 video track (pure-Rust encoder on desktop,
+/// `MediaCodec` hardware encoder on Android); when this device
+/// has no VP8 encoder the call is audio-only with a local
+/// preview, and the call screen says so.
+/// Returns an error with a human reason and next step when the
+/// call could not start.
 fn start_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
     start_call_with_kind(state, peer_name, MediaKind::Video)
 }
 
 /// Start an audio-only call with a peer. The "Call" button uses
-/// this; the "Video" button uses [`start_call`] (video, audio-only
-/// for now — no VP8 encoder yet).
+/// this; the "Video" button uses [`start_call`] (video: VP8 over
+/// the video track; a video call is audio-only with a local
+/// preview when this device has no VP8 encoder).
 ///
 /// # Errors
 ///
@@ -7091,6 +7584,23 @@ fn start_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
 /// setup failed).
 pub fn start_audio_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
     start_call_with_kind(state, peer_name, MediaKind::Audio)
+}
+
+/// Android permission gate for a call of `kind`: an audio call
+/// needs only the microphone, a video call needs the camera too.
+/// Demanding the camera for an audio call would refuse every
+/// voice call from a user who granted the mic but not the camera.
+/// (Desktop has no runtime permission model, so there is nothing
+/// to check there and the gate is compiled out.)
+#[cfg(target_os = "android")]
+fn call_permissions_granted_for_kind(kind: MediaKind) -> bool {
+    crate::android::android_app().map_or(false, |app| {
+        if kind == MediaKind::Audio {
+            crate::android::audio_permissions_granted(&app)
+        } else {
+            crate::android::call_permissions_granted(&app)
+        }
+    })
 }
 
 /// Start a call with a peer of the given kind. Returns an error
@@ -7128,28 +7638,30 @@ fn start_call_with_kind(
                 .to_string(),
         );
     }
-    // Calls need the camera and microphone on Android; refuse
-    // early with a clear error instead of starting a call that
-    // can never carry media. (Desktop has no runtime permission
-    // model, so there is nothing to check there.)
+    // Calls need the microphone on Android, and the camera too
+    // for video; refuse early with a clear error instead of
+    // starting a call that can never carry media.
     #[cfg(target_os = "android")]
-    {
-        let permissions_ok = crate::android::android_app()
-            .map(|app| crate::android::call_permissions_granted(&app))
-            .unwrap_or(false);
-        if !permissions_ok {
-            warn!(
-                "call refused: camera and microphone permissions are not granted — enable them in the system settings"
-            );
-            call.fail();
-            if let Ok(mut guard) = state.call.lock() {
-                *guard = Some(call);
+    if !call_permissions_granted_for_kind(kind) {
+        warn!(
+            "call refused: required permissions are not granted for a {} call",
+            if kind == MediaKind::Audio {
+                "audio"
+            } else {
+                "video"
             }
-            return Err(
-                "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
-                    .to_string(),
-            );
+        );
+        call.fail();
+        if let Ok(mut guard) = state.call.lock() {
+            *guard = Some(call);
         }
+        return Err(if kind == MediaKind::Audio {
+            "Call couldn't start — microphone permission is off. Turn it on in Android Settings, then try again."
+                .to_string()
+        } else {
+            "Call couldn't start — check that camera and microphone permission are on in Android Settings, then try again."
+                .to_string()
+        });
     }
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
     let setup = state.runtime.block_on(Box::pin(async {
@@ -7166,11 +7678,16 @@ fn start_call_with_kind(
             if let Err(e) = call.connect() {
                 warn!("call could not move to Connecting: {e}");
             }
-            // The address was checked before setup, so it is known
-            // here; the offer really goes out.
+            // The address was checked before setup, so it is known here.
             if let Some(addr) = &peer_addr {
-                send_signaling(state, addr, &CallSignaling::Offer(offer));
-                spawn_ice_forwarder(state, signalling_rx, addr.clone());
+                if let Err(message) =
+                    send_call_offer(state, &mut call, peer_name, addr, offer, signalling_rx)
+                {
+                    if let Ok(mut guard) = state.call.lock() {
+                        *guard = Some(call);
+                    }
+                    return Err(message);
+                }
             }
             #[cfg(target_os = "android")]
             {
@@ -7183,6 +7700,11 @@ fn start_call_with_kind(
             if let Ok(mut guard) = state.call.lock() {
                 *guard = Some(call);
             }
+            // `setup_call_media` may already have stored a media
+            // pipeline (mic/camera running) before the offer
+            // failed: stop it, so a failed call leaves no capture
+            // running behind the error.
+            end_call_cleanup(state);
             return Err(if cfg!(target_os = "android") {
                 "Call couldn't start — the call setup failed. Try again; if it keeps failing, check that camera and microphone permission are on in Android Settings."
                     .to_string()
@@ -7199,13 +7721,58 @@ fn start_call_with_kind(
     Ok(())
 }
 
+/// Send a created call offer to the peer and start forwarding
+/// gathered ICE candidates. A definite delivery failure means the
+/// call can never connect: the call is failed, the media torn
+/// down, and the human reason returned, so the caller fails fast
+/// instead of showing Ringing until the 45 s timeout. A timeout
+/// is unconfirmed, not failed — the node task may still deliver
+/// the offer — so the call stays Connecting and the timeout
+/// bounds it.
+fn send_call_offer(
+    state: &Arc<AppState>,
+    call: &mut CallSession,
+    peer_name: &str,
+    addr: &iroh::EndpointAddr,
+    offer: yzchat_media::SdpOffer,
+    signalling_rx: tokio::sync::mpsc::Receiver<CallSignaling>,
+) -> Result<(), String> {
+    if send_signaling_outcome(state, addr, &CallSignaling::Offer(offer)) == SendOutcome::Failed {
+        warn!("call offer to {peer_name} could not be delivered: peer unreachable");
+        call.fail();
+        end_call_cleanup(state);
+        return Err(
+            "Couldn't reach this peer — they may be offline or on a different network. Try again when they're online."
+                .to_string(),
+        );
+    }
+    spawn_ice_forwarder(state, signalling_rx, addr.clone());
+    Ok(())
+}
+
 /// Send one signalling message to a peer over P2P as JSON.
 fn send_signaling(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
+    let _ = send_signaling_outcome(state, addr, signal);
+}
+
+/// Send one signalling message to a peer over P2P as JSON and
+/// report what the attempt established. Callers that must tell a
+/// definite delivery failure apart from a timeout (a call offer
+/// or answer) use this; the plain [`send_signaling`] keeps the
+/// old fire-and-forget behaviour for hangups and ICE candidates.
+fn send_signaling_outcome(
+    state: &AppState,
+    addr: &iroh::EndpointAddr,
+    signal: &CallSignaling,
+) -> SendOutcome {
     match serde_json::to_vec(signal) {
-        Ok(bytes) => {
-            state.send_envelope(addr, &bytes);
+        Ok(bytes) => state
+            .runtime
+            .block_on(state.send_envelope_async_outcome(addr, &bytes)),
+        Err(e) => {
+            warn!("could not serialise signalling message: {e}");
+            SendOutcome::Failed
         }
-        Err(e) => warn!("could not serialise signalling message: {e}"),
     }
 }
 
@@ -7213,11 +7780,22 @@ fn send_signaling(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSign
 /// on the runtime (the node task). The sync version would
 /// `block_on` the runtime from inside itself and panic.
 async fn send_signaling_async(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
+    let _ = send_signaling_async_outcome(state, addr, signal).await;
+}
+
+/// Async version of [`send_signaling_outcome`], for callers
+/// already running on the runtime (the node task).
+async fn send_signaling_async_outcome(
+    state: &AppState,
+    addr: &iroh::EndpointAddr,
+    signal: &CallSignaling,
+) -> SendOutcome {
     match serde_json::to_vec(signal) {
-        Ok(bytes) => {
-            state.send_envelope_async(addr, &bytes).await;
+        Ok(bytes) => state.send_envelope_async_outcome(addr, &bytes).await,
+        Err(e) => {
+            warn!("could not serialise signalling message: {e}");
+            SendOutcome::Failed
         }
-        Err(e) => warn!("could not serialise signalling message: {e}"),
     }
 }
 
@@ -7910,6 +8488,27 @@ mod tests {
         Arc::new(Store::open(dir.join(name), [7u8; 32]).unwrap())
     }
 
+    /// Count the senders on the stored peer connection. Holds the
+    /// (std) mutex across the webrtc await: safe in a
+    /// single-threaded test, where nothing else can take the lock
+    /// while the count is being read.
+    #[allow(clippy::await_holding_lock)]
+    fn stored_sender_count(state: &Arc<AppState>) -> usize {
+        state
+            .runtime
+            .block_on(async {
+                state
+                    .peer_connection
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .get_senders()
+                    .await
+            })
+            .len()
+    }
+
     #[test]
     fn hex_round_trip() {
         let bytes = [0u8, 1, 127, 255, 171];
@@ -8409,6 +9008,39 @@ mod tests {
     }
 
     #[test]
+    fn add_contact_rejects_garbage_invite_without_creating_a_peer() {
+        // Regression: the user typed "Hdhsbsb" as an invite and it
+        // created a dead peer with no address. `add_contact` parses
+        // first, so garbage never reaches the store, the known
+        // peers map, or the handshake.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let error = add_contact(&state, "Hdhsbsb", "Hdhsbsb").unwrap_err();
+        assert!(error.to_string().contains("invalid invite"), "{error}");
+        assert_eq!(state.store.list_contacts().unwrap().len(), 0);
+        assert_eq!(state.known_peers.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn call_to_unknown_peer_fails_fast_with_no_address() {
+        // A peer with no known address must fail immediately with
+        // the human message — never sit on "Ringing" and never
+        // start WebRTC setup for an offer that has nowhere to go.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let error = start_call(&state, "Nobody").unwrap_err();
+        assert_eq!(
+            error,
+            "No address for this peer yet — ask them to come online or re-add them with a fresh invite."
+        );
+        let call = state.call.lock().unwrap().clone().unwrap();
+        assert_eq!(call.state, CallState::Failed);
+        // Audio calls gate the same way.
+        let error = start_audio_call(&state, "Nobody").unwrap_err();
+        assert!(error.contains("No address for this peer yet"), "{error}");
+    }
+
+    #[test]
     fn group_create_add_remove_send_and_receive_frames() {
         let (state_a, id_a, state_b, id_b, _dir_a, _dir_b) = two_handshaking_states();
         // Handshake first, so the group key can travel over a
@@ -8644,6 +9276,8 @@ mod tests {
             pending_call_offer: Mutex::new(None),
             media_pipeline: Mutex::new(None),
             call_connected: Arc::new(AtomicBool::new(false)),
+            call_video: Mutex::new(None),
+            remote_sharing_screen: AtomicBool::new(false),
             mdns_discovery: Mutex::new(None),
             mdns_fullname: Mutex::new(None),
             mdns_port: Mutex::new(0),
@@ -8763,9 +9397,11 @@ mod tests {
         assert!(state.call.lock().unwrap().is_none());
         // Accepting answers it for real: a peer connection is
         // created, an answer is generated and sent (the test node
-        // channel is dropped, so the send is a no-op), and the call
-        // state moves to Connecting.
-        assert!(accept_pending_call(&state));
+        // channel is dropped, so the send is unconfirmed, not
+        // failed), and the call state moves to Connecting. The
+        // offer was audio-only, so the answer must be audio-only
+        // too: one sender, no video track, no camera opened.
+        assert!(accept_pending_call(&state).unwrap());
         assert!(state.pending_call_offer.lock().unwrap().is_none());
         assert!(
             state.peer_connection.lock().unwrap().is_some(),
@@ -8774,6 +9410,12 @@ mod tests {
         let call = state.call.lock().unwrap().clone().unwrap();
         assert_eq!(call.peer_id, peer.to_string());
         assert_eq!(call.state, CallState::Connecting);
+        assert_eq!(call.media, MediaKind::Audio);
+        assert_eq!(
+            stored_sender_count(&state),
+            1,
+            "an audio answer must carry one sender"
+        );
         // Hangup clears both the call and the peer connection.
         assert!(state.runtime.block_on(handle_call_signaling(
             &state,
@@ -8810,7 +9452,66 @@ mod tests {
         assert!(state.call.lock().unwrap().is_none());
         // Nothing left to decline.
         assert!(!decline_pending_call(&state));
-        assert!(!accept_pending_call(&state));
+        assert!(!accept_pending_call(&state).unwrap());
+    }
+
+    #[test]
+    fn incoming_video_offer_is_answered_as_video() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_secret = iroh::SecretKey::generate();
+        let peer = peer_secret.public();
+        // A video offer: audio + video tracks on the initiator.
+        let offer = state
+            .runtime
+            .block_on(async {
+                let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+                add_audio_track(&pc).await.unwrap();
+                add_video_track(&pc).await.unwrap();
+                create_offer(&pc).await
+            })
+            .unwrap();
+        assert!(offer.has_video());
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Offer(offer)
+        )));
+        assert!(accept_pending_call(&state).unwrap());
+        let call = state.call.lock().unwrap().clone().unwrap();
+        assert_eq!(call.state, CallState::Connecting);
+        assert_eq!(call.media, MediaKind::Video);
+        assert_eq!(
+            stored_sender_count(&state),
+            2,
+            "a video answer must carry two senders"
+        );
+        // Hangup clears both the call and the peer connection.
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Hangup
+        )));
+        assert!(state.call.lock().unwrap().is_none());
+        assert!(state.peer_connection.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn send_envelope_outcome_reports_node_gone_when_node_task_is_absent() {
+        // The test state's node channel is dropped, so a send
+        // attempt reports NodeGone — unconfirmed, not a definite
+        // dial failure — and a call offer must not fail fast on
+        // it (only `Failed` fails fast).
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_secret = iroh::SecretKey::generate();
+        let addr = iroh::EndpointAddr::new(peer_secret.public());
+        let outcome = state
+            .runtime
+            .block_on(state.send_envelope_async_outcome(&addr, b"hello"));
+        assert_eq!(outcome, SendOutcome::NodeGone);
+        assert_ne!(outcome, SendOutcome::Failed);
+        assert_ne!(outcome, SendOutcome::Sent);
     }
 
     #[test]
@@ -8872,7 +9573,10 @@ mod tests {
         let dir = temp_dir();
         let state = test_state(dir.path());
         // "4k60" is accepted by save_settings and stored, and the
-        // video config then requests the 4k60 quality.
+        // video config then resolves it against the platform
+        // caps: this build's pure-Rust encoder caps at 1080p, so
+        // a 4k60 request runs at 1080p and says so — the saved
+        // setting stays "4k60", the running tier is honest.
         let form = SettingsForm {
             display_name: "Test",
             notifications: true,
@@ -8887,9 +9591,14 @@ mod tests {
             turn_relay_only: false,
         };
         assert!(save_settings(&state, &form).is_ok());
+        assert_eq!(state.store.settings().unwrap().max_video_quality, "4k60");
+        let (config, info) = video_config_from_settings(&state);
+        assert_eq!(config.capture_dimensions(), (1920, 1080, 30));
+        assert_eq!(info.tier_label, "1080p");
+        assert!(info.send_available);
         assert_eq!(
-            video_config_from_settings(&state).quality,
-            VideoQuality::P4k60
+            info.notice.as_deref(),
+            Some("4k60 not supported on this device — using 1080p")
         );
         // Default ICE: the public STUN server, no TURN relay.
         let ice = ice_config_from_settings(&state);
@@ -8909,6 +9618,256 @@ mod tests {
         assert_eq!(ice.turn.url, "turn:turn.example.org:3478");
         assert_eq!(ice.turn.username, "ada");
         assert!(ice.use_relay_only());
+    }
+
+    #[test]
+    fn settings_reject_unknown_video_quality() {
+        // The quality field validates on save (it already did):
+        // an unknown value is rejected with the allowed list,
+        // never stored and never silently reinterpreted.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        for bad in ["4k120", "1440p", "", "4K"] {
+            let form = SettingsForm {
+                display_name: "Test",
+                notifications: true,
+                read_receipts: true,
+                typing_indicators: true,
+                max_quality: bad,
+                relay_url: "",
+                use_relay: false,
+                turn_url: "",
+                turn_username: "",
+                turn_credential: "",
+                turn_relay_only: false,
+            };
+            let error = save_settings(&state, &form).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Video quality must be 720p, 1080p, 4k or 4k60"),
+                "quality {bad:?}: {error}"
+            );
+        }
+        // A valid value still saves.
+        let form = SettingsForm {
+            display_name: "Test",
+            notifications: true,
+            read_receipts: true,
+            typing_indicators: true,
+            max_quality: "720p",
+            relay_url: "",
+            use_relay: false,
+            turn_url: "",
+            turn_username: "",
+            turn_credential: "",
+            turn_relay_only: false,
+        };
+        assert!(save_settings(&state, &form).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    // One matrix test covering every status branch: splitting
+    // it would scatter the expected strings across helpers and
+    // hide which input produces which line.
+    fn call_video_status_text_matrix() {
+        let info = |tier_label: &str, notice: Option<&str>| CallVideoInfo {
+            tier_label: tier_label.to_string(),
+            send_available: true,
+            notice: notice.map(str::to_string),
+        };
+        let unavailable = CallVideoInfo {
+            tier_label: "1080p".to_string(),
+            send_available: false,
+            notice: Some(
+                "Video sending is not available on this device — the call is audio-only; the camera still previews locally."
+                    .to_string(),
+            ),
+        };
+        // Audio calls never mention video.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Audio,
+                CallState::Connected,
+                false,
+                false,
+                Some(&info("1080p", None)),
+                false,
+                0,
+                0,
+                true
+            ),
+            "Audio call — Opus 48 kHz."
+        );
+        // No live call: no status line.
+        for state in [CallState::Idle, CallState::Ended, CallState::Failed] {
+            assert_eq!(
+                call_video_status_text(
+                    MediaKind::Video,
+                    state,
+                    false,
+                    false,
+                    Some(&info("1080p", None)),
+                    false,
+                    0,
+                    0,
+                    true
+                ),
+                ""
+            );
+        }
+        // Not set up yet.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connecting,
+                false,
+                false,
+                None,
+                false,
+                0,
+                0,
+                true
+            ),
+            "Video call — setting up…"
+        );
+        // Connecting names the tier; a fallback notice rides along.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Ringing,
+                false,
+                false,
+                Some(&info("1080p", Some("4k60 not supported on this device — using 1080p"))),
+                false,
+                0,
+                0,
+                true
+            ),
+            "Connecting — video starts when the call connects (1080p). 4k60 not supported on this device — using 1080p"
+        );
+        // Connected, camera, nothing received yet.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                false,
+                Some(&info("1080p", None)),
+                false,
+                0,
+                0,
+                true
+            ),
+            "Camera — 1080p · Waiting for peer video…"
+        );
+        // Connected, sharing the screen.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                true,
+                false,
+                Some(&info("1080p", None)),
+                false,
+                0,
+                0,
+                true
+            ),
+            "Sharing your screen — 1080p · Waiting for peer video…"
+        );
+        // Connected, camera off.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                true,
+                Some(&info("1080p", None)),
+                false,
+                0,
+                0,
+                true
+            ),
+            "Camera off · Waiting for peer video…"
+        );
+        // Remote video live, and the peer sharing their screen.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                false,
+                Some(&info("1080p", None)),
+                false,
+                3,
+                1,
+                true
+            ),
+            "Camera — 1080p · Peer video is live"
+        );
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                false,
+                Some(&info("1080p", None)),
+                true,
+                3,
+                1,
+                true
+            ),
+            "Camera — 1080p · Peer is sharing their screen"
+        );
+        // Frames arriving but nothing decodable on this build.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                false,
+                Some(&info("1080p", None)),
+                false,
+                3,
+                0,
+                false
+            ),
+            "Camera — 1080p · Receiving peer video, but this build cannot decode it yet"
+        );
+        // Frames arriving, decoder present, first frame still
+        // assembling.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                false,
+                Some(&info("1080p", None)),
+                false,
+                3,
+                0,
+                true
+            ),
+            "Camera — 1080p · Receiving peer video…"
+        );
+        // No encoder on this device: the honest reason, plus the
+        // remote state.
+        assert_eq!(
+            call_video_status_text(
+                MediaKind::Video,
+                CallState::Connected,
+                false,
+                false,
+                Some(&unavailable),
+                false,
+                0,
+                0,
+                false
+            ),
+            "Video sending is not available on this device — the call is audio-only; the camera still previews locally. · Waiting for peer video…"
+        );
     }
 
     #[test]
