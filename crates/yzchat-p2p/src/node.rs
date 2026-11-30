@@ -339,6 +339,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tokio_udp_loopback_round_trip() {
+        // Sanity check for the audio-call diagnosis: plain tokio
+        // UDP sockets exchanging datagrams on loopback. If this
+        // fails, the sandbox blocks UDP and no WebRTC ICE test can
+        // connect here; if it passes, an ICE stall is in the
+        // WebRTC stack, not the sandbox.
+        let a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        a.send(b"ping".as_slice()).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), b.recv(&mut buf))
+            .await
+            .expect("loopback UDP recv timed out")
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+    }
+
+    #[tokio::test]
     async fn two_nodes_exchange_a_frame() {
         // Two in-process nodes exchanging one frame over the real
         // transport. In environments where UDP is blocked (this
