@@ -22,8 +22,8 @@ pub mod records;
 pub mod store;
 
 pub use records::{
-    ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord, ReactionRecord,
-    SettingsRecord,
+    ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord,
+    PendingGroupDeliveryRecord, PendingReactionRecord, ReactionRecord, SettingsRecord,
 };
 pub use store::Store;
 

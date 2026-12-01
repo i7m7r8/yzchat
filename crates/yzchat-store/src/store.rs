@@ -7,7 +7,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
 
 use crate::records::{
-    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, ReactionRecord, SettingsRecord,
+    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, PendingGroupDeliveryRecord,
+    PendingReactionRecord, ReactionRecord, SettingsRecord,
 };
 use crate::Result;
 
@@ -18,10 +19,17 @@ const GROUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("groups");
 const SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("settings");
 const MEDIA: TableDefinition<&str, &[u8]> = TableDefinition::new("media");
 const REACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("reactions");
+/// Pending reaction deliveries (retry queue, see
+/// [`PendingReactionRecord`]).
+const PENDING_REACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_reactions");
+/// Pending per-member copies of group text messages (fan-out
+/// queue, see [`PendingGroupDeliveryRecord`]).
+const PENDING_GROUP_DELIVERIES: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("pending_group_deliveries");
 /// The value tables (AEAD-encrypted records) re-encrypted by
 /// [`Store::rekey`]. Index tables hold only plaintext ids, so they
 /// are not in this list.
-const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 7] = [
+const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 9] = [
     CONTACTS,
     CONVERSATIONS,
     MESSAGES,
@@ -29,6 +37,8 @@ const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 7] = [
     SETTINGS,
     MEDIA,
     REACTIONS,
+    PENDING_REACTIONS,
+    PENDING_GROUP_DELIVERIES,
 ];
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
@@ -152,6 +162,8 @@ impl Store {
             let _ = txn.open_table(SETTINGS)?;
             let _ = txn.open_table(MEDIA)?;
             let _ = txn.open_table(REACTIONS)?;
+            let _ = txn.open_table(PENDING_REACTIONS)?;
+            let _ = txn.open_table(PENDING_GROUP_DELIVERIES)?;
             let _ = txn.open_table(MSG_BY_CONV)?;
             let _ = txn.open_table(WORD_INDEX)?;
             let _ = txn.open_table(MEDIA_BY_CONV)?;
@@ -786,6 +798,119 @@ impl Store {
         self.list(REACTIONS)
     }
 
+    /// Key for one pending reaction: one row per (message,
+    /// emoji), so toggling the same reaction again supersedes
+    /// the pending row instead of queueing a second delivery.
+    fn pending_reaction_key(message_id: &str, emoji: &str) -> String {
+        format!("{message_id}:{emoji}")
+    }
+
+    /// Store (or supersede) a pending reaction delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_pending_reaction(&self, pending: &PendingReactionRecord) -> Result<()> {
+        let key = Self::pending_reaction_key(&pending.message_id, &pending.emoji);
+        self.put(PENDING_REACTIONS, &key, pending)
+    }
+
+    /// The pending reaction delivery for one (message, emoji),
+    /// if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_pending_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<Option<PendingReactionRecord>> {
+        let key = Self::pending_reaction_key(message_id, emoji);
+        self.get(PENDING_REACTIONS, &key)
+    }
+
+    /// All pending reaction deliveries, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_pending_reactions(&self) -> Result<Vec<PendingReactionRecord>> {
+        let mut pending: Vec<PendingReactionRecord> = self.list(PENDING_REACTIONS)?;
+        pending.sort_by_key(|record| record.created_millis);
+        Ok(pending)
+    }
+
+    /// Remove a pending reaction delivery (delivered, or
+    /// superseded by a newer toggle of the same reaction).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_pending_reaction(&self, message_id: &str, emoji: &str) -> Result<()> {
+        let key = Self::pending_reaction_key(message_id, emoji);
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(PENDING_REACTIONS)?;
+            t.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Key for one pending group delivery: one row per (group,
+    /// message, member).
+    fn pending_group_delivery_key(group_id: &str, message_id: &str, member_id: &str) -> String {
+        format!("{group_id}:{message_id}:{member_id}")
+    }
+
+    /// Store a pending per-member copy of a group text message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_pending_group_delivery(&self, pending: &PendingGroupDeliveryRecord) -> Result<()> {
+        let key = Self::pending_group_delivery_key(
+            &pending.group_id,
+            &pending.message_id,
+            &pending.member_id,
+        );
+        self.put(PENDING_GROUP_DELIVERIES, &key, pending)
+    }
+
+    /// All pending per-member group deliveries, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_pending_group_deliveries(&self) -> Result<Vec<PendingGroupDeliveryRecord>> {
+        let mut pending: Vec<PendingGroupDeliveryRecord> = self.list(PENDING_GROUP_DELIVERIES)?;
+        pending.sort_by_key(|record| record.created_millis);
+        Ok(pending)
+    }
+
+    /// Remove a pending per-member group delivery (delivered, or
+    /// no longer deliverable).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_pending_group_delivery(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        member_id: &str,
+    ) -> Result<()> {
+        let key = Self::pending_group_delivery_key(group_id, message_id, member_id);
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(PENDING_GROUP_DELIVERIES)?;
+            t.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Store settings (single row, key `"settings"`).
     ///
     /// # Errors
@@ -851,6 +976,7 @@ mod tests {
             safety_number: None,
             verified: false,
             blocked: false,
+            push_endpoint: None,
             created_millis: 1,
         };
         store.put_contact(&contact).unwrap();
@@ -877,6 +1003,7 @@ mod tests {
             safety_number: None,
             verified: false,
             blocked: false,
+            push_endpoint: None,
             created_millis: 1,
         };
         store.put_contact(&contact).unwrap();
@@ -1135,5 +1262,107 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].peer_id, "peer-b");
         assert_eq!(store.get_reactions_for("nope").unwrap().len(), 0);
+    }
+
+    fn pending_reaction(message_id: &str, emoji: &str, added: bool) -> PendingReactionRecord {
+        PendingReactionRecord {
+            message_id: message_id.into(),
+            conversation_id: "conv-a".into(),
+            peer_id: "peer-b".into(),
+            emoji: emoji.into(),
+            added,
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: 10,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn pending_reactions_supersede_per_message_and_emoji() {
+        let (_dir, path) = temp_db("pending-reactions");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        // Toggling the same reaction twice supersedes the row: the
+        // `added` flag flips instead of queueing a second delivery.
+        store
+            .put_pending_reaction(&pending_reaction("m1", "❤️", true))
+            .unwrap();
+        let mut removed = pending_reaction("m1", "❤️", false);
+        removed.attempts = 2;
+        removed.last_error = Some("dial failed".into());
+        store.put_pending_reaction(&removed).unwrap();
+        // A different emoji on the same message is a separate row.
+        store
+            .put_pending_reaction(&pending_reaction("m1", "👍", true))
+            .unwrap();
+        let all = store.list_pending_reactions().unwrap();
+        assert_eq!(all.len(), 2);
+        let current = store.get_pending_reaction("m1", "❤️").unwrap().unwrap();
+        assert!(!current.added);
+        assert_eq!(current.attempts, 2);
+        assert_eq!(current.last_error.as_deref(), Some("dial failed"));
+        // Pending rows are encrypted at rest like every value.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"dial failed"));
+        let reopened = Store::open(&path, [7u8; 32]).unwrap();
+        assert_eq!(reopened.list_pending_reactions().unwrap().len(), 2);
+        reopened.remove_pending_reaction("m1", "❤️").unwrap();
+        assert_eq!(reopened.list_pending_reactions().unwrap().len(), 1);
+        assert!(reopened.get_pending_reaction("m1", "❤️").unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_reactions_survive_rekey() {
+        let (_dir, path) = temp_db("pending-reactions-rekey");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_pending_reaction(&pending_reaction("m1", "❤️", true))
+            .unwrap();
+        store.rekey([8u8; 32]).unwrap();
+        assert_eq!(store.list_pending_reactions().unwrap().len(), 1);
+    }
+
+    fn pending_group_delivery(
+        group_id: &str,
+        message_id: &str,
+        member_id: &str,
+    ) -> PendingGroupDeliveryRecord {
+        PendingGroupDeliveryRecord {
+            group_id: group_id.into(),
+            message_id: message_id.into(),
+            member_id: member_id.into(),
+            text: "hello group".into(),
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: 10,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn pending_group_deliveries_round_trip_per_member() {
+        let (_dir, path) = temp_db("pending-group");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_pending_group_delivery(&pending_group_delivery("g1", "m1", "peer-b"))
+            .unwrap();
+        store
+            .put_pending_group_delivery(&pending_group_delivery("g1", "m1", "peer-c"))
+            .unwrap();
+        // Same member, different message: a separate row.
+        store
+            .put_pending_group_delivery(&pending_group_delivery("g1", "m2", "peer-b"))
+            .unwrap();
+        let all = store.list_pending_group_deliveries().unwrap();
+        assert_eq!(all.len(), 3);
+        store
+            .remove_pending_group_delivery("g1", "m1", "peer-b")
+            .unwrap();
+        assert_eq!(store.list_pending_group_deliveries().unwrap().len(), 2);
+        // The plaintext is encrypted at rest.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"hello group"));
     }
 }

@@ -6,6 +6,7 @@ members = [
     "crates/yzchat-store",
     "crates/yzchat-messaging",
     "crates/yzchat-media",
+    "crates/yzchat-push",
     "crates/yzchat-app",
     "crates/yzchat-desktop",
 ]

@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::{
-    dht::{endpoint_data_for, DhtDiscovery, DhtLookup, DhtStatus},
+    dht::{endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus},
     protocol::{read_frame, write_frame, HandshakeFrame, IncomingFrame, YzchatProtocol, ALPN},
     P2pError, Result,
 };
@@ -20,7 +20,9 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeMode {
     /// Direct + LAN only. No relay, no DNS/Pkarr lookup, no n0 servers.
-    /// This is the default and the only mode that is truly server-free.
+    /// This is the mode when the user turns DHT discovery off in
+    /// Settings; it publishes nothing anywhere, and it is the only
+    /// mode that contacts no well-known host at all.
     Local,
     /// Direct + LAN + worldwide discovery over the `BitTorrent`
     /// mainline DHT (see `crate::dht`). No relay, no n0 servers:
@@ -32,7 +34,8 @@ pub enum NodeMode {
     /// join the network. Trade-off: our direct IP addresses are
     /// visible in a public signed record to anyone who knows our
     /// endpoint id — that is the price of being findable without
-    /// a server, and it is opt-in via this mode.
+    /// a server. This is the default mode: DHT discovery is on
+    /// unless the user turns it off in Settings.
     WithDht,
     /// Opt-in: iroh's public (n0) relay + lookup, for NAT traversal.
     /// The relay forwards encrypted QUIC packets only; it cannot read
@@ -292,6 +295,16 @@ impl Node {
         }
     }
 
+    /// Live DHT diagnostics for this node (see
+    /// [`DhtDiagnostics`]): lookups and publishes so far, nodes
+    /// reached, last publish time, and the last error. `None`
+    /// when DHT discovery is off for this node or the DHT node
+    /// failed to start.
+    #[must_use]
+    pub fn dht_diagnostics(&self) -> Option<DhtDiagnostics> {
+        self.dht.as_ref().map(DhtDiscovery::diagnostics)
+    }
+
     /// Find a peer by endpoint id through the mainline DHT, with
     /// the default lookup timeout. Returns
     /// [`DhtLookup::Unavailable`] (never a fake address) when DHT
@@ -315,6 +328,53 @@ impl Node {
                     "DHT discovery is off for this node — bind with DHT discovery to look a peer up by endpoint id".to_string(),
                 ),
             },
+        }
+    }
+
+    /// Find a peer by endpoint id and read their push endpoint
+    /// from the same DHT record, giving up after `timeout`.
+    /// Returns the dialable address plus the push endpoint when
+    /// the peer published one (in the record's user data, see
+    /// `yzchat-push`). `None` when DHT discovery is off, the DHT
+    /// cannot be reached, or the id has no record — never a
+    /// fabricated address or endpoint. The address and the push
+    /// endpoint come from one lookup, so the wake path does not
+    /// pay for two round trips.
+    pub async fn find_peer_info_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+    ) -> Option<(EndpointAddr, Option<yzchat_push::PushEndpoint>)> {
+        let dht = self.dht.as_ref()?;
+        let info = dht.lookup_info_with_timeout(peer, timeout).await?;
+        let push = info.user_data().and_then(|user_data| {
+            yzchat_push::PushEndpoint::from_user_data_str(user_data.as_ref())
+        });
+        Some((info.to_endpoint_addr(), push))
+    }
+
+    /// Publish (or clear) our push endpoint in the signed DHT
+    /// record, as user data (see `yzchat-push`: the compact
+    /// `yzpush1` encoding, at most 245 bytes). `None` clears it.
+    /// The record is re-published immediately, and the endpoint's
+    /// own user data is updated too, so iroh's automatic
+    /// re-publish on address changes keeps carrying it. A no-op
+    /// outside `WithDht` mode (there is no record to publish to),
+    /// and a no-op when the endpoint cannot be encoded (an
+    /// over-long URL is dropped, never truncated into an
+    /// unusable value).
+    pub fn publish_push_endpoint(&self, push: Option<&yzchat_push::PushEndpoint>) {
+        use std::str::FromStr as _;
+
+        let user_data = push
+            .and_then(yzchat_push::PushEndpoint::to_user_data_string)
+            .and_then(|encoded| iroh::endpoint_info::UserData::from_str(&encoded).ok());
+        self.endpoint
+            .set_user_data_for_address_lookup(user_data.clone());
+        if let Some(dht) = &self.dht {
+            let mut data = endpoint_data_for(&self.addr());
+            data.set_user_data(user_data);
+            dht.publish(&data);
         }
     }
 

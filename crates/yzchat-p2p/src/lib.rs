@@ -34,8 +34,8 @@ pub mod node;
 pub mod protocol;
 
 pub use dht::{
-    endpoint_data_for, DhtDiscovery, DhtLookup, DhtStatus, DEFAULT_DHT_LOOKUP_TIMEOUT,
-    DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS,
+    endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus,
+    DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS,
 };
 pub use discovery::{
     advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, MdnsStatus, PeerInfo,

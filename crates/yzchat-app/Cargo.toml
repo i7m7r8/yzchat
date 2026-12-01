@@ -33,6 +33,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 yzchat-crypto = { path = "../yzchat-crypto" }
 yzchat-p2p = { path = "../yzchat-p2p" }
+yzchat-push = { path = "../yzchat-push" }
 yzchat-store = { path = "../yzchat-store" }
 yzchat-messaging = { path = "../yzchat-messaging" }
 yzchat-media = { path = "../yzchat-media" }
@@ -53,6 +54,10 @@ opus = "0.4"
 dirs = "7"
 argon2 = "0.6"
 keyring = "4"
+# `keyring-core` is used directly (not only through `keyring`):
+# `keychain_entry` in src/lib.rs returns a `keyring_core::Entry`
+# on every platform, so the store-key code has one entry type.
+keyring-core = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Native file pickers on every platform, via robius-file-picker 0.3.1:
@@ -99,6 +104,13 @@ slint = { version = "1.19", features = ["backend-android-activity-06"] }
 android-activity = "0.6"
 jni = "0.22"
 ndk = "0.9"
+# Android Keystore as the primary store-key backend (see
+# `keychain_entry` in src/lib.rs): `android-native-keyring-store`
+# keeps the generated store key in SharedPreferences encrypted
+# under an Android Keystore key. The `keyring` v1 API has no
+# Android branch, so the app talks to the store through
+# `keyring-core` (a direct dependency above) + this backend.
+android-native-keyring-store = "1"
 
 # Clipboard on desktop (`src/lib.rs` uses arboard there; Android
 # uses the JNI ClipboardManager in `src/android.rs`).
@@ -112,7 +124,7 @@ arboard = "3"
 # cargo-apk2 still needs them for the build. Keep the two in sync.
 [package.metadata.android]
 package = "org.yzchat"
-build_targets = ["aarch64-linux-android"]
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
 manifest_override = "android/AndroidManifest.xml"
 # Java sources compiled into DEX by cargo-apk2 (no Gradle/Kotlin):
 # the foreground call service and the MediaProjection capture
@@ -222,6 +234,11 @@ categories = ["android.intent.category.LAUNCHER"]
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = "3"
+# In-memory `keyring-core` sample store, so tests can exercise
+# the keychain-first store-key ordering
+# (`obtain_store_key_with_keychain`) against a working keychain
+# instead of the host's real one.
+keyring-core = { version = "1", features = ["sample"] }
 # Temporary diagnostic only (settings blank-page geometry test):
 # headless Slint testing backend + element search API. The
 # `renderer-software` feature turns on headless rendering so

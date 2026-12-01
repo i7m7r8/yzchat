@@ -59,11 +59,13 @@ use yzchat_messaging::{
 };
 use yzchat_p2p::{
     advertise_port, safety_number_for_invite, safety_number_from_public_identity, DhtStatus,
-    HandshakeFrame, IncomingFrame, KnownPeerCache, MdnsDiscovery, Node, PeerInfo,
+    HandshakeFrame, IncomingFrame, KnownPeerCache, MdnsDiscovery, MdnsStatus, Node, PeerInfo,
     DHT_BOOTSTRAP_NODES,
 };
+use yzchat_push::{PushEndpoint, PushManager, WakeOutcome};
 use yzchat_store::records::{
-    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, SettingsRecord,
+    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, PendingGroupDeliveryRecord,
+    PendingReactionRecord, SettingsRecord,
 };
 use yzchat_store::Store;
 
@@ -104,6 +106,16 @@ mod qr_scan;
 #[allow(dead_code)]
 mod libcxx_hash_memory;
 
+/// Push notifications (`src/push.rs`): UnifiedPush distributor
+/// registration + wake pings, FCM sender (SDK binding still
+/// missing — see [`yzchat_push::FCM_GAP`]), the real
+/// message-notification sender behind the notifications toggle,
+/// and the incoming-call ringtone. Declared unconditionally so
+/// its pure parts (distributor choice, wake throttle) are tested
+/// on host; the JNI bridges are Android-gated inside the module.
+#[allow(dead_code)]
+mod push;
+
 slint::include_modules!();
 
 /// Maximum text message size: 64 KiB.
@@ -131,6 +143,36 @@ pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
 pub const BACKUP_VERSION: u32 = 1;
 /// Identity file format version.
 const IDENTITY_FILE_VERSION: u32 = 2;
+/// Retry budget for a pending reaction delivery or a pending
+/// per-member group delivery: 6 attempts over ~25 minutes
+/// (5 s, 15 s, 45 s, 2 min, 5 min, 15 min), then the row is
+/// failed, never retried again, and surfaced honestly instead
+/// of silently pretending the peer saw it.
+const MAX_DELIVERY_ATTEMPTS: u32 = 6;
+/// Backoff (millis) before attempt `n` (0-based) of a pending
+/// reaction / group delivery.
+const DELIVERY_BACKOFF_MILLIS: [u64; 6] = [5_000, 15_000, 45_000, 120_000, 300_000, 900_000];
+/// How often the node task retries due pending reactions and
+/// group deliveries (millis). The loop itself polls every ~50 ms;
+/// this throttle keeps the retry scan cheap.
+const RETRY_FLUSH_INTERVAL_MILLIS: u64 = 5_000;
+/// How long a pending group delivery lives when its member never
+/// gets a dialable address (millis): a day, then it is dropped.
+/// Attempts only count dial failures; a member with no address
+/// at all does not burn attempts, so without this cap the row
+/// would live forever.
+const PENDING_GROUP_DELIVERY_TTL_MILLIS: u64 = 24 * 60 * 60 * 1000;
+
+/// Backoff (millis) before retry attempt `attempts` (0-based).
+/// Past the table the last delay repeats, so a caller that keeps
+/// retrying never spins.
+#[must_use]
+fn delivery_backoff_millis(attempts: u32) -> u64 {
+    DELIVERY_BACKOFF_MILLIS
+        .get(attempts as usize)
+        .copied()
+        .unwrap_or(*DELIVERY_BACKOFF_MILLIS.last().unwrap_or(&900_000))
+}
 
 /// Encode bytes as lowercase hex.
 #[must_use]
@@ -423,30 +465,122 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
 }
 
-/// Try to load a previously generated random key from the OS keychain.
-fn keychain_load() -> Option<[u8; 32]> {
-    let entry = keyring::Entry::new("yzchat", "store-key").ok()?;
+/// The OS keychain entry holding the generated store key, if the
+/// platform has a usable keychain.
+///
+/// This is the *primary* key backend: on Android it is the Android
+/// Keystore (`SharedPreferences` encrypted under a Keystore key, via
+/// `android-native-keyring-store`, initialised by android-activity
+/// through `ndk-context` before `android_main` runs — see
+/// [`android_keychain_entry`]); on desktop it is the `keyring` v1
+/// entry (macOS Keychain / Windows Credential Manager / Linux
+/// Secret Service). It returns `None` when the platform has no
+/// usable keychain — notably on Android when the Keystore cannot
+/// be reached, in which case the encrypted-file fallback below is
+/// the guaranteed path.
+///
+/// Why `keyring_core::Entry` and not `keyring::Entry` on Android:
+/// the `keyring` v1 API has no Android branch at all — its store
+/// initialiser errors with "must be macOS, Windows, or a
+/// non-iOS, non-Android *nix variant" on Android, so
+/// `keyring::Entry::new` can never succeed there, and the app
+/// silently fell back to `store-key.bin` on every Android launch.
+/// The Android store is wired here through `keyring-core` (the
+/// same `Entry` API the v1 wrapper wraps) plus the
+/// `android-native-keyring-store` backend, exactly the
+/// combination the keyring project documents for apps that need
+/// to choose their store per platform.
+fn keychain_entry() -> Option<keyring_core::Entry> {
+    #[cfg(target_os = "android")]
+    {
+        return android_keychain_entry();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        keyring::Entry::new("yzchat", "store-key")
+            .ok()
+            .map(|entry| entry.inner)
+    }
+}
+
+/// The Android Keystore entry for the generated store key.
+///
+/// The store is created once (a named `keyring-core` store backed
+/// by SharedPreferences + Android Keystore, default configuration)
+/// and reused: creating it is the step that touches the Keystore,
+/// and a second creation would re-read the same SharedPreferences
+/// file. A `None` is cached too — when the Keystore is
+/// unavailable the app must not retry the (failing) Keystore
+/// setup on every key load; it falls back to the encrypted file
+/// for the rest of the process instead.
+///
+/// The `ndk-context` the store needs is initialised by
+/// android-activity's activity setup, before `android_main`
+/// runs, so no Java-side initialisation is needed here.
+#[cfg(target_os = "android")]
+fn android_keychain_entry() -> Option<keyring_core::Entry> {
+    // Stored as the trait object `Entry::new_in_store` takes:
+    // `&Arc<Store>` does not coerce to `&Arc<dyn
+    // CredentialStoreApi>` on its own, so the unsized coercion
+    // happens here, once, when the store is created.
+    static ANDROID_STORE: std::sync::OnceLock<
+        Option<std::sync::Arc<keyring_core::CredentialStore>>,
+    > = std::sync::OnceLock::new();
+    let store = ANDROID_STORE.get_or_init(|| {
+        match android_native_keyring_store::Store::new_with_configuration(
+            &std::collections::HashMap::new(),
+        ) {
+            Ok(store) => {
+                info!("Android Keystore initialised for the store key");
+                Some(store as std::sync::Arc<keyring_core::CredentialStore>)
+            }
+            Err(error) => {
+                warn!(
+                    "Android Keystore unavailable ({error}); the store key falls back to the encrypted file"
+                );
+                None
+            }
+        }
+    });
+    let store = store.as_ref()?;
+    keyring_core::Entry::new_in_store(store, "yzchat", "store-key").ok()
+}
+
+/// Load a previously generated random key from the OS keychain
+/// through the given entry (see [`keychain_entry`]).
+fn keychain_load_from(entry: &keyring_core::Entry) -> Option<[u8; 32]> {
     let hex = entry.get_password().ok()?;
     let bytes = hex_decode(&hex).ok()?;
     <[u8; 32]>::try_from(bytes).ok()
 }
 
+/// Store a generated random key in the OS keychain through the
+/// given entry (see [`keychain_entry`]).
+fn keychain_store_to(entry: &keyring_core::Entry, key: &[u8; 32]) -> bool {
+    entry.set_password(&hex_encode(key)).is_ok()
+}
+
+/// Try to load a previously generated random key from the OS keychain.
+fn keychain_load() -> Option<[u8; 32]> {
+    keychain_entry().and_then(|entry| keychain_load_from(&entry))
+}
+
 /// Try to store a generated random key in the OS keychain.
 fn keychain_store(key: &[u8; 32]) -> bool {
-    match keyring::Entry::new("yzchat", "store-key") {
-        Ok(entry) => entry.set_password(&hex_encode(key)).is_ok(),
-        Err(_) => false,
-    }
+    keychain_entry().is_some_and(|entry| keychain_store_to(&entry, key))
 }
 
 /// Obtain the 32-byte store key.
 ///
-/// Order: a passphrase-wrapped key (see [`wrap_store_key`]), a
-/// local 0600 key file, the OS keychain, a passphrase-derived key
-/// (Argon2id over a persisted salt, legacy path), or — on first run
-/// with no passphrase available — a fresh random key kept in the
-/// keychain, or in a 0600 file with a clear warning when the keychain
-/// is absent.
+/// Order: a passphrase-wrapped key (see [`wrap_store_key`]), the
+/// OS keychain — the Android Keystore on Android, the platform
+/// keychain on desktop — then a local 0600 key file (kept as the
+/// guaranteed fallback when the keychain is absent, and migrated
+/// into the keychain on load when the keychain becomes available),
+/// a passphrase-derived key (Argon2id over a persisted salt,
+/// legacy path), or — on first run with no passphrase available —
+/// a fresh random key kept in the keychain, or in a 0600 file
+/// with a clear warning when the keychain is absent.
 ///
 /// # Errors
 ///
@@ -476,6 +610,21 @@ pub fn obtain_store_key_with(
     data_dir: &Path,
     explicit_passphrase: Option<&str>,
 ) -> anyhow::Result<[u8; 32]> {
+    obtain_store_key_with_keychain(data_dir, explicit_passphrase, keychain_load, keychain_store)
+}
+
+/// [`obtain_store_key_with`] with the keychain access injected,
+/// so tests can exercise the keychain-first ordering against a
+/// working keychain (a `keyring-core` sample store) instead of
+/// the host's real one. The production wrappers are
+/// [`keychain_load`] / [`keychain_store`]; the ordering below is
+/// the behaviour under test, not a test-only path.
+fn obtain_store_key_with_keychain(
+    data_dir: &Path,
+    explicit_passphrase: Option<&str>,
+    keychain_load: impl Fn() -> Option<[u8; 32]>,
+    keychain_store: impl Fn(&[u8; 32]) -> bool,
+) -> anyhow::Result<[u8; 32]> {
     let wrap_file = data_dir.join(STORE_KEY_WRAP_FILE);
     if wrap_file.exists() {
         let wrapped = std::fs::read(&wrap_file)?;
@@ -484,14 +633,26 @@ pub fn obtain_store_key_with(
         };
         return unwrap_store_key(&wrapped, &passphrase);
     }
+    // The keychain is the primary backend: a key stored there
+    // (Android Keystore, platform keychain) wins over the file,
+    // so a device that migrated keeps using the Keystore.
+    if let Some(key) = keychain_load() {
+        info!("store key loaded from the OS keychain");
+        return Ok(key);
+    }
     let key_file = data_dir.join("store-key.bin");
     if key_file.exists() {
         let bytes = std::fs::read(&key_file)?;
-        return <[u8; 32]>::try_from(bytes)
-            .map_err(|_| anyhow::anyhow!("store-key.bin is not 32 bytes"));
-    }
-    if let Some(key) = keychain_load() {
-        info!("store key loaded from the OS keychain");
+        let key = <[u8; 32]>::try_from(bytes)
+            .map_err(|_| anyhow::anyhow!("store-key.bin is not 32 bytes"))?;
+        // Best-effort migration: the file was the only backend
+        // before the Keystore was wired in, so copy the key into
+        // the keychain when it becomes available. The file stays
+        // as the guaranteed fallback — it is only removed by an
+        // explicit "set passphrase" action, never here.
+        if keychain_store(&key) {
+            info!("store key migrated from the key file into the OS keychain");
+        }
         return Ok(key);
     }
     let salt_file = data_dir.join("key-salt.bin");
@@ -624,11 +785,11 @@ fn unwrap_store_key(wrapped: &[u8], passphrase: &str) -> anyhow::Result<[u8; 32]
 /// or the removal failed, in which case the caller warns that the
 /// passphrase may not be required on this device.
 fn delete_keychain_store_key() -> bool {
-    match keyring::Entry::new("yzchat", "store-key") {
-        Ok(entry) => match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => true,
-            Err(_) => false,
-        },
+    let Some(entry) = keychain_entry() else {
+        return false;
+    };
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring_core::Error::NoEntry) => true,
         Err(_) => false,
     }
 }
@@ -700,9 +861,13 @@ pub fn set_store_passphrase(
 
 /// Settings kept in `app-settings.json` in the data directory:
 /// notifications, the custom relay URL, the opt-in STUN toggle,
-/// and the opt-in DHT discovery toggle. The other settings live
-/// in the store `SettingsRecord`.
+/// and the DHT discovery toggle (on by default). The other
+/// settings live in the store `SettingsRecord`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// A settings struct is a bundle of independent toggles by
+/// nature: four bools here is the honest shape, not a design
+/// smell to split apart.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ExtraSettings {
     /// Whether notifications are enabled.
     pub notifications: bool,
@@ -715,19 +880,44 @@ pub struct ExtraSettings {
     /// saved before this toggle existed still parse (as off).
     #[serde(default)]
     pub use_stun: bool,
-    /// Whether the user opted into mainline DHT discovery
-    /// (`NodeMode::WithDht`). Off by default: with it off, the
-    /// node binds local-only, publishes nothing anywhere, and
-    /// contacts none of the DHT bootstrap nodes. With it on, the
+    /// Whether mainline DHT discovery is on
+    /// (`NodeMode::WithDht`). On by default: with it on, the
     /// node publishes our direct IP addresses in a public signed
     /// pkarr record so peers can find us by endpoint id, and
     /// dialing by endpoint id resolves through the DHT — the
-    /// trade-off is stated on the Settings page. `#[serde(default)]`
-    /// so settings files saved before this toggle existed still
-    /// parse (as off).
-    #[serde(default)]
+    /// trade-off is stated on the Settings page and in the
+    /// first-run notice (see `dht_notice_pending`). With it off,
+    /// the node binds local-only, publishes nothing anywhere, and
+    /// contacts none of the DHT bootstrap nodes. The serde
+    /// default makes a missing key parse as on; files saved
+    /// before this toggle existed are additionally migrated by
+    /// [`load_extra_settings`] (DHT on + notice pending), never
+    /// silently left off.
+    #[serde(default = "default_use_dht")]
     pub use_dht: bool,
+    /// Whether the first-run DHT notice still needs showing (see
+    /// [`DHT_NOTICE_TEXT`]). Set by the migration in
+    /// [`load_extra_settings`] for settings saved before DHT
+    /// discovery was on by default, and cleared when the user
+    /// dismisses the notice in Settings. `#[serde(default)]` so
+    /// older files parse (as no notice pending).
+    #[serde(default)]
+    pub dht_notice_pending: bool,
 }
+
+/// The default for [`ExtraSettings::use_dht`]: DHT discovery is
+/// on by default (Jami-style — the distributed discovery
+/// network, still no central server). Used as the serde default
+/// so a fresh install gets it on.
+fn default_use_dht() -> bool {
+    true
+}
+
+/// The first-run DHT notice: shown once to users whose settings
+/// predate DHT-by-default, until they dismiss it. It states the
+/// public-record trade-off in plain language and names the way
+/// out (turn DHT off in Settings).
+pub const DHT_NOTICE_TEXT: &str = "DHT discovery is now on by default: this device publishes its direct IP address in a public signed record on the BitTorrent mainline DHT, so anyone who knows your endpoint ID can find you — and you can find others worldwide with no server. No messages, accounts, or call content are ever stored there; only your address. Turn DHT off below if you would rather stay findable only by invite or on your LAN.";
 
 impl Default for ExtraSettings {
     fn default() -> Self {
@@ -735,12 +925,23 @@ impl Default for ExtraSettings {
             notifications: true,
             relay_url: String::new(),
             use_stun: false,
-            use_dht: false,
+            use_dht: true,
+            dht_notice_pending: false,
         }
     }
 }
 
 /// Load extra settings, or the defaults when none were saved.
+///
+/// Migration: a settings file saved before the DHT toggle
+/// existed has no `use_dht` key. Such a file belonged to a user
+/// who never chose — DHT was off for them only because off was
+/// the old default — so the migration turns DHT on and marks
+/// the first-run notice pending ([`DHT_NOTICE_TEXT`]), and
+/// writes the migrated file back so the notice survives until
+/// dismissed. A file that *does* carry `use_dht` (including an
+/// explicit `false` the user set after the change) is respected
+/// exactly as saved: the migration never overrides a choice.
 ///
 /// # Errors
 ///
@@ -751,7 +952,22 @@ pub fn load_extra_settings(data_dir: &Path) -> anyhow::Result<ExtraSettings> {
         return Ok(ExtraSettings::default());
     }
     let json = std::fs::read(&path)?;
-    Ok(serde_json::from_slice(&json)?)
+    let value: serde_json::Value = serde_json::from_slice(&json)?;
+    let mut settings: ExtraSettings = serde_json::from_value(value.clone())?;
+    let pre_dht_file = value
+        .as_object()
+        .is_some_and(|object| !object.contains_key("use_dht"));
+    if pre_dht_file {
+        settings.use_dht = true;
+        settings.dht_notice_pending = true;
+        // Best-effort: the in-memory settings are already
+        // migrated; persisting them only makes the notice
+        // survive a restart before the user opens Settings.
+        if let Err(e) = save_extra_settings(data_dir, &settings) {
+            warn!("could not persist migrated extra settings: {e}");
+        }
+    }
+    Ok(settings)
 }
 
 /// Save extra settings to `app-settings.json`.
@@ -1046,6 +1262,25 @@ enum NodeRequest {
         peer_id: iroh::EndpointId,
         done: tokio::sync::oneshot::Sender<Option<iroh::EndpointAddr>>,
     },
+    /// Fetch after a `UnifiedPush` wake ping: the peer's
+    /// distributor woke us, so dial the peer and pull whatever
+    /// they queued for us. The node task resolves the peer
+    /// (learning their push endpoint from the DHT record if
+    /// present), sends our public identity (which makes the
+    /// peer flush its queue to us), then flushes our own queued
+    /// mail to them. Fire-and-forget.
+    /// Constructed only on Android (the wake ping arrives
+    /// through the Android push channel, see `handle_push_event`
+    /// in push.rs), so the host build would otherwise warn that
+    /// the variant is never constructed.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    WakeFetch { peer_id: String },
+    /// Publish our push endpoint in the DHT record (or clear it
+    /// when `None`): the node task sets the endpoint's user data
+    /// and republishes. Sent after a `UnifiedPush` endpoint
+    /// arrives or is unregistered, so contacts learn (or stop
+    /// learning) how to wake us. Fire-and-forget.
+    PublishPush { endpoint: Option<PushEndpoint> },
 }
 
 /// What one P2P send attempt established, from
@@ -1140,6 +1375,13 @@ pub struct AppState {
     /// only in effect; always `true` elsewhere). A running daemon
     /// without the lock discovers nothing on Android.
     mdns_lock_held: Mutex<bool>,
+    /// Current mDNS (LAN discovery) status text for the Settings
+    /// page: the three-state snapshot ("down" / "up but joined
+    /// no LAN interface" / "working on <iface>") plus the
+    /// multicast-lock state (see `mdns_status_from_snapshot`).
+    /// Set after `start_mdns` and refreshed by the node task
+    /// from the daemon snapshot (see `refresh_mdns_status`).
+    mdns_status: Mutex<String>,
     /// Handshake frames that arrived before the sender's public
     /// identity did, keyed by peer id: processed as soon as the
     /// identity exchange lands.
@@ -1203,6 +1445,12 @@ pub struct AppState {
     /// yet. Offers are NOT auto-answered: the call page shows an
     /// accept / decline panel until the user chooses.
     pending_call_offer: Mutex<Option<PendingCallOffer>>,
+    /// Push-notification manager: `UnifiedPush` registration state,
+    /// per-peer push endpoints, the wake-ping throttle, the
+    /// message notifier and the incoming-call ringtone
+    /// (see [`crate::push`]). Built from the app data dir at
+    /// startup; the state file lives next to `app-settings.json`.
+    push: PushManager,
     /// Live media pipeline for the current call (mic -> Opus ->
     /// audio track, remote audio -> speaker, camera/screen -> local
     /// preview), if one started. Stopped when the call ends.
@@ -1250,8 +1498,13 @@ pub struct AppState {
     mdns_port: Mutex<u16>,
     /// Last time the offline queue was flushed (millis).
     last_queue_flush_millis: Mutex<u64>,
+    /// Last time pending reaction deliveries and pending
+    /// per-member group deliveries were retried (millis).
+    last_retry_flush_millis: Mutex<u64>,
     /// Last time mDNS registration was checked (millis).
     last_mdns_check_millis: Mutex<u64>,
+    /// Last time the mDNS status snapshot was taken (millis).
+    last_mdns_status_check_millis: Mutex<u64>,
 }
 
 /// What the call screen shows about the current call's video:
@@ -1315,8 +1568,8 @@ impl AppState {
         self.known_peers.lock().ok()?.get(peer_id).cloned()
     }
 
-    /// Whether the user turned DHT discovery on (see
-    /// [`ExtraSettings::use_dht`]). Off by default.
+    /// Whether DHT discovery is on (see
+    /// [`ExtraSettings::use_dht`]). On by default.
     fn dht_enabled(&self) -> bool {
         self.extra_settings.lock().is_ok_and(|guard| guard.use_dht)
     }
@@ -1333,11 +1586,58 @@ impl AppState {
     /// Refresh the stored DHT status from the node; returns the
     /// new text when it changed, so the node task can push it to
     /// the UI. The status moves `NotStarted` -> `Ready` /
-    /// `Unavailable` as lookups answer (or fail), so a single
-    /// startup snapshot would go stale.
+    /// `Unavailable` as lookups answer (or fail), and the
+    /// diagnostics summary moves with every lookup and publish,
+    /// so a single startup snapshot would go stale.
     fn refresh_dht_status(&self, node: &Node) -> Option<String> {
-        let current = node.dht_status().message();
+        let current = dht_status_full(node);
         let mut guard = self.dht_status.lock().ok()?;
+        if *guard == current {
+            return None;
+        }
+        guard.clone_from(&current);
+        Some(current)
+    }
+
+    /// Current mDNS status text for the Settings page (see the
+    /// `mdns_status` field); `"LAN discovery is starting…"`
+    /// before `start_mdns` has run.
+    fn mdns_status_text(&self) -> String {
+        self.mdns_status
+            .lock()
+            .map_or_else(|_| String::new(), |guard| guard.clone())
+    }
+
+    /// Refresh the stored mDNS status from a fresh daemon
+    /// snapshot; returns the new text when it changed, so the
+    /// node task can push it to the UI. Throttled to one snapshot
+    /// every 30 s: the snapshot blocks up to 2 s on the daemon's
+    /// reply, and the daemon state only changes when interfaces
+    /// come and go. Returns `None` when no discovery handle
+    /// exists yet (mDNS never started) or when the text is
+    /// unchanged.
+    fn refresh_mdns_status(&self) -> Option<String> {
+        const MDNS_STATUS_REFRESH_INTERVAL_MILLIS: u64 = 30_000;
+        let now = now_millis();
+        let last = self
+            .last_mdns_status_check_millis
+            .lock()
+            .ok()
+            .map_or(0, |guard| *guard);
+        if now.saturating_sub(last) < MDNS_STATUS_REFRESH_INTERVAL_MILLIS {
+            return None;
+        }
+        if let Ok(mut guard) = self.last_mdns_status_check_millis.lock() {
+            *guard = now;
+        }
+        let lock_held = self.mdns_lock_held.lock().is_ok_and(|guard| *guard);
+        let current = self.mdns_discovery.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(MdnsDiscovery::daemon_status)
+                .map(|status| mdns_status_from_snapshot(&status, lock_held))
+        })?;
+        let mut guard = self.mdns_status.lock().ok()?;
         if *guard == current {
             return None;
         }
@@ -1380,7 +1680,8 @@ impl AppState {
     /// is the dial-by-ID path: a peer with no known address (a
     /// bare endpoint id, or a peer whose invite was lost) is
     /// resolved here instead of failing outright — but only when
-    /// the user turned DHT discovery on. Returns `None` when DHT
+    /// DHT discovery is on (it is on by default; turning it off
+    /// in Settings disables this path). Returns `None` when DHT
     /// is off (immediately, no wait), when the id is not a valid
     /// endpoint id, when the lookup recently failed for this peer
     /// (see `dht_lookup_negative`), when the node task is gone,
@@ -2170,17 +2471,30 @@ pub fn send_group_text_message(
         sender: state.local_peer_id.clone(),
     };
     let bytes = serde_json::to_vec(&frame)?;
+    let message_id = Uuid::now_v7();
     let mut sent_any = false;
     for member in state.session.group_members(conversation_id)? {
         if member == state.local_peer_id {
             continue;
         }
-        if let Some(addr) = state.peer_addr(&member) {
-            sent_any |= state.send_envelope(&addr, &bytes);
+        // A member with no dialable address, or whose dial
+        // fails, used to be silently skipped — their copy of the
+        // message was lost even though the chat shows "sent"
+        // when any other member got it. Their copy is queued
+        // instead (see `enqueue_pending_group_delivery`) and
+        // retried by the node task when an address appears.
+        let Some(addr) = state.peer_addr(&member) else {
+            enqueue_pending_group_delivery(state, conversation_id, message_id, &member, text);
+            continue;
+        };
+        if state.send_envelope(&addr, &bytes) {
+            sent_any = true;
+        } else {
+            enqueue_pending_group_delivery(state, conversation_id, message_id, &member, text);
         }
     }
     state.store.put_message(&MessageRecord {
-        id: Uuid::now_v7().to_string(),
+        id: message_id.to_string(),
         conversation_id: conversation_id.to_string(),
         sender_id: state.local_peer_id.clone(),
         kind: "text".to_string(),
@@ -2482,6 +2796,12 @@ fn handle_group_message_frame(
     }
     bump_unread(state, group_id);
     touch_conversation(state, group_id);
+    // Same notification rule as 1:1 messages, with the group
+    // title as the sender name (the body stays generic — never
+    // message content).
+    let title = conversation_record(state, group_id)
+        .map_or_else(|| format!("Group {group_id}"), |record| record.title);
+    crate::push::notify_for_incoming_message(state, group_id, &frame.sender, Some(&title));
     true
 }
 
@@ -2507,9 +2827,25 @@ fn handle_group_message_frame(
 /// receiver for the node task, or `None` when mDNS is unavailable.
 /// Record why mDNS is unavailable, so the UI can show the reason
 /// instead of a bare "unavailable".
-fn set_mdns_error(state: &AppState, reason: String) {
+fn set_mdns_error(state: &AppState, reason: &str) {
     if let Ok(mut guard) = state.mdns_error.lock() {
-        *guard = Some(reason);
+        *guard = Some(reason.to_string());
+    }
+    // The Settings status paints the same reason: a failed start
+    // must not leave "starting…" on the page forever.
+    if let Ok(mut guard) = state.mdns_status.lock() {
+        *guard =
+            format!("LAN discovery could not start: {reason} — add peers with an invite instead.");
+    }
+}
+
+/// Set the mDNS status text (Settings page + LAN list source of
+/// truth) from a fresh daemon snapshot.
+fn set_mdns_status_from_snapshot(state: &AppState, status: &MdnsStatus) {
+    let lock_held = state.mdns_lock_held.lock().is_ok_and(|guard| *guard);
+    let text = mdns_status_from_snapshot(status, lock_held);
+    if let Ok(mut guard) = state.mdns_status.lock() {
+        *guard = text;
     }
 }
 
@@ -2535,7 +2871,7 @@ fn start_mdns(
     let Ok(endpoint_id) = state.local_peer_id.parse::<iroh::EndpointId>() else {
         let reason = "no node endpoint id".to_string();
         warn!("mDNS discovery skipped: {reason}");
-        set_mdns_error(state, reason);
+        set_mdns_error(state, &reason);
         return None;
     };
     let discovery = match MdnsDiscovery::new() {
@@ -2543,7 +2879,7 @@ fn start_mdns(
         Err(e) => {
             let reason = format!("mDNS daemon failed to start: {e}");
             warn!("mDNS discovery unavailable: {e}");
-            set_mdns_error(state, reason);
+            set_mdns_error(state, &reason);
             return None;
         }
     };
@@ -2559,7 +2895,7 @@ fn start_mdns(
             Err(e) => {
                 let reason = format!("mDNS advertisement failed: {e}");
                 warn!("mDNS advertisement failed: {e}");
-                set_mdns_error(state, reason);
+                set_mdns_error(state, &reason);
                 return None;
             }
         };
@@ -2581,7 +2917,7 @@ fn start_mdns(
         Err(e) => {
             let reason = format!("mDNS browse failed: {e}");
             warn!("mDNS browse failed: {e}");
-            set_mdns_error(state, reason);
+            set_mdns_error(state, &reason);
             return None;
         }
     };
@@ -2594,7 +2930,8 @@ fn start_mdns(
     }
     // Log the daemon's real state (bound sockets, joined LAN
     // interfaces, join errors) so logcat shows whether discovery
-    // can actually see the LAN, not just that it started.
+    // can actually see the LAN, not just that it started — and
+    // paint the same three-state snapshot on the Settings page.
     if let Ok(guard) = state.mdns_discovery.lock() {
         if let Some(discovery) = guard.as_ref() {
             if let Some(status) = discovery.daemon_status() {
@@ -2606,6 +2943,7 @@ fn start_mdns(
                     status.ipv4_join_errors,
                     status.daemon_shutdown
                 );
+                set_mdns_status_from_snapshot(state, &status);
             }
         }
     }
@@ -3364,10 +3702,11 @@ pub fn relay_warning_for(url: &str, use_relay: bool, custom_relay_failed: bool) 
 pub fn open_file_with_system(path: &Path) -> anyhow::Result<()> {
     #[cfg(target_os = "android")]
     {
-        // The path is app-private storage no other app can reach,
-        // so there is nothing to hand to an opener.
+        // A raw app-private path cannot be handed to another app:
+        // Android files go through the file provider instead
+        // (see `open_message_file` -> `android::open_received_file`).
         let _ = path;
-        anyhow::bail!("This file is saved inside the app and can't be opened by another app yet.");
+        anyhow::bail!("open Android files through the file provider, not a raw path");
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -3788,9 +4127,12 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
         app.set_current_chat_safety(SharedString::from(""));
         app.set_current_chat_verified(false);
         app.set_current_chat_path(SharedString::from(""));
+        app.set_current_chat_initial(SharedString::from(""));
         return;
     };
     app.set_current_chat_kind(SharedString::from(record.kind.clone()));
+    // Header avatar initial (Modern UI): first letter of the title.
+    app.set_current_chat_initial(SharedString::from(peer_initial(&record.title)));
     if record.kind == "group" {
         let members: Vec<String> = record
             .members
@@ -3867,12 +4209,161 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
     app.set_current_chat_path(SharedString::from(path));
 }
 
+/// Profile overlay wiring (Modern UI, additive): fill the
+/// overlay's fields from the store and show it. `open-my-profile`
+/// shows the local identity (display name, fingerprint, safety
+/// number); `open-peer-profile` prefers the selected contact, else
+/// the peer of the open conversation. A group shows its member
+/// list as the path, with an empty `profile-peer-id` so the Slint
+/// overlay hides the 1:1 Chat / Call / Video actions. With neither
+/// a selected contact nor an open conversation the overlay still
+/// opens with just the chat title, rather than doing nothing.
+/// Fill the profile panel with a group's own details (title as
+/// the name, member list as the path). Returns `true` when the
+/// record is a group and the panel was filled.
+fn show_group_profile(app: &AppWindow, record: &ConversationRecord) -> bool {
+    if record.kind != "group" {
+        return false;
+    }
+    let name = record.title.clone();
+    app.set_profile_kind(SharedString::from("peer"));
+    app.set_profile_name(SharedString::from(name.clone()));
+    app.set_profile_initial(SharedString::from(peer_initial(&name)));
+    app.set_profile_peer_id(SharedString::from(""));
+    app.set_profile_safety_number(SharedString::from(""));
+    app.set_profile_verified(false);
+    app.set_profile_path(SharedString::from(
+        app.get_current_chat_members_text().to_string(),
+    ));
+    app.set_profile_visible(true);
+    true
+}
+
+/// Wire the profile overlay callbacks (`open-my-profile` /
+/// `open-peer-profile`).
+fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    app.on_open_my_profile(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let name = app.get_display_name().to_string();
+        let name = if name.trim().is_empty() {
+            "Me".to_string()
+        } else {
+            name
+        };
+        let safety = app.get_my_safety_number().to_string();
+        // The startup text is not a safety number.
+        let safety = if safety.starts_with("Add a peer") {
+            String::new()
+        } else {
+            safety
+        };
+        app.set_profile_kind(SharedString::from("own"));
+        app.set_profile_name(SharedString::from(name.clone()));
+        app.set_profile_initial(SharedString::from(peer_initial(&name)));
+        app.set_profile_peer_id(SharedString::from(app.get_my_fingerprint().to_string()));
+        app.set_profile_safety_number(SharedString::from(safety));
+        app.set_profile_verified(false);
+        app.set_profile_path(SharedString::from(
+            "This device · your identity — no server, no account",
+        ));
+        app.set_profile_visible(true);
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_peer_profile(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let selected = app.get_selected_contact().to_string();
+        let conversation = state_clone
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .and_then(|id| conversation_record(&state_clone, id));
+        if let Some(record) = &conversation {
+            if selected.is_empty() && show_group_profile(&app, record) {
+                return;
+            }
+        }
+        let peer_id = if selected.is_empty() {
+            conversation
+                .as_ref()
+                .and_then(|record| {
+                    record
+                        .members
+                        .iter()
+                        .find(|member| *member != &state_clone.local_peer_id)
+                        .cloned()
+                })
+                .unwrap_or_default()
+        } else {
+            selected
+        };
+        let name = if peer_id.is_empty() {
+            app.get_current_chat().to_string()
+        } else {
+            display_name_for(&state_clone, &peer_id)
+        };
+        let (safety, verified) = if peer_id.is_empty() {
+            (String::new(), false)
+        } else {
+            match state_clone.store.get_contact(&peer_id).ok().flatten() {
+                Some(contact) => (
+                    contact.safety_number.clone().unwrap_or_else(|| {
+                        "No safety number yet — no fingerprint exchanged".to_string()
+                    }),
+                    contact.verified,
+                ),
+                None => (
+                    "No safety number yet — no fingerprint exchanged".to_string(),
+                    false,
+                ),
+            }
+        };
+        let path = app.get_current_chat_path().to_string();
+        app.set_profile_kind(SharedString::from("peer"));
+        app.set_profile_name(SharedString::from(name.clone()));
+        app.set_profile_initial(SharedString::from(peer_initial(&name)));
+        app.set_profile_peer_id(SharedString::from(peer_id));
+        app.set_profile_safety_number(SharedString::from(safety));
+        app.set_profile_verified(verified);
+        app.set_profile_path(SharedString::from(if path.is_empty() {
+            "Direct P2P · no relay".to_string()
+        } else {
+            path
+        }));
+        app.set_profile_visible(true);
+    });
+}
+
 /// Refresh the message list for the current conversation. Media
 /// renders as media: images / stickers / GIFs get a real preview
 /// image, voice notes get a play control, files get an open action
 /// (see the Slint row, which switches on `kind`). Replies quote
 /// the sender's name and a snippet, never a UUID; senders show
 /// the contact display name; reactions are their own field.
+/// Message ids whose reactions failed permanently (retry budget
+/// spent), so the message list can mark them "not delivered"
+/// instead of letting the user assume the peer got them.
+fn permanently_failed_reaction_message_ids(state: &AppState) -> HashSet<String> {
+    state
+        .store
+        .list_pending_reactions()
+        .map(|pending| {
+            pending
+                .into_iter()
+                .filter(|record| record.attempts >= MAX_DELIVERY_ATTEMPTS)
+                .map(|record| record.message_id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn refresh_messages(app: &AppWindow, state: &AppState) {
     sync_typing_ui(app, state);
     let Some(conversation_id) = state
@@ -3887,12 +4378,17 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         app.set_current_chat_safety(SharedString::from(""));
         app.set_current_chat_verified(false);
         app.set_current_chat_path(SharedString::from(""));
+        app.set_current_chat_initial(SharedString::from(""));
         return;
     };
     refresh_conversation_header(app, state, conversation_id);
     let Ok(records) = state.session.history(conversation_id) else {
         return;
     };
+    // Reactions that failed permanently (retry budget spent):
+    // marked in the list, so the user sees the peer never got
+    // them instead of assuming they did.
+    let failed_reactions = permanently_failed_reaction_message_ids(state);
     let playing_id = state
         .voice_playing
         .lock()
@@ -3920,7 +4416,7 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
                 .reply_to
                 .as_deref()
                 .map_or_else(String::new, |reply_to| reply_quote_for(state, reply_to));
-            let reactions = if let Ok(message_id) = Uuid::parse_str(&record.id) {
+            let mut reactions = if let Ok(message_id) = Uuid::parse_str(&record.id) {
                 state
                     .session
                     .list_reactions_for(message_id)
@@ -3936,6 +4432,12 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
             } else {
                 String::new()
             };
+            if failed_reactions.contains(&record.id) {
+                if !reactions.is_empty() {
+                    reactions.push(' ');
+                }
+                reactions.push_str("(reaction not delivered)");
+            }
             let image = message_image(state, &record);
             let has_image = image.size().width > 0 && image.size().height > 0;
             let voice_playing = playing_id.as_deref() == Some(record.id.as_str());
@@ -4860,14 +5362,79 @@ fn dht_status_short(status: &DhtStatus) -> String {
     }
 }
 
+/// Full DHT status text for the Settings page: the status message
+/// plus the live diagnostics summary (publishes, lookups, nodes
+/// reached, last publish time, last error) when the node has a
+/// DHT handle. The diagnostics keep the page honest about
+/// whether discovery is really working, not just switched on.
+fn dht_status_full(node: &Node) -> String {
+    let message = node.dht_status().message();
+    match node.dht_diagnostics() {
+        // Before any lookup or publish the summary would only
+        // repeat "nothing yet" — the status message already says
+        // the DHT is starting.
+        Some(diagnostics) if diagnostics.has_activity() => {
+            format!("{message} · {}", diagnostics.summary())
+        }
+        _ => message,
+    }
+}
+
+/// Three-state mDNS status text from a daemon snapshot (see
+/// [`MdnsStatus`]): daemon down, daemon up but joined to no LAN
+/// interface, or daemon up and joined — plus the Android
+/// multicast-lock state, which decides whether packets actually
+/// flow even when the daemon joined. The snapshot is the only
+/// honest source: `register` / `browse` return `Ok` even when no
+/// interface ever joined the group.
+fn mdns_status_from_snapshot(status: &MdnsStatus, lock_held: bool) -> String {
+    if status.daemon_shutdown {
+        return "LAN discovery is down — the mDNS daemon stopped; add peers with an invite instead."
+            .to_string();
+    }
+    if !status.ipv4_bound {
+        let reason = status
+            .ipv4_bind_error
+            .as_deref()
+            .unwrap_or("the mDNS socket could not bind");
+        return format!("LAN discovery cannot work — {reason}; add peers with an invite instead.");
+    }
+    if status.joined_lan_ipv4_interfaces.is_empty() {
+        let mut text =
+            "LAN discovery is up but joined no Wi-Fi network, so nearby peers cannot be found"
+                .to_string();
+        if !status.ipv4_join_errors.is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(text, " ({})", status.ipv4_join_errors.join("; "));
+        }
+        text.push_str(" — check Wi-Fi, or add peers with an invite instead.");
+        return text;
+    }
+    let ifaces = status.joined_lan_ipv4_interfaces.join(", ");
+    if !lock_held {
+        return format!(
+            "LAN discovery is up on {ifaces}, but the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead."
+        );
+    }
+    format!("LAN discovery is working on {ifaces}.")
+}
+
 /// Inventory of the network endpoints each connectivity mode may
 /// contact, as `(mode, endpoints)` pairs. This is the no-server
-/// proof in code form (see `default_path_contacts_no_server`):
+/// proof in code form (see `default_path_contacts_no_central_server`):
 ///
-/// - `default`: nothing. Local mode, relay off, STUN off, DHT
-///   off, no TURN — only loopback / LAN addresses and direct peer
-///   addresses the user supplied (invite / QR / LAN). No
-///   third-party server of any kind.
+/// - `default`: DHT discovery is on by default, so the default
+///   path contacts the four public mainline DHT bootstrap nodes
+///   ([`DHT_BOOTSTRAP_NODES`]) to join the peer network — plus,
+///   at runtime, the DHT peers the lookup actually talks to and
+///   the direct addresses a looked-up peer published. The
+///   bootstrap nodes only introduce us to the peer network; they
+///   hold no yzchat data, no accounts, no messages. They are
+///   ordinary DHT peer nodes, not a yzchat server, and no lookup
+///   or publish goes *through* them. Nothing else: relay off,
+///   STUN off, no TURN — only loopback / LAN addresses and direct
+///   peer addresses the user supplied (invite / QR / LAN) besides
+///   the DHT. No central server of any kind.
 /// - `opt-in n0 relay`: iroh's public n0 relay, only when the
 ///   user turned the relay on and set no custom URL.
 /// - `opt-in custom relay`: exactly the user's relay URL, only
@@ -4875,12 +5442,6 @@ fn dht_status_short(status: &DhtStatus) -> String {
 /// - `opt-in STUN`: exactly `OPT_IN_STUN_URL`
 ///   (`stun:stun.l.google.com:19302`), only when the user turned
 ///   STUN on. It never sees call content or media.
-/// - `opt-in DHT`: the four public mainline DHT bootstrap nodes
-///   ([`DHT_BOOTSTRAP_NODES`]), only when the user turned DHT
-///   discovery on — plus, at runtime, the DHT peers the lookup
-///   actually talks to and the direct addresses a looked-up peer
-///   published. The bootstrap nodes only introduce us to the peer
-///   network; they hold no yzchat data, no accounts, no messages.
 /// - `user-configured TURN`: exactly the user's TURN URL, only
 ///   when one is configured (omitted otherwise).
 ///
@@ -4893,11 +5454,8 @@ pub fn network_endpoint_inventory(
     turn_url: &str,
 ) -> Vec<(&'static str, Vec<String>)> {
     let mut inventory: Vec<(&'static str, Vec<String>)> = vec![
-        ("default", Vec::new()),
-        ("opt-in n0 relay", vec!["iroh public n0 relay".to_string()]),
-        ("opt-in STUN", vec![OPT_IN_STUN_URL.to_string()]),
         (
-            "opt-in DHT",
+            "default",
             DHT_BOOTSTRAP_NODES
                 .iter()
                 .map(ToString::to_string)
@@ -4907,6 +5465,8 @@ pub fn network_endpoint_inventory(
                 ])
                 .collect(),
         ),
+        ("opt-in n0 relay", vec!["iroh public n0 relay".to_string()]),
+        ("opt-in STUN", vec![OPT_IN_STUN_URL.to_string()]),
     ];
     if !custom_relay_url.trim().is_empty() {
         inventory.push((
@@ -5105,10 +5665,23 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         extra.use_dht,
         &store_key,
     );
+    // Push manager, built before the invite: it loads the
+    // persisted UnifiedPush / FCM registration from
+    // `push-state.json`, so our own invite can already carry our
+    // push endpoint (peers that add us learn how to wake us).
+    // Peer endpoints are loaded from the contact records just
+    // below, once the state exists.
+    let push = crate::push::new_push_manager(&data_dir);
     // Our own invite is v2: it carries our identity fingerprint,
-    // so a peer adding us gets a real safety number right away.
+    // so a peer adding us gets a real safety number right away —
+    // and our push endpoint, so they can wake us when we are
+    // asleep.
     let invite_text = node.as_ref().map_or_else(String::new, |node| {
-        KnownPeerCache::format_invite(&node.addr(), Some(&fingerprint))
+        KnownPeerCache::format_invite_with_push(
+            &node.addr(),
+            Some(&fingerprint),
+            push.our_endpoint().as_ref(),
+        )
     });
     // The session's local peer id is the node endpoint id. When the
     // node failed to bind, fall back to the fingerprint so messages
@@ -5122,17 +5695,18 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
     session.set_local_identity(&identity.identity()?)?;
     let (node_tx, node_rx) = tokio::sync::mpsc::channel(64);
     // DHT status for the Settings page: the bound node's own
-    // status, or Disabled when no node bound (offline).
-    let dht_status = node.as_ref().map_or_else(
-        || DhtStatus::Disabled.message(),
-        |node| node.dht_status().message(),
-    );
+    // status plus its diagnostics once there is activity, or
+    // Disabled when no node bound (offline).
+    let dht_status = node
+        .as_ref()
+        .map_or_else(|| DhtStatus::Disabled.message(), dht_status_full);
     let state = Arc::new(AppState {
         store,
         session,
         node_tx,
         runtime,
         data_dir,
+        push,
         store_key,
         identity,
         fingerprint,
@@ -5151,6 +5725,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         mdns_available: Mutex::new(false),
         mdns_error: Mutex::new(None),
         mdns_lock_held: Mutex::new(true),
+        mdns_status: Mutex::new("LAN discovery is starting…".to_string()),
         pending_handshake_frames: Mutex::new(HashMap::new()),
         handshake_inflight: Mutex::new(HashSet::new()),
         peer_typing: Mutex::new(HashMap::new()),
@@ -5176,8 +5751,25 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         mdns_fullname: Mutex::new(None),
         mdns_port: Mutex::new(0),
         last_queue_flush_millis: Mutex::new(0),
+        last_retry_flush_millis: Mutex::new(0),
         last_mdns_check_millis: Mutex::new(0),
+        last_mdns_status_check_millis: Mutex::new(0),
     });
+    // Push endpoints learned from contacts: a contact whose
+    // record carries a push endpoint (from the invite it was
+    // added with) gets it in the manager, so a queued message
+    // to them can wake their distributor without a fresh DHT
+    // lookup first. A stale or malformed stored value is
+    // skipped — the next DHT lookup refreshes it.
+    if let Ok(contacts) = state.store.list_contacts() {
+        for contact in contacts {
+            if let Some(encoded) = &contact.push_endpoint {
+                if let Some(endpoint) = PushEndpoint::from_user_data_str(encoded) {
+                    state.push.set_peer_endpoint(&contact.peer_id, endpoint);
+                }
+            }
+        }
+    }
     Ok(Startup {
         state,
         status_text,
@@ -5404,6 +5996,11 @@ async fn setup_call_media(
 /// screen capture. The `CallSession` itself is ended by the
 /// caller (hangup paths differ); this only tears down the media.
 fn end_call_cleanup(state: &AppState) {
+    // Any ringtone still playing (peer hung up, call failed,
+    // outgoing ring timed out) stops here: this is the single
+    // funnel every call end passes through, and stopping is
+    // idempotent when nothing is ringing.
+    state.push.ringtone().stop_ringing();
     if let Ok(mut pipeline) = state.media_pipeline.lock() {
         if let Some(pipeline) = pipeline.take() {
             pipeline.stop();
@@ -5433,6 +6030,28 @@ fn end_call_cleanup(state: &AppState) {
         // the next media playback (or the next call) starts
         // from the system default instead of inheriting them.
         let _ = crate::android::restore_audio_mode();
+    }
+}
+
+/// Wake a peer whose queued message could not be delivered:
+/// the peer may be asleep with its distributor holding the wake
+/// channel. The manager throttles pings (one per peer per 5
+/// min), so repeated flush failures do not spam the distributor.
+/// A peer with no known push endpoint is skipped silently —
+/// their endpoint is learned from their invite / DHT record.
+async fn wake_peer_for_queued(state: &Arc<AppState>, peer_id: &str) {
+    let outcome = state.push.wake_peer(peer_id, &state.local_peer_id).await;
+    match outcome {
+        WakeOutcome::Pinged => {
+            info!("wake ping sent to {peer_id} for a queued message");
+        }
+        WakeOutcome::NoEndpoint | WakeOutcome::Throttled => {}
+        WakeOutcome::FcmNeedsCredentials => {
+            warn!("wake ping to {peer_id}: FCM needs credentials (see FCM_GAP)");
+        }
+        WakeOutcome::Failed(e) => {
+            warn!("wake ping to {peer_id} failed: {e}");
+        }
     }
 }
 
@@ -5476,9 +6095,14 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
+                // The peer is unreachable right now — they may be
+                // asleep. Wake them through their distributor so
+                // they fetch the queued message.
+                wake_peer_for_queued(state, &peer_id).await;
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
+                wake_peer_for_queued(state, &peer_id).await;
             }
         }
     }
@@ -5771,6 +6395,14 @@ async fn handle_call_signaling(
                     });
                 }
                 info!("incoming call offer from {peer_id} — waiting for accept / decline");
+                // Ring until the user answers, declines, or the
+                // caller hangs up (or the 45 s cap expires, see
+                // `poll_call_and_mdns`): the player stays silent
+                // when the phone is on silent / vibrate.
+                state
+                    .push
+                    .ringtone()
+                    .start_ringing(&display_name_for(state, &peer_id));
                 true
             }
         }
@@ -5814,6 +6446,10 @@ pub fn accept_pending_call(state: &Arc<AppState>) -> Result<bool, String> {
     else {
         return Ok(false);
     };
+    // The call is being answered (or the answer fails): stop the
+    // ringtone either way — the in-call audio takes over, and a
+    // failed answer sends a Hangup below.
+    state.push.ringtone().stop_ringing();
     match state.runtime.block_on(answer_call_offer(
         state,
         &offer.peer_id,
@@ -5840,6 +6476,9 @@ pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
     else {
         return false;
     };
+    // The ringtone stops with the decline: the caller hears the
+    // Hangup, not 45 s of ringing.
+    state.push.ringtone().stop_ringing();
     send_signaling(state, &offer.addr, &CallSignaling::Hangup);
     info!("declined incoming call from {}", offer.peer_id);
     true
@@ -5940,6 +6579,12 @@ async fn handle_incoming_frame(
             ensure_conversation(state, &conversation_id.to_string(), &peer);
             bump_unread(state, conversation_id);
             touch_conversation(state, conversation_id);
+            // A real message arrived: show the notification
+            // unless the user is looking at this conversation
+            // (or has notifications / this conversation muted,
+            // or the sender blocked). The body never carries
+            // message content — only "New message".
+            crate::push::notify_for_incoming_message(state, conversation_id, &peer, None);
             if state
                 .store
                 .settings()
@@ -6192,6 +6837,26 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
 /// Flush the offline queue when due (at most once per
 /// `min_interval_millis`). Returns `true` when at least one queued
 /// message was sent.
+/// Whether a retry flush of pending reaction / group deliveries
+/// is due (at most once per [`RETRY_FLUSH_INTERVAL_MILLIS`]).
+/// The timestamp is claimed here, so two consecutive loop
+/// iterations cannot both run the flush.
+fn retry_flush_due(state: &Arc<AppState>) -> bool {
+    let now = now_millis();
+    let last = state
+        .last_retry_flush_millis
+        .lock()
+        .ok()
+        .map_or(0, |guard| *guard);
+    if now.saturating_sub(last) < RETRY_FLUSH_INTERVAL_MILLIS {
+        return false;
+    }
+    if let Ok(mut guard) = state.last_retry_flush_millis.lock() {
+        *guard = now;
+    }
+    true
+}
+
 async fn flush_if_due(state: &Arc<AppState>, node: &Node, min_interval_millis: u64) -> bool {
     let now = now_millis();
     let last = state
@@ -6230,6 +6895,11 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
             }
         }
     }
+    // An incoming-call ringtone past its 45 s cap stops itself:
+    // the offer stays on screen (the caller may still be
+    // ringing), but the phone stops ringing. The controller
+    // tracks its own start time, so this is a single call.
+    state.push.ringtone().stop_if_expired();
     // A call ringing/connecting past the timeout has failed: end
     // it instead of showing "Ringing" forever.
     let mut expired_peer: Option<String> = None;
@@ -6337,11 +7007,17 @@ async fn node_task(
                     emoji,
                     added,
                 } => {
-                    if let Err(e) = state
+                    // The pending row was queued by
+                    // `toggle_reaction` before this request was
+                    // sent: success clears it, failure reschedules
+                    // it with backoff (see
+                    // `note_reaction_send_failed`) instead of
+                    // leaving the reaction local-only.
+                    match state
                         .session
                         .send_reaction_via_node(
                             &node,
-                            addr,
+                            addr.clone(),
                             conversation_id,
                             message_id,
                             &emoji,
@@ -6349,7 +7025,23 @@ async fn node_task(
                         )
                         .await
                     {
-                        warn!("reaction to {message_id} could not be sent: {e}");
+                        Ok(()) => {
+                            let _ = state
+                                .store
+                                .remove_pending_reaction(&message_id.to_string(), &emoji);
+                        }
+                        Err(e) => {
+                            warn!("reaction to {message_id} could not be sent: {e}");
+                            note_reaction_send_failed(
+                                &state,
+                                conversation_id,
+                                message_id,
+                                &addr.id.to_string(),
+                                &emoji,
+                                added,
+                                &e.to_string(),
+                            );
+                        }
                     }
                 }
                 NodeRequest::SendTyping {
@@ -6389,6 +7081,62 @@ async fn node_task(
                     }
                     let _ = done.send(found);
                 }
+                NodeRequest::WakeFetch { peer_id } => {
+                    // A distributor woke us: the peer has queued
+                    // mail for us. Resolve them — learning their
+                    // push endpoint from the DHT record when
+                    // present — send our public identity (the
+                    // peer handles that frame by flushing its
+                    // queue to us), then flush our own queued
+                    // mail to them. A failed resolve falls back
+                    // to the known address (LAN / invite), if
+                    // any; an unresolvable peer is logged and
+                    // the ping dropped.
+                    let found = match peer_id.parse::<iroh::EndpointId>() {
+                        Ok(id) => {
+                            node.find_peer_info_with_timeout(id, DHT_APP_LOOKUP_TIMEOUT)
+                                .await
+                        }
+                        Err(_) => None,
+                    };
+                    let addr = match found {
+                        Some((addr, push_endpoint)) => {
+                            if let Some(endpoint) = push_endpoint {
+                                crate::push::note_peer_push_endpoint(&state, &peer_id, &endpoint);
+                            }
+                            Some(addr)
+                        }
+                        None => state.peer_addr(&peer_id),
+                    };
+                    match addr {
+                        Some(addr) => match identity_exchange_bytes(&state) {
+                            Ok(bytes) => {
+                                if node.send_to(addr, &bytes).await.is_err() {
+                                    warn!("wake fetch to {peer_id}: identity send failed");
+                                } else {
+                                    let sent = flush_queued_messages(&state, &node).await;
+                                    if sent > 0 {
+                                        info!(
+                                            "wake fetch to {peer_id}: flushed {sent} queued message(s)"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                warn!("wake fetch to {peer_id}: no identity bytes: {e}");
+                            }
+                        },
+                        None => {
+                            warn!("wake fetch: peer {peer_id} not resolvable; ignoring the ping");
+                        }
+                    }
+                }
+                NodeRequest::PublishPush { endpoint } => {
+                    // Publish (or clear) our push endpoint in
+                    // the signed DHT record; see
+                    // [`Node::publish_push_endpoint`].
+                    node.publish_push_endpoint(endpoint.as_ref());
+                }
             }
         }
         // Poll the call and mDNS state (cheap checks, throttled
@@ -6396,7 +7144,19 @@ async fn node_task(
         // ringing past the timeout -> fail it, node addresses
         // changed -> re-register mDNS, queued messages -> flush.
         // Any change refreshes the UI.
-        let (call_changed, messages_changed) = poll_call_and_mdns(&state, &node).await;
+        let (call_changed, mut messages_changed) = poll_call_and_mdns(&state, &node).await;
+        // Retry due pending reaction deliveries and pending
+        // per-member group deliveries (throttled to once per
+        // `RETRY_FLUSH_INTERVAL_MILLIS`): a delivery or a
+        // permanent failure refreshes the message list, so a
+        // newly failed reaction shows its "not delivered"
+        // marker (see `refresh_messages`).
+        if retry_flush_due(&state)
+            && (flush_pending_reactions(&state, &node).await
+                | flush_pending_group_deliveries(&state, &node).await)
+        {
+            messages_changed = true;
+        }
         // DHT status can change after a lookup (starting ->
         // working / unavailable): push the new text to Settings
         // when it does, so the page never shows a stale status.
@@ -6405,6 +7165,17 @@ async fn node_task(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_dht_status(SharedString::from(dht_text));
+                }
+            });
+        }
+        // Same for the mDNS status: interfaces come and go, and
+        // the daemon snapshot (throttled inside) is the only
+        // honest source — push it when it changes.
+        if let Some(mdns_text) = state.refresh_mdns_status() {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_mdns_status(SharedString::from(mdns_text));
                 }
             });
         }
@@ -7142,6 +7913,339 @@ fn post_qr_scan_preview(weak: &Weak<AppWindow>, frame: &yzchat_media::VideoFrame
     });
 }
 
+/// Record a pending reaction delivery (see
+/// [`PendingReactionRecord`]): the reaction was applied locally
+/// and must still reach the peer. Upsert: toggling the same
+/// reaction again supersedes the row (the `added` flag flips)
+/// instead of queueing a second delivery.
+fn enqueue_pending_reaction(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: Uuid,
+    peer_id: &str,
+    emoji: &str,
+    added: bool,
+) {
+    let record = PendingReactionRecord {
+        message_id: message_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        peer_id: peer_id.to_string(),
+        emoji: emoji.to_string(),
+        added,
+        attempts: 0,
+        next_retry_millis: 0,
+        created_millis: now_millis(),
+        last_error: None,
+    };
+    if let Err(e) = state.store.put_pending_reaction(&record) {
+        warn!("could not persist pending reaction to {message_id}: {e}");
+    }
+}
+
+/// Schedule the next retry of a failed pending reaction, or mark
+/// it failed when the retry budget is spent. Returns `true` when
+/// the row just failed permanently (the caller refreshes the
+/// message list, so the "not delivered" marker appears).
+fn schedule_reaction_retry(state: &AppState, pending: &PendingReactionRecord, error: &str) -> bool {
+    let mut next = pending.clone();
+    next.last_error = Some(error.to_string());
+    if next.attempts + 1 >= MAX_DELIVERY_ATTEMPTS {
+        next.attempts = MAX_DELIVERY_ATTEMPTS;
+        next.next_retry_millis = u64::MAX;
+        warn!(
+            "reaction {} to {} failed permanently after {} attempts ({error}); it stays local-only",
+            next.emoji, next.message_id, next.attempts
+        );
+        if state.store.put_pending_reaction(&next).is_err() {
+            warn!("could not persist failed reaction for {}", next.message_id);
+        }
+        return true;
+    }
+    let delay = delivery_backoff_millis(next.attempts);
+    next.attempts += 1;
+    next.next_retry_millis = now_millis().saturating_add(delay);
+    if let Err(e) = state.store.put_pending_reaction(&next) {
+        warn!(
+            "could not persist reaction retry for {}: {e}",
+            next.message_id
+        );
+    }
+    false
+}
+
+/// Note a failed reaction send from the node task: reschedule
+/// the pending row queued by [`toggle_reaction`], or re-queue
+/// from the frame when the row is gone (a newer toggle removed
+/// it, or the send predates the queue). Returns `true` when the
+/// row just failed permanently.
+fn note_reaction_send_failed(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: Uuid,
+    peer_id: &str,
+    emoji: &str,
+    added: bool,
+    error: &str,
+) -> bool {
+    let pending = state
+        .store
+        .get_pending_reaction(&message_id.to_string(), emoji)
+        .ok()
+        .flatten()
+        .unwrap_or(PendingReactionRecord {
+            message_id: message_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            peer_id: peer_id.to_string(),
+            emoji: emoji.to_string(),
+            added,
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: now_millis(),
+            last_error: None,
+        });
+    schedule_reaction_retry(state, &pending, error)
+}
+
+/// Retry due pending reaction deliveries. A row is due when its
+/// `next_retry_millis` has passed and its retry budget is not
+/// spent. A peer with no dialable address yet does not burn an
+/// attempt — the row waits for the next tick. Returns `true`
+/// when at least one reaction was delivered or failed
+/// permanently (the caller refreshes the message list).
+async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
+    let Ok(pending) = state.store.list_pending_reactions() else {
+        return false;
+    };
+    let now = now_millis();
+    let mut changed = false;
+    for record in pending {
+        if record.attempts >= MAX_DELIVERY_ATTEMPTS || record.next_retry_millis > now {
+            continue;
+        }
+        let Some(addr) = state.peer_addr(&record.peer_id) else {
+            continue;
+        };
+        let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) else {
+            let _ = state
+                .store
+                .remove_pending_reaction(&record.message_id, &record.emoji);
+            continue;
+        };
+        let Ok(message_id) = Uuid::parse_str(&record.message_id) else {
+            let _ = state
+                .store
+                .remove_pending_reaction(&record.message_id, &record.emoji);
+            continue;
+        };
+        match state
+            .session
+            .send_reaction_via_node(
+                node,
+                addr,
+                conversation_id,
+                message_id,
+                &record.emoji,
+                record.added,
+            )
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    "pending reaction {} to {message_id} delivered on retry",
+                    record.emoji
+                );
+                let _ = state
+                    .store
+                    .remove_pending_reaction(&record.message_id, &record.emoji);
+                changed = true;
+            }
+            Err(e) => {
+                if schedule_reaction_retry(state, &record, &e.to_string()) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Record a pending per-member copy of a group text message
+/// (see [`PendingGroupDeliveryRecord`]): the member had no
+/// dialable address, or their dial failed, when the message was
+/// sent. The plaintext is re-encrypted under the group's current
+/// key at retry time.
+fn enqueue_pending_group_delivery(
+    state: &AppState,
+    group_id: Uuid,
+    message_id: Uuid,
+    member_id: &str,
+    text: &str,
+) {
+    let record = PendingGroupDeliveryRecord {
+        group_id: group_id.to_string(),
+        message_id: message_id.to_string(),
+        member_id: member_id.to_string(),
+        text: text.to_string(),
+        attempts: 0,
+        next_retry_millis: 0,
+        created_millis: now_millis(),
+        last_error: None,
+    };
+    if let Err(e) = state.store.put_pending_group_delivery(&record) {
+        warn!("could not persist pending group delivery to {member_id}: {e}");
+    }
+}
+
+/// Schedule the next retry of a failed pending group delivery,
+/// or drop the row when the retry budget is spent. Returns `true`
+/// when the row was dropped as permanently failed.
+fn schedule_group_delivery_retry(
+    state: &AppState,
+    pending: &PendingGroupDeliveryRecord,
+    error: &str,
+) -> bool {
+    let mut next = pending.clone();
+    next.last_error = Some(error.to_string());
+    if next.attempts + 1 >= MAX_DELIVERY_ATTEMPTS {
+        warn!(
+            "group message {} to {} failed permanently after {MAX_DELIVERY_ATTEMPTS} attempts ({error}); the member never received it",
+            next.message_id, next.member_id
+        );
+        if state
+            .store
+            .remove_pending_group_delivery(&next.group_id, &next.message_id, &next.member_id)
+            .is_err()
+        {
+            warn!(
+                "could not remove failed group delivery for {}",
+                next.member_id
+            );
+        }
+        return true;
+    }
+    let delay = delivery_backoff_millis(next.attempts);
+    next.attempts += 1;
+    next.next_retry_millis = now_millis().saturating_add(delay);
+    if let Err(e) = state.store.put_pending_group_delivery(&next) {
+        warn!(
+            "could not persist group delivery retry for {}: {e}",
+            next.member_id
+        );
+    }
+    false
+}
+
+/// Retry due pending per-member group deliveries. A delivery is
+/// dropped (not retried) when the group is gone, the member left,
+/// or the row is older than [`PENDING_GROUP_DELIVERY_TTL_MILLIS`].
+/// While the member is still waiting for the group key
+/// (`pending_group_keys`), the retry is deferred without burning
+/// an attempt — a message they cannot decrypt is worse than a
+/// late one. Returns `true` when at least one copy was delivered
+/// or a row was dropped (the caller refreshes the message list).
+async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> bool {
+    let Ok(pending) = state.store.list_pending_group_deliveries() else {
+        return false;
+    };
+    let now = now_millis();
+    let mut changed = false;
+    for record in pending {
+        if record.attempts >= MAX_DELIVERY_ATTEMPTS || record.next_retry_millis > now {
+            continue;
+        }
+        let drop_row = |state: &AppState, record: &PendingGroupDeliveryRecord| {
+            let _ = state.store.remove_pending_group_delivery(
+                &record.group_id,
+                &record.message_id,
+                &record.member_id,
+            );
+        };
+        if now.saturating_sub(record.created_millis) > PENDING_GROUP_DELIVERY_TTL_MILLIS {
+            warn!(
+                "dropping undelivered group message {} for {} (older than a day)",
+                record.message_id, record.member_id
+            );
+            drop_row(state, &record);
+            changed = true;
+            continue;
+        }
+        let Ok(group_id) = Uuid::parse_str(&record.group_id) else {
+            drop_row(state, &record);
+            continue;
+        };
+        let Ok(members) = state.session.group_members(group_id) else {
+            drop_row(state, &record);
+            continue;
+        };
+        if !members.contains(&record.member_id) {
+            drop_row(state, &record);
+            changed = true;
+            continue;
+        }
+        // The group key must have reached the member first.
+        let key_pending = state.pending_group_keys.lock().is_ok_and(|guard| {
+            guard
+                .iter()
+                .any(|(group, member)| *group == group_id && member == &record.member_id)
+        });
+        if key_pending {
+            let mut deferred = record.clone();
+            deferred.next_retry_millis = now.saturating_add(10_000);
+            if state.store.put_pending_group_delivery(&deferred).is_err() {
+                warn!("could not defer group delivery for {}", record.member_id);
+            }
+            continue;
+        }
+        let Some(addr) = state.peer_addr(&record.member_id) else {
+            continue;
+        };
+        // Re-encrypt under the current group key (fresh epoch),
+        // so a rotation since the send cannot deliver a message
+        // the member cannot decrypt.
+        let frame = match state
+            .session
+            .encrypt_group_message(group_id, record.text.as_bytes())
+        {
+            Ok((epoch, ciphertext)) => GroupMessageFrame {
+                kind: "yzchat-group-message-v1".to_string(),
+                group_id: record.group_id.clone(),
+                epoch,
+                ciphertext_hex: hex_encode(&ciphertext),
+                sender: state.local_peer_id.clone(),
+            },
+            Err(e) => {
+                warn!(
+                    "dropping group delivery for {}: cannot encrypt: {e}",
+                    record.member_id
+                );
+                drop_row(state, &record);
+                changed = true;
+                continue;
+            }
+        };
+        let Ok(bytes) = serde_json::to_vec(&frame) else {
+            drop_row(state, &record);
+            continue;
+        };
+        match node.send_to(addr, &bytes).await {
+            Ok(()) => {
+                info!(
+                    "pending group message {} delivered to {} on retry",
+                    record.message_id, record.member_id
+                );
+                drop_row(state, &record);
+                changed = true;
+            }
+            Err(e) => {
+                if schedule_group_delivery_retry(state, &record, &e.to_string()) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Toggle a reaction on a message: remove it when this peer
 /// already reacted with that emoji, otherwise add it.
 ///
@@ -7159,12 +8263,23 @@ pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyho
         state.session.remove_reaction(message_id, emoji)?;
     }
     // Carry the reaction to the peer when the conversation has one
-    // (1:1). Best-effort: the node task sends it fire-and-forget;
-    // if there is no peer, no address, or the send fails, the
-    // reaction stays local-only for now and the failure is logged.
+    // (1:1). The delivery is queued in the store first, so a send
+    // that fails — no address, node task busy, dial down — is
+    // retried with backoff by the node task instead of staying
+    // local-only with only a log line. The immediate send below
+    // clears the row on success; on failure the row is
+    // rescheduled (see `note_reaction_send_failed`).
     if let Ok(Some(record)) = state.store.get_message(&message_id.to_string()) {
         if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) {
             if let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) {
+                enqueue_pending_reaction(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &peer_id,
+                    emoji,
+                    added,
+                );
                 if let Some(addr) = state.peer_addr(&peer_id) {
                     if state
                         .node_tx
@@ -7177,7 +8292,7 @@ pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyho
                         })
                         .is_err()
                     {
-                        warn!("reaction to {message_id} could not be queued for sending; it stays local-only");
+                        warn!("reaction to {message_id} could not be queued for sending; the retry queue will deliver it");
                     }
                 }
             }
@@ -7286,9 +8401,54 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
                     app.set_status_text(SharedString::from(format!("Opened {path}")));
                 }
             }
-            // On Android the file lives in app-private storage and
-            // cannot be opened by another app: that is neutral
+            // On Android the file lives in app-private storage:
+            // a failure to hand it to another app (no viewer
+            // installed, share sheet unavailable) is neutral
             // status, not a red error.
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    if !app.get_can_open_external() {
+                        app.set_status_text(SharedString::from(e.to_string()));
+                        return;
+                    }
+                }
+                show_error(&weak, &e.to_string());
+            }
+        },
+    );
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_share_message_file(
+        move |id| match share_message_file(&state_clone, id.as_str()) {
+            Ok(name) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_status_text(SharedString::from(format!("Shared {name}")));
+                }
+            }
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    if !app.get_can_open_external() {
+                        app.set_status_text(SharedString::from(e.to_string()));
+                        return;
+                    }
+                }
+                show_error(&weak, &e.to_string());
+            }
+        },
+    );
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_export_message_file(
+        move |id| match export_message_file(&state_clone, id.as_str()) {
+            Ok(location) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_status_text(SharedString::from(format!("Saved to {location}")));
+                }
+            }
             Err(e) => {
                 if let Some(app) = weak.upgrade() {
                     if !app.get_can_open_external() {
@@ -7345,8 +8505,19 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
         safety_number,
         verified: false,
         blocked: false,
+        // The invite may carry the peer's push endpoint: keep
+        // it on the contact record (and in the push manager)
+        // so a queued message to them can wake their
+        // distributor without a fresh DHT lookup first.
+        push_endpoint: parsed
+            .push_endpoint
+            .as_ref()
+            .and_then(PushEndpoint::to_user_data_string),
         created_millis: now_millis(),
     })?;
+    if let Some(endpoint) = &parsed.push_endpoint {
+        state.push.set_peer_endpoint(&peer_id, endpoint.clone());
+    }
     let conversation = state
         .session
         .create_direct_conversation(&peer_id, &display_name)?;
@@ -7872,13 +9043,91 @@ fn play_voice_bytes(
 }
 
 /// Open the file attached to a message with the system default app
-/// (desktop) or report its saved path (Android).
+/// (desktop) or the system viewer through the file provider
+/// (Android: the file lives in app-private storage, so another app
+/// only ever sees it through a `content://` URI).
 ///
 /// # Errors
 ///
 /// Returns an error when the message does not exist, has no
 /// attachment, or the file cannot be opened.
 pub fn open_message_file(state: &AppState, message_id: &str) -> anyhow::Result<String> {
+    let (path, mime) = message_file_for_sharing(state, message_id)?;
+    #[cfg(target_os = "android")]
+    {
+        crate::android::open_received_file(&state.data_dir, &path, &mime)
+            .map_err(anyhow::Error::msg)?;
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // The desktop opener derives the type from the file
+        // itself; the MIME type is only needed for Android intents.
+        let _ = mime;
+        open_file_with_system(&path)?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Share the file attached to a message through the system share
+/// sheet (Android only: the desktop has no share sheet, so the
+/// button is hidden there and this errors if called).
+///
+/// # Errors
+///
+/// Returns an error when the message does not exist, has no
+/// attachment, or the share sheet cannot be shown.
+pub fn share_message_file(state: &AppState, message_id: &str) -> anyhow::Result<String> {
+    let (path, mime) = message_file_for_sharing(state, message_id)?;
+    #[cfg(target_os = "android")]
+    {
+        crate::android::share_received_file(&state.data_dir, &path, &mime)
+            .map_err(anyhow::Error::msg)?;
+        // The status line shows the file name, not the
+        // app-private path (which means nothing to the user).
+        return Ok(path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned()));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (path, mime);
+        anyhow::bail!("sharing is only available on Android");
+    }
+}
+
+/// Export (save) the file attached to a message to shared storage
+/// (Android only; see [`android::export_received_file`]).
+/// Returns the location the user can find the file at, as shown
+/// in the status line.
+///
+/// # Errors
+///
+/// Returns an error when the message does not exist, has no
+/// attachment, or the export fails.
+pub fn export_message_file(state: &AppState, message_id: &str) -> anyhow::Result<String> {
+    let (path, mime) = message_file_for_sharing(state, message_id)?;
+    #[cfg(target_os = "android")]
+    {
+        return crate::android::export_received_file(&state.data_dir, &path, &mime)
+            .map_err(anyhow::Error::msg);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (path, mime);
+        anyhow::bail!("export is only available on Android");
+    }
+}
+
+/// The local file attached to a message, with the MIME type to
+/// hand to another app: the stored MIME type when the record has
+/// one (sent files), otherwise the extension guess (received
+/// files carry no MIME type in the store).
+fn message_file_for_sharing(
+    state: &AppState,
+    message_id: &str,
+) -> anyhow::Result<(PathBuf, String)> {
     let Some(message) = state.store.get_message(message_id)? else {
         anyhow::bail!("message not found");
     };
@@ -7891,8 +9140,12 @@ pub fn open_message_file(state: &AppState, message_id: &str) -> anyhow::Result<S
     let Some(path) = media.local_path else {
         anyhow::bail!("file is not saved on this device yet");
     };
-    open_file_with_system(Path::new(&path))?;
-    Ok(path)
+    let path = PathBuf::from(path);
+    let mime = media
+        .mime_type
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or_else(|| crate::android::mime_type_for_path(&path).to_string());
+    Ok((path, mime))
 }
 
 // `wire_calls` is flat callback wiring (one closure per call
@@ -8495,6 +9748,93 @@ fn spawn_ice_forwarder(
     });
 }
 
+/// Refresh the push-notification display on the Settings page:
+/// `push-status` from `crate::push::push_status_text` and
+/// `push-endpoint` from the safe description of our published
+/// endpoint. Neither ever contains a token or a full capability
+/// URL; the endpoint is empty while not registered.
+fn refresh_push_ui(app: &AppWindow, state: &AppState) {
+    app.set_push_status(SharedString::from(crate::push::push_status_text(state)));
+    let endpoint = crate::push::our_push_endpoint(state)
+        .map(|endpoint| endpoint.describe())
+        .unwrap_or_default();
+    app.set_push_endpoint(SharedString::from(endpoint));
+}
+
+/// Wire the Settings-page push-notification controls: Register
+/// asks the distributor to register now, Unregister turns the
+/// notifications toggle off (stored + persisted, so a later
+/// Save cannot turn it back on) and unregisters, Copy copies
+/// the displayed endpoint description. The toggle itself is
+/// persisted by Save settings, whose handler already calls
+/// `apply_notifications_setting`.
+fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
+    refresh_push_ui(app, state);
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_register_push(move || {
+        crate::push::ensure_push_registered(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            refresh_push_ui(&app, &state_clone);
+            app.set_settings_status(SharedString::from(
+                "Push registration requested — reopen Settings to see the new status once the distributor answers.",
+            ));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_unregister_push(move || {
+        // `apply_notifications_setting` reads the STORED setting,
+        // not the Slint toggle, so turn the stored setting off
+        // (and persist it) first — otherwise it would see
+        // notifications still on and re-register instead of
+        // unregistering. Same clone → mutate → persist → write
+        // back pattern as `on_dismiss_dht_notice`.
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .ok()
+            .map_or(ExtraSettings::default(), |guard| guard.clone());
+        extra.notifications = false;
+        if let Err(e) = save_extra_settings(&state_clone.data_dir, &extra) {
+            warn!("could not persist notifications-off for push unregister: {e}");
+        } else if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        crate::push::apply_notifications_setting(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            app.set_notifications(false);
+            refresh_push_ui(&app, &state_clone);
+            app.set_settings_status(SharedString::from(
+                "Push notifications turned off — unregistered from the distributor.",
+            ));
+        }
+    });
+
+    let weak = app.as_weak();
+    app.on_copy_push_endpoint(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let text = app.get_push_endpoint().to_string();
+        if text.is_empty() {
+            app.set_settings_status(SharedString::from(
+                "No push endpoint to copy yet — register push first.",
+            ));
+            return;
+        }
+        if copy_text_to_clipboard(&text) {
+            app.set_settings_status(SharedString::from("Push endpoint copied to clipboard."));
+        } else {
+            app.set_settings_status(SharedString::from(
+                "Copy didn't work — select the endpoint text above and copy it manually.",
+            ));
+        }
+    });
+}
+
 fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     app.set_store_passphrase_protected(store_is_passphrase_protected(&state.data_dir));
     let weak = app.as_weak();
@@ -8533,8 +9873,18 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             );
             match result {
                 Ok(()) => {
+                    // The notifications toggle is a real control:
+                    // turning it off unregisters from the
+                    // distributor (no more wake pings, no more
+                    // local notifications); turning it back on
+                    // re-registers.
+                    crate::push::apply_notifications_setting(&state_clone);
                     clear_error(&weak);
                     if let Some(app) = weak.upgrade() {
+                        // The toggle may have changed the push
+                        // state: re-read the status + endpoint so
+                        // the page shows the fresh text.
+                        refresh_push_ui(&app, &state_clone);
                         set_success_status(
                             &app,
                             "Settings saved. Relay and DHT changes apply after a restart.",
@@ -8551,9 +9901,48 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     wire_backup(app, state);
     wire_identity_actions(app, state);
     wire_identity_passphrase(app, state);
+    wire_push(app, state);
 
-    app.on_open_settings(|| {
+    // Dismiss the first-run DHT notice: clear the flag in state
+    // and persist it, so the notice never shows again. This is a
+    // separate callback from Save settings on purpose — the
+    // notice is not a setting the user toggles, and dismissing it
+    // must not require (or wait for) a settings save.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_dismiss_dht_notice(move || {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .ok()
+            .map_or(ExtraSettings::default(), |guard| guard.clone());
+        if !extra.dht_notice_pending {
+            return;
+        }
+        extra.dht_notice_pending = false;
+        if let Err(e) = save_extra_settings(&state_clone.data_dir, &extra) {
+            warn!("could not persist dismissed DHT notice: {e}");
+            return;
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_dht_notice_pending(false);
+        }
+    });
+
+    // Opening Settings re-reads the push status: registration
+    // completes asynchronously (the distributor answers with
+    // NEW_ENDPOINT after Register), so the page must not show
+    // the stale text from launch.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_settings(move || {
         info!("settings opened");
+        if let Some(app) = weak.upgrade() {
+            refresh_push_ui(&app, &state_clone);
+        }
     });
     app.on_back_to_chats(|| {
         info!("back to chats");
@@ -8928,9 +10317,9 @@ pub struct SettingsForm<'a> {
     /// Whether the user opted into the public Google STUN server
     /// for calls (off by default; see `ExtraSettings::use_stun`).
     pub use_stun: bool,
-    /// Whether the user opted into mainline DHT discovery (off
-    /// by default; see `ExtraSettings::use_dht`). Takes effect
-    /// on the next launch, like the relay.
+    /// Whether mainline DHT discovery is on (on by default;
+    /// see `ExtraSettings::use_dht`). Takes effect on the next
+    /// launch, like the relay.
     pub use_dht: bool,
 }
 
@@ -8970,6 +10359,13 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         relay_url: form.relay_url.to_string(),
         use_stun: form.use_stun,
         use_dht: form.use_dht,
+        // The first-run DHT notice is not a Settings-page toggle:
+        // it survives a save until the user dismisses it (see
+        // `wire_settings` / `dismiss_dht_notice`).
+        dht_notice_pending: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.dht_notice_pending),
     };
     save_extra_settings(&state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -9048,7 +10444,10 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_notifications(extra.notifications);
     app.set_use_stun(extra.use_stun);
     app.set_use_dht(extra.use_dht);
+    app.set_dht_notice_pending(extra.dht_notice_pending);
+    app.set_dht_notice(DHT_NOTICE_TEXT.into());
     app.set_dht_status(SharedString::from(state.dht_status_text()));
+    app.set_mdns_status(SharedString::from(state.mdns_status_text()));
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
     app.set_turn_username(SharedString::from(startup.settings.turn_username.clone()));
@@ -9079,6 +10478,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     wire_chat(app, &state);
     wire_qr_scan(app, &state);
     wire_calls(app, &state);
+    wire_profile(app, &state);
     wire_settings(app, &state);
     wire_groups(app, &state);
     // Hand the node to its background task: it owns the node,
@@ -9116,10 +10516,21 @@ fn init_app(app: &AppWindow, startup: Startup) {
             }
         }
     }
+    // Push notifications start last: the node task must already
+    // be running, because registering (re-)publishes our push
+    // endpoint through it (`NodeRequest::PublishPush`) and a
+    // distributor wake ping arrives as `NodeRequest::WakeFetch`.
+    // On Android this also registers the JNI natives the Java
+    // `PushReceiver` calls into; elsewhere it is a no-op (no
+    // distributor exists on desktop, and the notifier falls back
+    // to `notify-send` / nothing).
+    crate::push::start_push(&state);
     // Repaint the LAN list AFTER mDNS has started, so the first
     // paint reflects the real state. (Previously this ran before
     // `start_mdns`, painting "unavailable" before the daemon had
-    // a chance to start, and nothing ever repainted it.)
+    // a chance to start, and nothing ever repainted it.) The
+    // Settings mDNS status repaints here too, for the same reason.
+    app.set_mdns_status(SharedString::from(state.mdns_status_text()));
     refresh_lan_peers(app, &state);
 }
 
@@ -9338,6 +10749,7 @@ mod tests {
             relay_url: "https://relay.example.invalid".to_string(),
             use_stun: true,
             use_dht: true,
+            dht_notice_pending: true,
         };
         save_extra_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_extra_settings(dir.path()).unwrap(), settings);
@@ -9353,36 +10765,162 @@ mod tests {
         });
         let parsed: ExtraSettings = serde_json::from_value(old).unwrap();
         assert!(!parsed.use_stun);
-        assert_eq!(parsed, ExtraSettings::default());
         // Settings saved before the DHT toggle existed have no
-        // `use_dht` field either; they must still parse — as DHT
-        // off, so an upgrade can never silently enable DHT.
-        let old = serde_json::json!({
-            "notifications": true,
-            "relay_url": "",
-            "use_stun": false,
-        });
-        let parsed: ExtraSettings = serde_json::from_value(old).unwrap();
-        assert!(!parsed.use_dht);
-        assert_eq!(parsed, ExtraSettings::default());
+        // `use_dht` field either. A bare serde parse defaults
+        // them to DHT on (the new default); the real load path
+        // additionally marks the first-run notice pending (see
+        // `extra_settings_migration_turns_dht_on_with_notice`).
+        assert!(parsed.use_dht);
+        assert!(!parsed.dht_notice_pending);
     }
 
-    /// No-server proof: the default path (Local mode, relay off,
-    /// STUN off, DHT off, no TURN) contacts no third-party server.
-    /// This test enumerates every network endpoint the default
-    /// path can touch — from the actual default configs, not a
-    /// hardcoded list — and asserts the list is empty, plus pins
-    /// the opt-in inventories from the same constants the wiring
-    /// uses. It must fail if anyone re-adds a default server:
-    /// a default STUN URL breaks the `IceConfig::default`
-    /// assertion, a default-on DHT breaks the `ExtraSettings`
-    /// assertion, a default relay breaks the `SettingsRecord`
-    /// assertion, and a default DHT/relay bind breaks the
-    /// `bind_node_defaults_bind_local_and_dht_reports_status`
-    /// assertions.
+    /// Migration: a settings file saved before DHT discovery was
+    /// on by default (no `use_dht` key) loads with DHT on and the
+    /// first-run notice pending — and the migrated file is
+    /// written back, so the notice survives a restart. A file
+    /// that carries an explicit `use_dht: false` (a choice the
+    /// user made after the change) is respected exactly: no
+    /// migration, no notice.
     #[test]
-    fn default_path_contacts_no_server() {
-        // 1. The default configs carry no server at all.
+    fn extra_settings_migration_turns_dht_on_with_notice() {
+        // Pre-change file: no `use_dht` key at all.
+        let dir = temp_dir();
+        std::fs::write(
+            dir.path().join("app-settings.json"),
+            serde_json::to_string(&serde_json::json!({
+                "notifications": true,
+                "relay_url": "",
+                "use_stun": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let migrated = load_extra_settings(dir.path()).unwrap();
+        assert!(
+            migrated.use_dht,
+            "a pre-change file must migrate to DHT on, got {migrated:?}"
+        );
+        assert!(
+            migrated.dht_notice_pending,
+            "a pre-change file must show the first-run notice, got {migrated:?}"
+        );
+        // The migration persisted: a second load reads the
+        // migrated file, notice still pending.
+        let again = load_extra_settings(dir.path()).unwrap();
+        assert_eq!(again, migrated);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("app-settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["use_dht"], true);
+        assert_eq!(stored["dht_notice_pending"], true);
+        // Explicit opt-out after the change: respected, no notice.
+        let dir = temp_dir();
+        std::fs::write(
+            dir.path().join("app-settings.json"),
+            serde_json::to_string(&serde_json::json!({
+                "notifications": true,
+                "relay_url": "",
+                "use_stun": false,
+                "use_dht": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let explicit = load_extra_settings(dir.path()).unwrap();
+        assert!(!explicit.use_dht, "an explicit opt-out must be respected");
+        assert!(
+            !explicit.dht_notice_pending,
+            "an explicit opt-out must not show the notice"
+        );
+    }
+
+    /// The three-state mDNS status text: daemon down, daemon up
+    /// but joined to no LAN interface, daemon up and joined —
+    /// plus the Android multicast-lock state. Each state says
+    /// what is wrong (or working) and what to do instead; none
+    /// claims LAN discovery works when it cannot.
+    #[test]
+    fn mdns_status_snapshot_has_three_states() {
+        let base = MdnsStatus {
+            ipv4_bound: true,
+            ipv6_bound: true,
+            ipv4_bind_error: None,
+            ipv6_bind_error: None,
+            joined_lan_ipv4_interfaces: vec!["wlan0".to_string()],
+            ipv4_join_errors: Vec::new(),
+            daemon_shutdown: false,
+        };
+        // Joined + lock held: working.
+        let text = mdns_status_from_snapshot(&base, true);
+        assert!(text.contains("working on wlan0"), "got {text:?}");
+        // Joined but no multicast lock: up, but peers may not
+        // appear — the lock is the reason, stated plainly.
+        let text = mdns_status_from_snapshot(&base, false);
+        assert!(text.contains("multicast lock is not held"), "got {text:?}");
+        // Up but joined nowhere: the failure class that matters
+        // on Android, named instead of a bare "unavailable".
+        let text = mdns_status_from_snapshot(
+            &MdnsStatus {
+                joined_lan_ipv4_interfaces: Vec::new(),
+                ..base.clone()
+            },
+            true,
+        );
+        assert!(text.contains("joined no Wi-Fi network"), "got {text:?}");
+        // Socket could not bind: the bind error is the reason.
+        let text = mdns_status_from_snapshot(
+            &MdnsStatus {
+                ipv4_bound: false,
+                ipv4_bind_error: Some("address in use".to_string()),
+                joined_lan_ipv4_interfaces: Vec::new(),
+                ..base.clone()
+            },
+            true,
+        );
+        assert!(text.contains("address in use"), "got {text:?}");
+        assert!(text.contains("cannot work"), "got {text:?}");
+        // Daemon down: no discovery is possible.
+        let text = mdns_status_from_snapshot(
+            &MdnsStatus {
+                daemon_shutdown: true,
+                ..base.clone()
+            },
+            true,
+        );
+        assert!(text.contains("is down"), "got {text:?}");
+    }
+
+    /// No-central-server proof: the default path (DHT discovery
+    /// on, relay off, STUN off, no TURN) contacts no central
+    /// server. This test enumerates every network endpoint the
+    /// default path can touch — from the actual default configs,
+    /// not a hardcoded list — and asserts the only well-known
+    /// hosts are the four public DHT bootstrap nodes (ordinary
+    /// DHT peer nodes, not a yzchat server), plus pins the
+    /// opt-in inventories from the same constants the wiring
+    /// uses. It must fail if anyone re-adds a default central
+    /// server: a default STUN URL breaks the `IceConfig::default`
+    /// assertion, a default relay breaks the `SettingsRecord`
+    /// assertion, and a default relay bind breaks the
+    /// `bind_node_defaults_bind_local_and_dht_reports_status`
+    /// assertions. DHT is on by default by design (see
+    /// `ExtraSettings::use_dht`), so the default row names the
+    /// bootstrap nodes instead of being empty.
+    /// The endpoint list for one inventory row, by mode name.
+    fn inventory_row(inventory: &[(&'static str, Vec<String>)], mode: &str) -> Vec<String> {
+        inventory
+            .iter()
+            .find(|(name, _)| *name == mode)
+            .unwrap_or_else(|| panic!("inventory is missing the {mode} row"))
+            .1
+            .clone()
+    }
+
+    #[test]
+    fn default_path_contacts_no_central_server() {
+        // 1. The default configs carry no central server: STUN
+        // off, relay off, no TURN — and DHT on (the distributed
+        // discovery network, not a server).
         let ice = IceConfig::default();
         assert!(
             ice.stun_urls.is_empty(),
@@ -9395,7 +10933,7 @@ mod tests {
         );
         let extra = ExtraSettings::default();
         assert!(!extra.use_stun, "STUN must be off by default");
-        assert!(!extra.use_dht, "DHT discovery must be off by default");
+        assert!(extra.use_dht, "DHT discovery must be on by default");
         assert!(
             extra.relay_url.is_empty(),
             "no relay URL by default, got {:?}",
@@ -9419,33 +10957,35 @@ mod tests {
         let ice = ice_config_from_settings(&state);
         assert_eq!(ice.stun_urls, Vec::<String>::new());
         assert!(!ice.turn.is_configured());
-        // 3. The endpoint inventory of the default path is empty,
-        // and each opt-in mode lists exactly its named endpoints.
+        // 3. The endpoint inventory of the default path names
+        // exactly the four DHT bootstrap nodes plus the two
+        // runtime entries — and no central server — and each
+        // opt-in mode lists exactly its named endpoints.
         let inventory = network_endpoint_inventory("", "");
-        let row = |mode: &str| {
-            inventory
-                .iter()
-                .find(|(name, _)| *name == mode)
-                .unwrap_or_else(|| panic!("inventory is missing the {mode} row"))
-                .1
-                .clone()
-        };
-        assert!(
-            row("default").is_empty(),
-            "the default path must contact no endpoints, got {:?}",
-            row("default")
-        );
-        assert_eq!(row("opt-in STUN"), vec![OPT_IN_STUN_URL.to_string()]);
-        let dht_row = row("opt-in DHT");
+        let default_row = inventory_row(&inventory, "default");
         assert_eq!(
-            dht_row[..4],
+            default_row[..4],
             DHT_BOOTSTRAP_NODES.map(ToString::to_string),
-            "the DHT inventory must name exactly the four bootstrap nodes first"
+            "the default inventory must name exactly the four DHT bootstrap nodes first"
         );
         assert_eq!(
-            dht_row.len(),
+            default_row.len(),
             6,
-            "the DHT inventory is the four bootstrap nodes plus the two runtime entries, got {dht_row:?}"
+            "the default inventory is the four bootstrap nodes plus the two runtime entries, got {default_row:?}"
+        );
+        assert!(
+            !default_row
+                .iter()
+                .any(|endpoint| endpoint.contains("google") || endpoint.contains("n0 relay")),
+            "the default path must contact no relay or STUN server, got {default_row:?}"
+        );
+        assert_eq!(
+            inventory_row(&inventory, "opt-in STUN"),
+            vec![OPT_IN_STUN_URL.to_string()]
+        );
+        assert!(
+            !inventory.iter().any(|(name, _)| *name == "opt-in DHT"),
+            "DHT is default-on now, so there is no separate opt-in DHT row"
         );
         assert!(
             !inventory
@@ -9461,39 +11001,34 @@ mod tests {
         );
         let inventory =
             network_endpoint_inventory("https://relay.example.com", "turn:turn.example.com:3478");
-        let row = |mode: &str| {
-            inventory
-                .iter()
-                .find(|(name, _)| *name == mode)
-                .unwrap_or_else(|| panic!("inventory is missing the {mode} row"))
-                .1
-                .clone()
-        };
         assert_eq!(
-            row("opt-in custom relay"),
+            inventory_row(&inventory, "opt-in custom relay"),
             vec!["https://relay.example.com".to_string()]
         );
         assert_eq!(
-            row("user-configured TURN"),
+            inventory_row(&inventory, "user-configured TURN"),
             vec!["turn:turn.example.com:3478".to_string()]
         );
-        // 4. With DHT off, dial-by-ID returns immediately with
-        // nothing — no node request, no wait, no fake address.
+        // 4. With DHT on by default, dial-by-ID is enabled — but
+        // in this test state there is no node task to answer, so
+        // a lookup still returns immediately with nothing: no
+        // wait, no fake address.
         let dir = temp_dir();
         let state = test_state(dir.path());
-        assert!(!state.dht_enabled());
+        assert!(state.dht_enabled());
         let unknown = iroh::SecretKey::generate().public().to_string();
         assert!(state.lookup_peer_via_dht(&unknown).is_none());
         assert!(state.lookup_peer_via_dht("not an endpoint id").is_none());
     }
 
-    /// Companion to `default_path_contacts_no_server`: binding
-    /// with default settings binds Local (no DHT handle, no relay
-    /// in the address, status says "no server"), and binding with
-    /// DHT on binds `WithDht` and reports the DHT status honestly
-    /// in the status line — a DHT node that cannot start still
-    /// binds (local-only) and reports Unavailable with the reason
-    /// instead of pretending discovery works. (Local mode is
+    /// Companion to `default_path_contacts_no_central_server`:
+    /// binding with default settings (DHT on) binds `WithDht`
+    /// and reports the DHT status honestly in the status line —
+    /// a DHT node that cannot start still binds (local-only) and
+    /// reports Unavailable with the reason instead of pretending
+    /// discovery works — and binding with DHT explicitly off
+    /// binds Local (no DHT handle, no relay in the address,
+    /// status says "no server"). (Local mode is
     /// `presets::Minimal` — no relay, no DNS/Pkarr lookup, no n0
     /// servers; see `Node::bind` — and these assertions pin the
     /// observable consequences.)
@@ -9503,11 +11038,52 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (node, status) = bind_node(&runtime, &SettingsRecord::default(), "", false, &[9u8; 32]);
+        // Default (DHT on): WithDht, status mentions DHT.
+        let (node, status) = bind_node(
+            &runtime,
+            &SettingsRecord::default(),
+            "",
+            ExtraSettings::default().use_dht,
+            &[9u8; 32],
+        );
         let node = node.expect("default bind must succeed");
+        assert_eq!(node.mode(), &yzchat_p2p::NodeMode::WithDht);
+        assert!(
+            status.contains("DHT"),
+            "default status must mention DHT, got {status:?}"
+        );
+        assert!(
+            status.contains("no server"),
+            "default status must still say no server, got {status:?}"
+        );
+        match node.dht_status() {
+            DhtStatus::Ready | DhtStatus::NotStarted => {}
+            DhtStatus::Unavailable { .. } => {
+                assert!(
+                    status.to_lowercase().contains("unavailable"),
+                    "a failed DHT start must be reported, got {status:?}"
+                );
+            }
+            DhtStatus::Disabled => panic!("a WithDht node must not report DHT Disabled"),
+        }
+        // A fresh WithDht node has a diagnostics handle with no
+        // activity yet — never a fake publish count.
+        let diagnostics = node
+            .dht_diagnostics()
+            .expect("a WithDht node has diagnostics");
+        assert!(!diagnostics.has_activity());
+        assert_eq!(diagnostics.summary(), "No DHT lookups or publishes yet.");
+        runtime.block_on(async {
+            node.shutdown().await.unwrap();
+        });
+        // DHT explicitly off: Local, Disabled, no relay, status
+        // says "no server".
+        let (node, status) = bind_node(&runtime, &SettingsRecord::default(), "", false, &[9u8; 32]);
+        let node = node.expect("local bind must succeed");
         assert_eq!(node.mode(), &yzchat_p2p::NodeMode::Local);
         assert_eq!(node.dht_status(), DhtStatus::Disabled);
         assert!(node.dht_discovery().is_none());
+        assert!(node.dht_diagnostics().is_none());
         assert_eq!(
             node.addr().relay_urls().count(),
             0,
@@ -9515,7 +11091,7 @@ mod tests {
         );
         assert!(
             status.contains("no server"),
-            "default status must say no server, got {status:?}"
+            "local status must say no server, got {status:?}"
         );
         runtime.block_on(async {
             node.shutdown().await.unwrap();
@@ -9555,6 +11131,7 @@ mod tests {
                 safety_number: None,
                 verified: false,
                 blocked: false,
+                push_endpoint: None,
                 created_millis: 1,
             })
             .unwrap();
@@ -9929,16 +11506,35 @@ mod tests {
         // A peer with no known address must fail immediately with
         // the human message — never sit on "Ringing" and never
         // start WebRTC setup for an offer that has nowhere to go.
+        // DHT discovery is on by default, so the message says the
+        // DHT lookup found nothing (the dial-by-ID path ran and
+        // the peer's record has not propagated); with DHT off the
+        // message is the local-only one instead.
         let dir = temp_dir();
         let state = test_state(dir.path());
+        assert!(state.dht_enabled());
+        let error = start_call(&state, "Nobody").unwrap_err();
+        assert_eq!(
+            error,
+            "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
+        );
+        let call = state.call.lock().unwrap().clone().unwrap();
+        assert_eq!(call.state, CallState::Failed);
+        // Audio calls gate the same way.
+        let error = start_audio_call(&state, "Nobody").unwrap_err();
+        assert!(
+            error.contains("DHT record has not propagated yet"),
+            "{error}"
+        );
+        // With DHT off, the same unknown peer fails with the
+        // local-only message instead.
+        state.extra_settings.lock().unwrap().use_dht = false;
+        assert!(!state.dht_enabled());
         let error = start_call(&state, "Nobody").unwrap_err();
         assert_eq!(
             error,
             "No address for this peer yet — ask them to come online or re-add them with a fresh invite."
         );
-        let call = state.call.lock().unwrap().clone().unwrap();
-        assert_eq!(call.state, CallState::Failed);
-        // Audio calls gate the same way.
         let error = start_audio_call(&state, "Nobody").unwrap_err();
         assert!(error.contains("No address for this peer yet"), "{error}");
     }
@@ -9984,6 +11580,15 @@ mod tests {
         let history = state_a.session.history(group.id).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].body, "hello group");
+        // Bob has no dialable address in Alice's state, so his
+        // copy is queued for retry instead of silently lost — and
+        // the message shows as queued, not sent.
+        let pending = state_a.store.list_pending_group_deliveries().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].member_id, id_b);
+        assert_eq!(pending[0].text, "hello group");
+        assert_eq!(pending[0].group_id, group.id.to_string());
+        assert_eq!(history[0].status, "queued");
         let (epoch2, ciphertext) = state_a
             .session
             .encrypt_group_message(group.id, b"hello group")
@@ -10146,6 +11751,7 @@ mod tests {
             node_tx,
             runtime,
             data_dir: dir.to_path_buf(),
+            push: crate::push::new_push_manager(dir),
             store_key: [3u8; 32],
             identity,
             fingerprint,
@@ -10164,6 +11770,7 @@ mod tests {
             mdns_available: Mutex::new(false),
             mdns_error: Mutex::new(None),
             mdns_lock_held: Mutex::new(true),
+            mdns_status: Mutex::new("LAN discovery is starting…".to_string()),
             pending_handshake_frames: Mutex::new(HashMap::new()),
             handshake_inflight: Mutex::new(HashSet::new()),
             peer_typing: Mutex::new(HashMap::new()),
@@ -10189,7 +11796,9 @@ mod tests {
             mdns_fullname: Mutex::new(None),
             mdns_port: Mutex::new(0),
             last_queue_flush_millis: Mutex::new(0),
+            last_retry_flush_millis: Mutex::new(0),
             last_mdns_check_millis: Mutex::new(0),
+            last_mdns_status_check_millis: Mutex::new(0),
         })
     }
 
@@ -10222,6 +11831,206 @@ mod tests {
             state.session.list_reactions_for(message_id).unwrap().len(),
             0
         );
+    }
+
+    /// The sample keychain: an in-memory `keyring-core` store
+    /// behind the same `keychain_load_from` / `keychain_store_to`
+    /// helpers production uses, so the ordering tests exercise
+    /// the real keychain code path, not a stub.
+    fn sample_keychain() -> (impl Fn() -> Option<[u8; 32]>, impl Fn(&[u8; 32]) -> bool) {
+        let store = keyring_core::sample::Store::new().unwrap();
+        let store: Arc<keyring_core::CredentialStore> = store;
+        let load_store = store.clone();
+        let load = move || {
+            keyring_core::Entry::new_in_store(&load_store, "yzchat", "store-key")
+                .ok()
+                .and_then(|entry| keychain_load_from(&entry))
+        };
+        let store_store = store;
+        let store_fn = move |key: &[u8; 32]| {
+            keyring_core::Entry::new_in_store(&store_store, "yzchat", "store-key")
+                .is_ok_and(|entry| keychain_store_to(&entry, key))
+        };
+        (load, store_fn)
+    }
+
+    #[test]
+    fn store_key_keychain_wins_over_file_and_file_migrates_into_keychain() {
+        // A key already in the file (the pre-Keystore layout) and
+        // a different key in the keychain: the keychain wins, so a
+        // device that migrated keeps using the Keystore.
+        let dir = temp_dir();
+        let file_key = [11u8; 32];
+        std::fs::write(dir.path().join("store-key.bin"), file_key).unwrap();
+        let (load, store_fn) = sample_keychain();
+        let keychain_key = [22u8; 32];
+        assert!(store_fn(&keychain_key));
+        let key = obtain_store_key_with_keychain(dir.path(), None, load, store_fn).unwrap();
+        assert_eq!(key, keychain_key);
+
+        // Keychain empty: the file key is used and migrated into
+        // the keychain (the file stays as the fallback).
+        let dir2 = temp_dir();
+        std::fs::write(dir2.path().join("store-key.bin"), file_key).unwrap();
+        let (load2, store_fn2) = sample_keychain();
+        let key2 = obtain_store_key_with_keychain(dir2.path(), None, &load2, &store_fn2).unwrap();
+        assert_eq!(key2, file_key);
+        assert_eq!(load2(), Some(file_key));
+        assert!(dir2.path().join("store-key.bin").exists());
+    }
+
+    #[test]
+    fn store_key_first_run_stores_in_keychain_and_falls_back_to_file() {
+        // Empty dir, working keychain: first run stores the fresh
+        // key in the keychain and writes no file.
+        let dir = temp_dir();
+        let (load, store_fn) = sample_keychain();
+        let key = obtain_store_key_with_keychain(dir.path(), None, &load, &store_fn).unwrap();
+        assert_eq!(load(), Some(key));
+        assert!(!dir.path().join("store-key.bin").exists());
+
+        // Empty dir, no keychain at all: the file fallback still
+        // works, and a second load reads the same key back.
+        let dir2 = temp_dir();
+        let key2 = obtain_store_key_with_keychain(dir2.path(), None, || None, |_| false).unwrap();
+        assert!(dir2.path().join("store-key.bin").exists());
+        let key2_again =
+            obtain_store_key_with_keychain(dir2.path(), None, || None, |_| false).unwrap();
+        assert_eq!(key2, key2_again);
+    }
+
+    #[test]
+    fn delivery_backoff_grows_then_caps_at_fifteen_minutes() {
+        assert_eq!(delivery_backoff_millis(0), 5_000);
+        assert_eq!(delivery_backoff_millis(1), 15_000);
+        assert_eq!(delivery_backoff_millis(2), 45_000);
+        assert_eq!(delivery_backoff_millis(3), 120_000);
+        assert_eq!(delivery_backoff_millis(4), 300_000);
+        assert_eq!(delivery_backoff_millis(5), 900_000);
+        assert_eq!(delivery_backoff_millis(6), 900_000);
+        assert_eq!(delivery_backoff_millis(100), 900_000);
+    }
+
+    #[test]
+    fn reaction_retry_backs_off_then_fails_permanently() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let message_id = Uuid::now_v7();
+        let pending = PendingReactionRecord {
+            message_id: message_id.to_string(),
+            conversation_id: Uuid::now_v7().to_string(),
+            peer_id: "peer-1".to_string(),
+            emoji: "♥".to_string(),
+            added: true,
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: now_millis(),
+            last_error: None,
+        };
+        state.store.put_pending_reaction(&pending).unwrap();
+        // Attempts 1..5 reschedule with a growing backoff; the
+        // row stays persisted with the error attached.
+        for expected in 1..MAX_DELIVERY_ATTEMPTS {
+            let current = state
+                .store
+                .get_pending_reaction(&message_id.to_string(), "♥")
+                .unwrap()
+                .expect("pending reaction row must persist");
+            assert_eq!(current.attempts, expected - 1);
+            assert!(!schedule_reaction_retry(&state, &current, "dial failed"));
+            let next = state
+                .store
+                .get_pending_reaction(&message_id.to_string(), "♥")
+                .unwrap()
+                .expect("pending reaction row must persist");
+            assert_eq!(next.attempts, expected);
+            assert_eq!(next.last_error.as_deref(), Some("dial failed"));
+            assert!(next.next_retry_millis > now_millis());
+        }
+        // The sixth failure spends the budget: permanent, and the
+        // row is kept (so the message list can mark it not
+        // delivered) with no further retry scheduled.
+        let current = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "♥")
+            .unwrap()
+            .expect("pending reaction row must persist");
+        assert_eq!(current.attempts, MAX_DELIVERY_ATTEMPTS - 1);
+        assert!(schedule_reaction_retry(&state, &current, "dial failed"));
+        let failed = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "♥")
+            .unwrap()
+            .expect("permanently failed row must persist");
+        assert_eq!(failed.attempts, MAX_DELIVERY_ATTEMPTS);
+        assert_eq!(failed.next_retry_millis, u64::MAX);
+    }
+
+    #[test]
+    fn toggle_reaction_with_no_node_queues_pending_delivery() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // A real 1:1 conversation, so toggle_reaction can resolve
+        // the peer; the test node receiver is dropped (see
+        // test_state_with_id), so the immediate send cannot go
+        // through and the row must stay queued.
+        let peer_secret = iroh::SecretKey::generate();
+        let peer_id = peer_secret.public().to_string();
+        let conversation = state
+            .session
+            .create_direct_conversation(&peer_id, "Bob")
+            .unwrap();
+        let message_id = Uuid::now_v7();
+        state
+            .store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: conversation.id.to_string(),
+                sender_id: "local-peer".to_string(),
+                kind: "text".to_string(),
+                body: "hi".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "sent".to_string(),
+            })
+            .unwrap();
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        let pending = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "♥")
+            .unwrap()
+            .expect("failed reaction send must leave a pending row");
+        assert_eq!(pending.peer_id, peer_id);
+        assert!(pending.added);
+        assert_eq!(pending.attempts, 0);
+        // Toggling the same reaction again supersedes the row (the
+        // `added` flag flips) instead of queueing a second delivery.
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        let pending = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "♥")
+            .unwrap()
+            .expect("pending row must survive the second toggle");
+        assert!(!pending.added);
+        assert_eq!(state.store.list_pending_reactions().unwrap().len(), 1);
+        // A failed send reschedules it with backoff.
+        assert!(!note_reaction_send_failed(
+            &state,
+            conversation.id,
+            message_id,
+            &peer_id,
+            "♥",
+            false,
+            "dial failed"
+        ));
+        let pending = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "♥")
+            .unwrap()
+            .expect("pending row must persist after a failed send");
+        assert_eq!(pending.attempts, 1);
+        assert!(pending.next_retry_millis > now_millis());
     }
 
     #[test]
@@ -11066,6 +12875,7 @@ mod tests {
                 safety_number: Some("1234 5678".into()),
                 verified: false,
                 blocked: false,
+                push_endpoint: None,
                 created_millis: 1,
             })
             .unwrap();

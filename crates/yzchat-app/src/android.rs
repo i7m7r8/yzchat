@@ -48,43 +48,65 @@
 //!    (no Kotlin/Gradle layer): the system clipboard
 //!    (`copy_text_to_clipboard`, for the invite link), the Wi-Fi
 //!    multicast lock mDNS needs (`acquire_multicast_lock` /
-//!    `release_multicast_lock`), the foreground call service
-//!    (`start_call_service` / `stop_call_service`, backed by the
-//!    Java `org.yzchat.CallService` declared in the manifest), and
+//!    `release_multicast_lock`, released on pause / exit by the
+//!    lifecycle hook in [`on_android_lifecycle_event`]), the
+//!    foreground call service (`start_call_service` /
+//!    `stop_call_service`, backed by the Java
+//!    `org.yzchat.CallService` declared in the manifest), and
 //!    the MediaProjection screen-share bridge
 //!    (`start_android_screen_capture` /
 //!    `stop_android_screen_capture`, backed by the Java
-//!    `org.yzchat.ScreenCaptureActivity`). The JNI helpers that do
-//!    the work take a `&JavaVM` and an activity pointer, so they can
-//!    be type-checked for the Android target without an activity
+//!    `org.yzchat.ScreenCaptureActivity`). Received files are
+//!    opened, shared and exported through Android intents
+//!    (`open_received_file` / `share_received_file` /
+//!    `export_received_file`): the system viewer and share sheet
+//!    get the file through the app's file provider
+//!    (`org.yzchat.YzchatFileProvider`, `content://org.yzchat.
+//!    files/...`), and export writes it to shared storage
+//!    through MediaStore (API 29+) or the app's external files
+//!    directory below that. The JNI helpers that do the work take
+//!    a `&JavaVM` and an activity pointer, so they can be
+//!    type-checked for the Android target without an activity
 //!    (see the scratch check in `android/README.md`).
 //!
 //! Store key and the OS keychain: the app's store key handling lives in
-//! `main.rs` (`obtain_store_key`). It tries, in order, a local
-//! `store-key.bin` file, the OS keychain, and a passphrase-derived key.
-//! keyring 4.2 does declare an Android backend
-//! (`android-native-keyring-store`, backed by the Android Keystore), but
-//! it has never been exercised by this app on a device, so the app must
-//! not depend on it. The path this module guarantees is the encrypted
-//! file fallback the app already implements: when the keychain call
-//! fails, `obtain_store_key` writes a fresh random 32-byte key to
-//! `store-key.bin` with owner-only (0600) permissions and logs a clear
-//! warning. On Android that file lives in the app-private internal data
-//! directory resolved in step 1, never on shared storage; see
-//! `store_key_fallback_path`. The store itself, the identity file and
-//! backups stay ChaCha20-Poly1305 encrypted under keys derived from
-//! that store key, exactly as on desktop.
+//! `main.rs` (`obtain_store_key`). The OS keychain is the primary
+//! backend there: on Android it is the Android Keystore, wired
+//! through `keyring-core` + `android-native-keyring-store`
+//! (`keychain_entry` in `lib.rs` — the `keyring` v1 API has no
+//! Android branch at all, so the app talks to the store through
+//! `keyring-core`'s `Entry` directly; `ndk-context` is initialised
+//! by android-activity before `android_main` runs, so no Java-side
+//! initialisation is needed). The encrypted-file fallback is kept
+//! and is still the guaranteed path: when the Keystore cannot be
+//! reached, `obtain_store_key` writes a fresh random 32-byte key
+//! to `store-key.bin` with owner-only (0600) permissions and logs
+//! a clear warning, and an existing file key is migrated into the
+//! Keystore on load when it becomes available. On Android that
+//! file lives in the app-private internal data directory resolved
+//! in step 1, never on shared storage; see
+//! `store_key_fallback_path`. The store itself, the identity file
+//! and backups stay ChaCha20-Poly1305 encrypted under keys derived
+//! from that store key, exactly as on desktop.
 //!
-//! Lifecycle note: android-activity can call `android_main` more than
-//! once over a process lifetime (the activity is destroyed and
+//! Lifecycle: the Slint backend is installed with an event
+//! listener (`slint::android::init_with_event_listener`), which
+//! is the app-exit hook for the Wi-Fi multicast lock
+//! ([`on_android_lifecycle_event`]): pause / stop / destroy
+//! release the lock, resume re-acquires it when mDNS wanted it.
+//! android-activity can still call `android_main` more than once
+//! over a process lifetime (the activity is destroyed and
 //! re-created, e.g. on configuration changes the manifest does not
-//! list in `android:configChanges`). The manifest lists the changes the
-//! app handles itself, which avoids re-creation in practice, and the
-//! Slint backend install tolerates a second call. A second full run of
-//! the shared `run_app()` entry point is a lifecycle hazard the app
-//! layer must guard; this module does not pretend to solve it.
+//! list in `android:configChanges`). The manifest lists the changes
+//! the app handles itself, which avoids re-creation in practice,
+//! and the Slint backend install tolerates a second call. A second
+//! full run of the shared `run_app()` entry point is a lifecycle
+//! hazard the app layer must guard; this module does not pretend
+//! to solve it.
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Android package name, matching `android/AndroidManifest.xml`.
 pub const PACKAGE_NAME: &str = "org.yzchat";
@@ -399,7 +421,7 @@ pub fn request_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'st
 /// `AndroidApp` is alive; `JavaVM::from_raw` keeps a process-wide
 /// singleton, so repeated calls return the same VM.
 #[cfg(target_os = "android")]
-fn java_vm(app: &slint::android::AndroidApp) -> Option<jni::JavaVM> {
+pub(crate) fn java_vm(app: &slint::android::AndroidApp) -> Option<jni::JavaVM> {
     let ptr = app.vm_as_ptr().cast::<jni::sys::JavaVM>();
     if ptr.is_null() {
         return None;
@@ -565,6 +587,458 @@ fn copy_text_to_clipboard_via_vm(
     }
 }
 
+/// Authority of the app's file provider: `content://` URIs of
+/// this form are served by `org.yzchat.YzchatFileProvider`
+/// (`android/java/org/yzchat/YzchatFileProvider.java`, declared
+/// in `android/AndroidManifest.xml`). The provider only serves
+/// files under the app's internal files directory, so a URI
+/// handed to another app can never escape app-private storage.
+pub const FILE_PROVIDER_AUTHORITY: &str = "org.yzchat.files";
+
+/// Percent-encode one URI path segment (RFC 3986 unreserved
+/// characters pass through; everything else, including spaces,
+/// is `%XX`). The provider decodes segments with
+/// `Uri.getPathSegments()`, so a file named e.g. `my photo.jpg`
+/// round-trips.
+fn percent_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// MIME type for a file path, from its extension. Unknown
+/// extensions (and missing ones) map to `*/*`, so the viewer /
+/// share sheet still opens and lets the user pick. Received
+/// files carry no MIME type in the store (see the transfer
+/// completion in `lib.rs`), so the extension is what the
+/// intents below have to go on.
+#[must_use]
+pub fn mime_type_for_path(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md") => "text/plain",
+        Some("html" | "htm") => "text/html",
+        Some("json") => "application/json",
+        Some("zip") => "application/zip",
+        Some("apk") => "application/vnd.android.package-archive",
+        _ => "*/*",
+    }
+}
+
+/// `content://` URI for a file inside the app's data directory,
+/// through the app's file provider. Returns `None` when the file
+/// is outside the data directory (the provider only serves files
+/// under it) or a path component is not valid UTF-8 — another
+/// app must never get a URI for a file outside app storage.
+#[must_use]
+pub fn content_uri_for_file(data_dir: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(data_dir).ok()?;
+    let mut uri = format!("content://{FILE_PROVIDER_AUTHORITY}");
+    for component in relative.components() {
+        // Only plain path segments: `..` (or `.`, or an
+        // absolute re-root) never becomes a URI the provider
+        // would serve — the provider canonicalises and rejects
+        // escapes too, but the URI must not be built at all.
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        let part = part.to_str()?;
+        uri.push('/');
+        uri.push_str(&percent_encode_segment(part));
+    }
+    Some(uri)
+}
+
+/// `Intent.FLAG_GRANT_READ_URI_PERMISSION` (1): the receiving
+/// app may read the file behind the provider URI for this
+/// intent only.
+#[cfg(target_os = "android")]
+const INTENT_FLAG_GRANT_READ_URI_PERMISSION: i32 = 1;
+/// `Intent.FLAG_ACTIVITY_NEW_TASK` (0x10000000): the intent is
+/// fired from the Slint UI thread, not the Java UI thread, so
+/// the activity is started in a new task.
+#[cfg(target_os = "android")]
+const INTENT_FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+
+/// Open a received file with the system viewer
+/// (`Intent.ACTION_VIEW` on the file provider's `content://`
+/// URI). Returns `false` when the activity is not published yet
+/// or the JNI call fails; a missing viewer app is reported as a
+/// plain error string, so the caller can say so honestly
+/// instead of pretending the file opened.
+#[cfg(target_os = "android")]
+pub fn open_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<(), String> {
+    let uri = content_uri_for_file(data_dir, path)
+        .ok_or_else(|| "file is outside the app storage the file provider serves".to_string())?;
+    let Some(app) = android_app() else {
+        return Err("Android app not published yet".to_string());
+    };
+    let Some(vm) = java_vm(&app) else {
+        return Err("no JavaVM available".to_string());
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    open_file_intent_via_vm(&vm, activity_raw, &uri, mime, false)
+}
+
+/// Share a received file through the system share sheet
+/// (`Intent.ACTION_SEND` + `Intent.createChooser`, with the
+/// file provider's `content://` URI as `EXTRA_STREAM`).
+/// Returns `false` when the activity is not published yet or
+/// the JNI call fails.
+#[cfg(target_os = "android")]
+pub fn share_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<(), String> {
+    let uri = content_uri_for_file(data_dir, path)
+        .ok_or_else(|| "file is outside the app storage the file provider serves".to_string())?;
+    let Some(app) = android_app() else {
+        return Err("Android app not published yet".to_string());
+    };
+    let Some(vm) = java_vm(&app) else {
+        return Err("no JavaVM available".to_string());
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    open_file_intent_via_vm(&vm, activity_raw, &uri, mime, true)
+}
+
+/// Open / share a received file over JNI (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+/// `share` selects `ACTION_SEND` + chooser; otherwise
+/// `ACTION_VIEW`. The action strings are the documented
+/// `Intent` constant values, used as literals so no static
+/// field read is needed.
+#[cfg(target_os = "android")]
+fn open_file_intent_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    uri: &str,
+    mime: &str,
+    share: bool,
+) -> Result<(), String> {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let uri_string = env.new_string(uri)?;
+        let uri_class = env.find_class(jni::jni_str!("android/net/Uri"))?;
+        let content_uri = env
+            .call_static_method(
+                uri_class,
+                jni::jni_str!("parse"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                &[jni::objects::JValue::Object(uri_string.as_ref())],
+            )?
+            .l()?;
+        let action = env.new_string(if share {
+            "android.intent.action.SEND"
+        } else {
+            "android.intent.action.VIEW"
+        })?;
+        let intent_class = env.find_class(jni::jni_str!("android/content/Intent"))?;
+        let mut intent = env.new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::objects::JValue::Object(action.as_ref())],
+        )?;
+        let mime_string = env.new_string(mime)?;
+        if share {
+            intent = env
+                .call_method(
+                    &intent,
+                    jni::jni_str!("setType"),
+                    jni::jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+                    &[jni::objects::JValue::Object(mime_string.as_ref())],
+                )?
+                .l()?;
+            let extra_stream = env.new_string("android.intent.extra.STREAM")?;
+            intent = env
+                .call_method(
+                    &intent,
+                    jni::jni_str!("putExtra"),
+                    jni::jni_sig!(
+                        "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;"
+                    ),
+                    &[
+                        jni::objects::JValue::Object(extra_stream.as_ref()),
+                        jni::objects::JValue::Object(content_uri.as_ref()),
+                    ],
+                )?
+                .l()?;
+        } else {
+            intent = env
+                .call_method(
+                    &intent,
+                    jni::jni_str!("setDataAndType"),
+                    jni::jni_sig!("(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;"),
+                    &[
+                        jni::objects::JValue::Object(content_uri.as_ref()),
+                        jni::objects::JValue::Object(mime_string.as_ref()),
+                    ],
+                )?
+                .l()?;
+        }
+        intent = env
+            .call_method(
+                &intent,
+                jni::jni_str!("addFlags"),
+                jni::jni_sig!("(I)Landroid/content/Intent;"),
+                &[jni::objects::JValue::Int(
+                    INTENT_FLAG_GRANT_READ_URI_PERMISSION | INTENT_FLAG_ACTIVITY_NEW_TASK,
+                )],
+            )?
+            .l()?;
+        let to_start = if share {
+            let title = env.new_string("Share file")?;
+            env.call_static_method(
+                intent_class,
+                jni::jni_str!("createChooser"),
+                jni::jni_sig!(
+                    "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"
+                ),
+                &[
+                    jni::objects::JValue::Object(intent.as_ref()),
+                    jni::objects::JValue::Object(title.as_ref()),
+                ],
+            )?
+            .l()?
+        } else {
+            intent
+        };
+        env.call_method(
+            &activity,
+            jni::jni_str!("startActivity"),
+            jni::jni_sig!("(Landroid/content/Intent;)V"),
+            &[jni::objects::JValue::Object(to_start.as_ref())],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let text = error.to_string();
+            if text.contains("ActivityNotFoundException") {
+                Err("no app installed can open this file".to_string())
+            } else {
+                Err(format!("could not open file: {text}"))
+            }
+        }
+    }
+}
+
+/// Export (save) a received file to shared storage, so the user
+/// can reach it outside the app. On API 29+ the file is written
+/// to `Download/yzchat/` through MediaStore (no storage
+/// permission needed); below API 29 it is copied to the app's
+/// external files directory (`Android/data/org.yzchat/files/
+/// yzchat/`, reachable through a file manager or USB, no
+/// permission needed for the app's own directory). Returns the
+/// location the user can find the file at, as shown in the UI.
+/// Returns an error when the activity is not published yet, the
+/// file cannot be read, or the MediaStore write fails.
+#[cfg(target_os = "android")]
+pub fn export_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<String, String> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "file has no name to export under".to_string())?
+        .to_string();
+    let Some(app) = android_app() else {
+        return Err("Android app not published yet".to_string());
+    };
+    let Some(vm) = java_vm(&app) else {
+        return Err("no JavaVM available".to_string());
+    };
+    let sdk = android_sdk_int(&app);
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    export_file_via_vm(&vm, activity_raw, path, &file_name, mime, sdk)
+}
+
+/// Export a received file over JNI (see
+/// [`copy_text_to_clipboard_via_vm`] for why this is split out).
+/// The MediaStore collection URI is the documented
+/// `content://media/external/downloads` string, used as a
+/// literal so no static field read is needed.
+#[cfg(target_os = "android")]
+fn export_file_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    path: &Path,
+    file_name: &str,
+    mime: &str,
+    sdk: i32,
+) -> Result<String, String> {
+    if sdk < 29 {
+        return export_file_to_external_files_dir(vm, activity_raw, path, file_name);
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("could not read file: {e}"))?;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let resolver = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getContentResolver"),
+                jni::jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )?
+            .l()?;
+        let values = env.new_object(
+            jni::jni_str!("android/content/ContentValues"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?;
+        // `MediaStore.MediaColumns` constant values, used as
+        // literals: DISPLAY_NAME ("_display_name"), MIME_TYPE
+        // ("mime_type"), RELATIVE_PATH ("relative_path").
+        for (column, value) in [
+            ("_display_name", file_name),
+            ("mime_type", mime),
+            ("relative_path", "Download/yzchat"),
+        ] {
+            let column_string = env.new_string(column)?;
+            let value_string = env.new_string(value)?;
+            env.call_method(
+                &values,
+                jni::jni_str!("put"),
+                jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                &[
+                    jni::objects::JValue::Object(column_string.as_ref()),
+                    jni::objects::JValue::Object(value_string.as_ref()),
+                ],
+            )?
+            .v()?;
+        }
+        let collection_string = env.new_string("content://media/external/downloads")?;
+        let uri_class = env.find_class(jni::jni_str!("android/net/Uri"))?;
+        let collection = env
+            .call_static_method(
+                uri_class,
+                jni::jni_str!("parse"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                &[jni::objects::JValue::Object(collection_string.as_ref())],
+            )?
+            .l()?;
+        let item_uri = env
+            .call_method(
+                &resolver,
+                jni::jni_str!("insert"),
+                jni::jni_sig!(
+                    "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;"
+                ),
+                &[
+                    jni::objects::JValue::Object(collection.as_ref()),
+                    jni::objects::JValue::Object(values.as_ref()),
+                ],
+            )?
+            .l()?;
+        let stream = env
+            .call_method(
+                &resolver,
+                jni::jni_str!("openOutputStream"),
+                jni::jni_sig!("(Landroid/net/Uri;)Ljava/io/OutputStream;"),
+                &[jni::objects::JValue::Object(item_uri.as_ref())],
+            )?
+            .l()?;
+        // Write in 64 KiB chunks: the file can be up to 100 MiB
+        // and must not become one JNI byte array.
+        for chunk in bytes.chunks(64 * 1024) {
+            let array = env.byte_array_from_slice(chunk)?;
+            env.call_method(
+                &stream,
+                jni::jni_str!("write"),
+                jni::jni_sig!("([B)V"),
+                &[jni::objects::JValue::Object(array.as_ref())],
+            )?
+            .v()?;
+        }
+        env.call_method(&stream, jni::jni_str!("close"), jni::jni_sig!("()V"), &[])?
+            .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => Ok(format!("Downloads/yzchat/{file_name}")),
+        Err(error) => Err(format!("could not save file to Downloads: {error}")),
+    }
+}
+
+/// Export a received file on API 26-28 by copying it to the
+/// app's external files directory (`getExternalFilesDir`), the
+/// one shared-storage location the app can write without a
+/// storage permission. The copy itself is plain Rust file I/O;
+/// only the directory lookup goes over JNI.
+#[cfg(target_os = "android")]
+fn export_file_to_external_files_dir(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    path: &Path,
+    file_name: &str,
+) -> Result<String, String> {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<String> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let dir_name = env.new_string("yzchat")?;
+        let dir = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getExternalFilesDir"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/io/File;"),
+                &[jni::objects::JValue::Object(dir_name.as_ref())],
+            )?
+            .l()?;
+        let absolute = env
+            .call_method(
+                &dir,
+                jni::jni_str!("getAbsolutePath"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let string = env.cast_local::<jni::objects::JString>(absolute)?;
+        let path_string: String = string.try_to_string(env)?;
+        Ok(path_string)
+    });
+    let dir = match outcome {
+        Ok(dir) => dir,
+        Err(error) => return Err(format!("could not find the export directory: {error}")),
+    };
+    let target = Path::new(&dir).join(file_name);
+    std::fs::copy(path, &target).map_err(|e| format!("could not save file: {e}"))?;
+    Ok(target.display().to_string())
+}
+
 /// The `WifiManager.MulticastLock` held while mDNS discovery runs,
 /// as a global reference so it survives the JNI frame that created
 /// it. `None` means no lock is held. mDNS multicast packets are
@@ -600,6 +1074,7 @@ pub fn multicast_lock_held() -> bool {
 pub fn acquire_multicast_lock() -> bool {
     if let Ok(guard) = MULTICAST_LOCK.lock() {
         if guard.is_some() {
+            MULTICAST_LOCK_WANTED.store(true, Ordering::SeqCst);
             return true;
         }
     }
@@ -615,7 +1090,13 @@ pub fn acquire_multicast_lock() -> bool {
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    acquire_multicast_lock_via_vm(&vm, activity_raw)
+    let acquired = acquire_multicast_lock_via_vm(&vm, activity_raw);
+    if acquired {
+        // mDNS wants the lock from now on: the lifecycle hook
+        // re-acquires it on resume after a pause released it.
+        MULTICAST_LOCK_WANTED.store(true, Ordering::SeqCst);
+    }
+    acquired
 }
 
 /// Acquire the multicast lock over JNI (see
@@ -679,6 +1160,12 @@ fn acquire_multicast_lock_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobje
 /// deletes it; if the activity is gone by now the `release()` call
 /// is skipped and the lock stays held until the process exits,
 /// which is the best that can be done without an activity.
+///
+/// Called from the lifecycle hook ([`on_android_lifecycle_event`])
+/// on pause / stop / destroy, and never from anywhere else: the
+/// lock is held for exactly the foreground lifetime of the app,
+/// so a backgrounded or dead app does not keep the Wi-Fi radio
+/// in multicast mode and drain the battery.
 #[cfg(target_os = "android")]
 pub fn release_multicast_lock() {
     let taken = MULTICAST_LOCK
@@ -706,6 +1193,107 @@ pub fn release_multicast_lock() {
     });
     if let Err(error) = outcome {
         eprintln!("yzchat: releasing multicast lock failed: {error}");
+    }
+}
+
+/// Whether mDNS still wants the Wi-Fi multicast lock: set when
+/// the lock is acquired for mDNS, cleared only when the activity
+/// is destroyed (the next activity creation re-acquires from
+/// scratch). Pause / stop release the lock but leave this set, so
+/// resume re-acquires it; without the flag, resume would have no
+/// way to know mDNS was running — the lock state lives in
+/// [`MULTICAST_LOCK`], the "mDNS is running" state lives in the
+/// app state, and this module must not reach into it.
+#[cfg(target_os = "android")]
+static MULTICAST_LOCK_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Re-acquire the Wi-Fi multicast lock when mDNS wanted it and
+/// it is not currently held (the resume half of the lifecycle
+/// hook). A no-op when mDNS never wanted the lock, or when the
+/// lock survived the pause (it is not reference-counted, so a
+/// second acquire would be a no-op anyway — the check keeps the
+/// log honest).
+#[cfg(target_os = "android")]
+fn reacquire_multicast_lock_if_wanted() {
+    if !MULTICAST_LOCK_WANTED.load(Ordering::SeqCst) || multicast_lock_held() {
+        return;
+    }
+    if acquire_multicast_lock() {
+        eprintln!("yzchat: Wi-Fi multicast lock re-acquired on resume");
+    }
+}
+
+/// An Android activity lifecycle transition, reduced to what the
+/// Wi-Fi multicast lock cares about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    /// Activity paused (no longer in the foreground).
+    Pause,
+    /// Activity stopped (no longer visible).
+    Stop,
+    /// Activity being destroyed.
+    Destroy,
+    /// Activity resumed (back in the foreground).
+    Resume,
+    /// Any other event (input, window, config change, ...).
+    Other,
+}
+
+/// What the app does with the Wi-Fi multicast lock on an Android
+/// lifecycle transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleLockAction {
+    /// Release the lock, but remember mDNS still wants it
+    /// (pause / stop): resume re-acquires.
+    Release,
+    /// Release the lock and forget mDNS wanted it (destroy): the
+    /// next activity creation re-acquires from scratch.
+    ReleaseAndForget,
+    /// Re-acquire the lock if mDNS wanted it (resume).
+    Reacquire,
+    /// Nothing to do for the lock.
+    None,
+}
+
+/// The multicast-lock action for one lifecycle transition.
+/// Pure decision, host-testable: pause / stop release the lock
+/// (a backgrounded app must not hold the Wi-Fi radio in
+/// multicast mode), destroy releases and forgets, resume
+/// re-acquires, everything else is a no-op.
+#[must_use]
+pub fn lifecycle_lock_action(event: LifecycleEvent) -> LifecycleLockAction {
+    match event {
+        LifecycleEvent::Pause | LifecycleEvent::Stop => LifecycleLockAction::Release,
+        LifecycleEvent::Destroy => LifecycleLockAction::ReleaseAndForget,
+        LifecycleEvent::Resume => LifecycleLockAction::Reacquire,
+        LifecycleEvent::Other => LifecycleLockAction::None,
+    }
+}
+
+/// Handle one android-activity event from the Slint backend's
+/// event listener (installed by [`android_main`]): release the
+/// Wi-Fi multicast lock when the app pauses or exits, and
+/// re-acquire it on resume when mDNS wanted it. The listener
+/// runs on the Slint event-loop thread; the JNI calls attach
+/// that thread, like every other helper in this module.
+#[cfg(target_os = "android")]
+pub fn on_android_lifecycle_event(event: &slint::android::android_activity::PollEvent<'_>) {
+    use slint::android::android_activity::{MainEvent, PollEvent};
+    let event = match event {
+        PollEvent::Main(MainEvent::Pause) => LifecycleEvent::Pause,
+        PollEvent::Main(MainEvent::Stop) => LifecycleEvent::Stop,
+        PollEvent::Main(MainEvent::Destroy) => LifecycleEvent::Destroy,
+        PollEvent::Main(MainEvent::Resume { .. }) => LifecycleEvent::Resume,
+        _ => LifecycleEvent::Other,
+    };
+    match lifecycle_lock_action(event) {
+        LifecycleLockAction::Release => release_multicast_lock(),
+        LifecycleLockAction::ReleaseAndForget => {
+            MULTICAST_LOCK_WANTED.store(false, Ordering::SeqCst);
+            release_multicast_lock();
+        }
+        LifecycleLockAction::Reacquire => reacquire_multicast_lock_if_wanted(),
+        LifecycleLockAction::None => {}
     }
 }
 
@@ -1307,8 +1895,15 @@ pub fn android_main(app: slint::android::AndroidApp) {
     }
     // The Slint backend must be installed before any Slint call. A
     // second entry (activity re-created) finds the backend already
-    // installed; that is logged and tolerated, not fatal.
-    if let Err(error) = slint::android::init(app.clone()) {
+    // installed; that is logged and tolerated, not fatal. The
+    // event listener is the app-exit hook for the Wi-Fi multicast
+    // lock: pause / stop / destroy release it (see
+    // `on_android_lifecycle_event`), resume re-acquires it when
+    // mDNS wanted it — without this, a backgrounded or dead app
+    // kept the Wi-Fi radio in multicast mode.
+    if let Err(error) = slint::android::init_with_event_listener(app.clone(), |event| {
+        on_android_lifecycle_event(event);
+    }) {
         eprintln!("yzchat: Slint Android backend already installed ({error}); continuing");
     }
     let missing = request_runtime_permissions(&app);
@@ -1432,5 +2027,95 @@ mod tests {
                 "{permission} must be install-time so it is granted from first launch"
             );
         }
+    }
+
+    #[test]
+    fn lifecycle_lock_action_matrix() {
+        // A backgrounded app must not hold the Wi-Fi radio in
+        // multicast mode; destroy also forgets, so a later
+        // activity creation re-acquires from scratch.
+        assert_eq!(
+            lifecycle_lock_action(LifecycleEvent::Pause),
+            LifecycleLockAction::Release
+        );
+        assert_eq!(
+            lifecycle_lock_action(LifecycleEvent::Stop),
+            LifecycleLockAction::Release
+        );
+        assert_eq!(
+            lifecycle_lock_action(LifecycleEvent::Destroy),
+            LifecycleLockAction::ReleaseAndForget
+        );
+        assert_eq!(
+            lifecycle_lock_action(LifecycleEvent::Resume),
+            LifecycleLockAction::Reacquire
+        );
+        assert_eq!(
+            lifecycle_lock_action(LifecycleEvent::Other),
+            LifecycleLockAction::None
+        );
+    }
+
+    #[test]
+    fn mime_type_for_path_known_extensions() {
+        assert_eq!(mime_type_for_path(Path::new("photo.JPG")), "image/jpeg");
+        assert_eq!(mime_type_for_path(Path::new("clip.mp4")), "video/mp4");
+        assert_eq!(mime_type_for_path(Path::new("doc.pdf")), "application/pdf");
+        assert_eq!(mime_type_for_path(Path::new("note.opus")), "audio/ogg");
+        assert_eq!(
+            mime_type_for_path(Path::new("a/b/c.zip")),
+            "application/zip"
+        );
+    }
+
+    #[test]
+    fn mime_type_for_path_unknown_is_wildcard() {
+        assert_eq!(mime_type_for_path(Path::new("file.unknownext")), "*/*");
+        assert_eq!(mime_type_for_path(Path::new("noextension")), "*/*");
+    }
+
+    #[test]
+    fn content_uri_for_file_is_inside_the_data_dir() {
+        let data_dir = Path::new("/data/user/0/org.yzchat/files");
+        assert_eq!(
+            content_uri_for_file(
+                data_dir,
+                Path::new("/data/user/0/org.yzchat/files/downloads/my photo.jpg")
+            ),
+            Some("content://org.yzchat.files/downloads/my%20photo.jpg".to_string())
+        );
+        // Outside the data directory: no URI, so another app can
+        // never be handed a file outside app storage.
+        assert_eq!(
+            content_uri_for_file(data_dir, Path::new("/sdcard/Download/evil.apk")),
+            None
+        );
+        assert_eq!(
+            content_uri_for_file(
+                data_dir,
+                Path::new("/data/user/0/org.yzchat/files/../shared/x")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn manifest_sets_adjust_resize() {
+        // The chat composer must not sit under the keyboard: the
+        // activity resizes when the soft keyboard shows, so the
+        // Slint content rect shrinks instead of being covered.
+        let manifest = std::fs::read_to_string(format!(
+            "{}/android/AndroidManifest.xml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("AndroidManifest.xml must exist next to the crate");
+        assert!(
+            manifest.contains("android:windowSoftInputMode=\"adjustResize\""),
+            "AndroidManifest.xml must set android:windowSoftInputMode=\"adjustResize\" on the activity"
+        );
+        assert!(
+            manifest.contains("org.yzchat.YzchatFileProvider"),
+            "AndroidManifest.xml must declare the file provider received files are shared through"
+        );
     }
 }

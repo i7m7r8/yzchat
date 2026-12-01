@@ -90,11 +90,15 @@ The APK lands under `target/<triple>/debug/apk/` (cargo-apk2 prints
 the exact path); install it with `adb install <apk>` and watch logs
 with `adb logcat | grep yzchat`.
 
-armv7 (`armv7-linux-androideabi`) is a one-line extension — add the
-rustup target and `"armv7-linux-androideabi"` to `build_targets` in
-`[package.metadata.android]` — but it is not built in CI and has not
-been proven to compile (the media/WebRTC C dependencies are the risk),
-so it stays out until someone verifies it.
+armv7 (`armv7-linux-androideabi`, ABI `armeabi-v7a`) is built in CI
+alongside aarch64: `build_targets` in `[package.metadata.android]`
+lists both, the `android-apk-armv7` job builds and signs a second
+release APK (artifact `yzchat-android-apk-armv7`, same keystore),
+and `android-check` cross-checks the non-UI crates for both
+targets. The armv7 APK itself is only proven by CI — it has not
+run on a 32-bit device. Locally: `rustup target add
+armv7-linux-androideabi`, then `cargo ndk --platform 26 -t
+armv7-linux-androideabi build --lib` (needs the NDK; see above).
 
 ## What the APK contains
 
@@ -243,11 +247,35 @@ runtime grants first (`call_permissions_granted`).
   `libyzchat.so` itself as CityHash64; CI proves it with `llvm-nm -D`
   on the built library and on the APK's copy. It is only proven on a
   device by a run of the next green APK.
-- **Store key on Android.** keyring 4.2 declares an Android Keystore
-  backend, but it has never been exercised by this app on a device.
-  The guaranteed path is the encrypted-file fallback the app already
-  implements: a fresh random key in `store-key.bin` (0600) in the
-  app-private internal data directory. See `src/android.rs`.
+- **Store key on Android.** The Android Keystore is now the
+  primary store-key backend: the app uses `keyring-core` +
+  `android-native-keyring-store` directly (keyring 4.2's v1 API has
+  no Android branch, so `keyring::Entry::new` can never succeed
+  there) under service `yzchat` / account `store-key`. The
+  encrypted-file fallback is kept and still works: a fresh random
+  key in `store-key.bin` (0600) in the app-private internal data
+  directory, and a key first loaded from the file is migrated into
+  the Keystore best-effort. The Keystore path itself is exercised
+  only by host tests against the `keyring-core` sample store — it
+  has never run against a real device Keystore. See `src/lib.rs`
+  (`keychain_entry`, `obtain_store_key_with`) and `src/android.rs`.
+- **Received files: open / share / export.** Received files live
+  in app-private storage (`data_dir/downloads/`), and the message
+  row now has Open / Share / Save buttons on Android (desktop
+  keeps its single Open button). Open and Share go through
+  `YzchatFileProvider.java` — a read-only `ContentProvider`
+  (no androidx) serving `content://org.yzchat.files/...` URIs
+  under the app files dir only, canonical-path checked — with
+  `ACTION_VIEW` / `ACTION_SEND` intents and
+  `FLAG_GRANT_READ_URI_PERMISSION`. Save exports to shared
+  storage: MediaStore Downloads (`Download/yzchat/`) on Android
+  10+, the app's external files dir below that. The MIME type
+  comes from the stored record when there is one, otherwise from
+  the file extension. None of this has run on a device: the Rust
+  side is host-tested (`mime_type_for_path`,
+  `content_uri_for_file`, lifecycle matrix), the Java compiles
+  only in CI, and the intents are only proven by a real APK
+  build / device run.
 - **Stickers/GIFs in the UI.** The files are in the APK's `assets/`,
   and the app reads them on Android through the NDK `AssetManager`
   (`android::read_asset` / `list_asset_dir`, via `asset_bytes` /
@@ -299,5 +327,7 @@ runtime grants first (`call_permissions_granted`).
   `android:debuggable="true"` for the CI debug APK. A release APK
   must use a copy with that attribute removed or set to false, plus a
   release keystore — release signing is not configured.
-- **Single ABI in CI.** The CI job builds aarch64 only; armv7 and
-  x86_64 (emulator) targets are not built.
+- **Single ABI in CI.** Both ABIs are built in CI: the
+  `android-apk` job (aarch64, artifact `yzchat-android-apk`) and
+  the `android-apk-armv7` job (armv7, artifact
+  `yzchat-android-apk-armv7`). x86_64 (emulator) is still not built.

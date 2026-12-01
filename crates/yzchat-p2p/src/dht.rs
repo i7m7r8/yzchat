@@ -110,10 +110,13 @@
 //! [`AddrFilter::unfiltered`]: our direct IP addresses go into a
 //! public, signed record on a public DHT, visible to anyone who
 //! knows (or guesses) our endpoint id. That is the price of being
-//! findable without a server, and it is opt-in: DHT discovery only
-//! runs in [`NodeMode::WithDht`]; the default `Local` mode
-//! publishes nothing anywhere, and contacts none of the bootstrap
-//! nodes.
+//! findable without a server, and it is on by default: DHT
+//! discovery runs in [`NodeMode::WithDht`], which the app binds
+//! unless the user turns DHT off in Settings — the trade-off is
+//! stated on the Settings page and in the first-run notice shown
+//! to users whose settings predate the default. Turning DHT off
+//! returns the node to `Local` mode, which publishes nothing
+//! anywhere and contacts none of the bootstrap nodes.
 //!
 //! # Graceful degradation
 //!
@@ -127,7 +130,7 @@
 //! [pkarr]: https://pkarr.org
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use iroh::{
@@ -151,9 +154,10 @@ use tracing::{debug, warn};
 /// - `relay.pkarr.org:6881` — pkarr project's public DHT node.
 ///
 /// They are only contacted to join the DHT (a `find_node` exchange
-/// over UDP), and only when DHT discovery is explicitly enabled
-/// (`NodeMode::WithDht`). The default `Local` mode contacts none of
-/// them. Once the routing table is populated, lookups and publishes
+/// over UDP), and only when DHT discovery is on — which is the
+/// default (`NodeMode::WithDht`). Turning DHT off in Settings
+/// returns the node to `Local` mode, which contacts none of them.
+/// Once the routing table is populated, lookups and publishes
 /// talk to DHT peers directly, not to these hosts.
 pub const DHT_BOOTSTRAP_NODES: [&str; 4] = [
     "router.bittorrent.com:6881",
@@ -278,6 +282,134 @@ impl std::fmt::Display for DhtStatus {
     }
 }
 
+/// Live diagnostics for DHT discovery: what the DHT path has
+/// actually done since this handle was built — lookups, publishes,
+/// DHT nodes reached, last publish time, and the last error. All
+/// counters start at zero; nothing is faked before the first
+/// lookup or publish. The Settings page shows this (see
+/// [`DhtDiagnostics::summary`]) so a user can tell whether
+/// worldwide discovery is really working, not just switched on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DhtDiagnostics {
+    /// DHT lookups attempted (one per `lookup` call, not per
+    /// internal retry).
+    pub lookups_attempted: u64,
+    /// Lookups that found a verified record.
+    pub lookups_found: u64,
+    /// Lookups the DHT answered with no record for the id.
+    pub lookups_not_found: u64,
+    /// Lookups that could not reach the DHT at all.
+    pub lookups_unavailable: u64,
+    /// Publishes attempted (one per republish cycle).
+    pub publishes_attempted: u64,
+    /// Publishes the DHT accepted (stored on at least one node).
+    pub publishes_succeeded: u64,
+    /// Publishes that failed outright.
+    pub publishes_failed: u64,
+    /// How many DHT nodes stored our record at the last
+    /// successful publish (`None` before the first success).
+    pub last_publish_nodes: Option<u32>,
+    /// Unix millis of the last successful publish (`None` before
+    /// the first success).
+    pub last_publish_millis: Option<u64>,
+    /// Why the last publish failed, when it did (`None` after a
+    /// later publish succeeded).
+    pub last_publish_error: Option<String>,
+    /// Why the last lookup failed, when it did (`None` after a
+    /// later lookup was answered).
+    pub last_lookup_error: Option<String>,
+}
+
+impl DhtDiagnostics {
+    /// Whether anything has happened yet at all.
+    #[must_use]
+    pub fn has_activity(&self) -> bool {
+        self.lookups_attempted > 0 || self.publishes_attempted > 0
+    }
+
+    /// One-line, user-facing summary for the Settings page, e.g.
+    /// `"Published to 8 DHT nodes 12m ago · 3 lookups: 1 found, 1 no record, 1 failed"`.
+    /// Before any activity: `"No DHT lookups or publishes yet."`
+    /// A trailing `" · last error: …"` names the most recent
+    /// failure, so a broken DHT path says why instead of going
+    /// quiet.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        if !self.has_activity() {
+            return "No DHT lookups or publishes yet.".to_string();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.publishes_succeeded > 0 {
+            let nodes = self
+                .last_publish_nodes
+                .map_or("?".to_string(), |n| n.to_string());
+            let when = self
+                .last_publish_millis
+                .map_or("unknown time".to_string(), format_ago_millis);
+            parts.push(format!("published to {nodes} DHT nodes {when}"));
+        } else if self.publishes_attempted > 0 {
+            parts.push(format!(
+                "publish attempted {} time{} (none stored yet)",
+                self.publishes_attempted,
+                if self.publishes_attempted == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+        }
+        if self.lookups_attempted > 0 {
+            parts.push(format!(
+                "{} lookup{}: {} found, {} no record, {} failed",
+                self.lookups_attempted,
+                if self.lookups_attempted == 1 { "" } else { "s" },
+                self.lookups_found,
+                self.lookups_not_found,
+                self.lookups_unavailable
+            ));
+        }
+        let mut summary = parts.join(" · ");
+        let error = self
+            .last_publish_error
+            .as_ref()
+            .or(self.last_lookup_error.as_ref());
+        if let Some(error) = error {
+            use std::fmt::Write as _;
+            let _ = write!(summary, " · last error: {error}");
+        }
+        summary
+    }
+}
+
+/// Unix millis now. The `as_millis` value cannot overflow a
+/// `u64` for millennia, but the conversion is still done via
+/// `try_from` (saturating at `u64::MAX`) so the truncation lint
+/// stays quiet.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Relative time for a Unix-millis timestamp, for diagnostics
+/// ("just now", "12s ago", "3m ago", "2h ago", "5d ago"). A
+/// future timestamp (clock skew) reads as "just now", never a
+/// negative duration.
+fn format_ago_millis(millis: u64) -> String {
+    let secs = now_millis().saturating_sub(millis) / 1000;
+    if secs < 5 {
+        "just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
 /// Serverless worldwide discovery over the mainline DHT.
 ///
 /// One `DhtDiscovery` owns one `pkarr` client (whose DHT backend
@@ -303,6 +435,7 @@ struct Inner {
     client: pkarr::Client,
     secret_key: Option<SecretKey>,
     status: Mutex<DhtStatus>,
+    diagnostics: Mutex<DhtDiagnostics>,
     bootstrap: Vec<String>,
     publish_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -328,6 +461,7 @@ impl DhtDiscovery {
                 client,
                 secret_key,
                 status: Mutex::new(DhtStatus::NotStarted),
+                diagnostics: Mutex::new(DhtDiagnostics::default()),
                 bootstrap,
                 publish_task: Mutex::new(None),
             }),
@@ -428,9 +562,65 @@ impl DhtDiscovery {
             .map_or(DhtStatus::NotStarted, |status| status.clone())
     }
 
+    /// Current diagnostics (see [`DhtDiagnostics`]): lookups and
+    /// publishes so far, nodes reached, last publish time, and
+    /// the last error. All zeroes before the first lookup or
+    /// publish.
+    #[must_use]
+    pub fn diagnostics(&self) -> DhtDiagnostics {
+        self.inner
+            .diagnostics
+            .lock()
+            .map_or(DhtDiagnostics::default(), |diagnostics| diagnostics.clone())
+    }
+
     fn set_status(&self, status: DhtStatus) {
         if let Ok(mut current) = self.inner.status.lock() {
             *current = status;
+        }
+    }
+
+    /// Record one finished lookup in the diagnostics: the
+    /// outcome class, and the last error (set on `Unavailable`,
+    /// cleared when the DHT answers again).
+    fn record_lookup(&self, outcome: &DhtLookup) {
+        if let Ok(mut diagnostics) = self.inner.diagnostics.lock() {
+            diagnostics.lookups_attempted += 1;
+            match outcome {
+                DhtLookup::Found(_) => {
+                    diagnostics.lookups_found += 1;
+                    diagnostics.last_lookup_error = None;
+                }
+                DhtLookup::NotFound => {
+                    diagnostics.lookups_not_found += 1;
+                    diagnostics.last_lookup_error = None;
+                }
+                DhtLookup::Unavailable(reason) => {
+                    diagnostics.lookups_unavailable += 1;
+                    diagnostics.last_lookup_error = Some(reason.clone());
+                }
+            }
+        }
+    }
+
+    /// Record one finished publish attempt in the diagnostics:
+    /// the node count and time on success (clearing the last
+    /// publish error), the reason on failure.
+    fn record_publish(&self, result: &std::result::Result<u32, String>) {
+        if let Ok(mut diagnostics) = self.inner.diagnostics.lock() {
+            diagnostics.publishes_attempted += 1;
+            match result {
+                Ok(stored) => {
+                    diagnostics.publishes_succeeded += 1;
+                    diagnostics.last_publish_nodes = Some(*stored);
+                    diagnostics.last_publish_millis = Some(now_millis());
+                    diagnostics.last_publish_error = None;
+                }
+                Err(reason) => {
+                    diagnostics.publishes_failed += 1;
+                    diagnostics.last_publish_error = Some(reason.clone());
+                }
+            }
         }
     }
 
@@ -451,20 +641,19 @@ impl DhtDiscovery {
             .await
     }
 
-    /// Find a peer by endpoint id, giving up after `timeout`.
-    /// A timeout returns [`DhtLookup::Unavailable`], never a fake
-    /// address and never a hang: callers with a UI deadline pass a
-    /// short timeout here. Transient failures (the DHT node is
-    /// still bootstrapping, a query got no responses yet) are
-    /// retried until the deadline — only a lookup the DHT actually
-    /// answered (`Found` / `NotFound`) or a permanently unusable
-    /// record returns early.
-    pub async fn lookup_with_timeout(&self, peer: EndpointId, timeout: Duration) -> DhtLookup {
+    /// One resolve attempt loop, shared by [`Self::lookup_with_timeout`]
+    /// and [`Self::lookup_info_with_timeout`]: transient failures
+    /// (the DHT node is still bootstrapping, a query got no
+    /// responses yet) are retried until the deadline — only a
+    /// lookup the DHT actually answered (`Found` / `NotFound` /
+    /// `Invalid`) or the deadline returns. The timeout itself is
+    /// `Unreachable`, which both callers map to `Unavailable`.
+    async fn resolve_with_timeout(&self, peer: EndpointId, timeout: Duration) -> ResolveOutcome {
         let deadline = tokio::time::Instant::now() + timeout;
-        let outcome = loop {
+        loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                break DhtLookup::Unavailable(format!(
+                return ResolveOutcome::Unreachable(format!(
                     "DHT lookup timed out after {}s — bootstrap nodes unreachable or no DHT peers yet",
                     timeout.as_secs()
                 ));
@@ -476,13 +665,18 @@ impl DhtDiscovery {
                 Ok(ResolveOutcome::Unreachable(_)) | Err(_) => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                Ok(outcome) => break outcome_to_lookup(outcome),
+                Ok(outcome) => return outcome,
             }
-        };
-        match &outcome {
-            // The DHT answered: either the record exists or it
-            // does not. Both prove the DHT path works, so the
-            // status becomes Ready either way.
+        }
+    }
+
+    /// Record one finished lookup in the status: the DHT answered
+    /// (`Found` / `NotFound`) proves the path works, so the status
+    /// becomes Ready either way; `Unavailable` records the reason.
+    /// Shared by the address and the info lookups so both report
+    /// the same status for the same outcome.
+    fn note_lookup(&self, outcome: &DhtLookup) {
+        match outcome {
             DhtLookup::Found(_) | DhtLookup::NotFound => {
                 self.set_status(DhtStatus::Ready);
             }
@@ -493,7 +687,49 @@ impl DhtDiscovery {
                 });
             }
         }
+    }
+
+    /// Find a peer by endpoint id, giving up after `timeout`.
+    /// A timeout returns [`DhtLookup::Unavailable`], never a fake
+    /// address and never a hang: callers with a UI deadline pass a
+    /// short timeout here. Transient failures (the DHT node is
+    /// still bootstrapping, a query got no responses yet) are
+    /// retried until the deadline — only a lookup the DHT actually
+    /// answered (`Found` / `NotFound`) or a permanently unusable
+    /// record returns early.
+    pub async fn lookup_with_timeout(&self, peer: EndpointId, timeout: Duration) -> DhtLookup {
+        let outcome = outcome_to_lookup(self.resolve_with_timeout(peer, timeout).await);
+        // One finished lookup, whatever the outcome — the
+        // diagnostics count attempts, not internal retries.
+        self.record_lookup(&outcome);
+        self.note_lookup(&outcome);
         outcome
+    }
+
+    /// Resolve a peer's full endpoint info (address *and* user
+    /// data) from the DHT, giving up after `timeout`. This is the
+    /// lookup the push layer uses: [`DhtLookup::Found`] carries
+    /// only the address — the user data (which is where a peer
+    /// publishes their push endpoint, see `yzchat-push`) is
+    /// dropped by `to_endpoint_addr()`, so a caller that needs it
+    /// must read the [`EndpointInfo`] itself. Returns `None` when
+    /// the DHT has no record for the id, cannot be reached, or the
+    /// record is unusable — never a fabricated info.
+    pub async fn lookup_info_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+    ) -> Option<EndpointInfo> {
+        let outcome = self.resolve_with_timeout(peer, timeout).await;
+        let lookup = outcome_to_lookup(outcome.clone());
+        self.record_lookup(&lookup);
+        self.note_lookup(&lookup);
+        match outcome {
+            ResolveOutcome::Found(info) => Some(info),
+            ResolveOutcome::NotFound
+            | ResolveOutcome::Unreachable(_)
+            | ResolveOutcome::Invalid(_) => None,
+        }
     }
 
     /// Resolve a peer's endpoint info from the DHT.
@@ -547,6 +783,7 @@ impl DhtDiscovery {
 /// What one DHT resolve attempt found. `Found` and `NotFound`
 /// mean the DHT answered; `Unreachable` is transient (retry);
 /// `Invalid` is permanent for this key (do not retry).
+#[derive(Clone, Debug)]
 enum ResolveOutcome {
     Found(EndpointInfo),
     NotFound,
@@ -623,14 +860,17 @@ impl AddressLookup for DhtDiscovery {
             // latest endpoint state proceed.
             tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
             loop {
-                match this.inner.client.publish(&packet).await {
+                let result = match this.inner.client.publish(&packet).await {
                     Ok(stored) => {
                         debug!("published DHT record, stored on {stored:?} DHT nodes");
+                        Ok(stored)
                     }
                     Err(e) => {
                         warn!("DHT publish failed: {e}");
+                        Err(e.to_string())
                     }
-                }
+                };
+                this.record_publish(&result);
                 tokio::time::sleep(REPUBLISH_DELAY).await;
             }
         });
@@ -694,6 +934,110 @@ mod tests {
                 "relay.pkarr.org:6881",
             ]
         );
+    }
+
+    #[test]
+    fn push_endpoint_user_data_survives_the_signed_record() {
+        // The push publication carrier, end to end at the packet
+        // level (no network): our push endpoint goes into the
+        // signed pkarr packet as user data, and a resolver reading
+        // the packet back gets the same endpoint. This is what
+        // `Node::publish_push_endpoint` / `lookup_info_with_timeout`
+        // rely on. `to_endpoint_addr()` drops user data by design,
+        // so the test reads it off `EndpointInfo` directly — the
+        // way the push layer does.
+        use std::str::FromStr as _;
+
+        use iroh::endpoint_info::UserData;
+        use yzchat_push::PushEndpoint;
+
+        let secret = SecretKey::generate();
+        let addr =
+            EndpointAddr::new(secret.public()).with_ip_addr("192.0.2.10:12345".parse().unwrap());
+        let push = PushEndpoint::UnifiedPush {
+            url: "https://ntfy.example.com/yzchat-abc123".to_string(),
+        };
+        let user_data = UserData::from_str(&push.to_user_data_string().unwrap()).unwrap();
+        let mut data = endpoint_data_for(&addr);
+        data.set_user_data(Some(user_data));
+        // The publish path applies the unfiltered address filter;
+        // user data must survive it.
+        let data = data.apply_filter(&AddrFilter::unfiltered()).into_owned();
+        let info = EndpointInfo::from_parts(secret.public(), data);
+        let packet = info
+            .to_pkarr_signed_packet(&secret, DHT_RECORD_TTL_SECS)
+            .unwrap();
+        let parsed = EndpointInfo::from_pkarr_signed_packet(&packet).unwrap();
+        assert_eq!(parsed.endpoint_id, secret.public());
+        let read_back = parsed.user_data().unwrap().to_string();
+        assert_eq!(
+            PushEndpoint::from_user_data_str(&read_back).as_ref(),
+            Some(&push)
+        );
+        // And the address-only conversion really does drop it
+        // (documenting why the info lookup exists).
+        assert_eq!(parsed.to_endpoint_addr().ip_addrs().count(), 1);
+    }
+
+    #[test]
+    fn dht_diagnostics_summary_is_honest() {
+        // Before any activity the summary says so, instead of
+        // inventing nodes or times.
+        let empty = DhtDiagnostics::default();
+        assert!(!empty.has_activity());
+        assert_eq!(
+            empty.summary(),
+            "No DHT lookups or publishes yet.",
+            "an idle handle must not claim a publish"
+        );
+        // A handle that published once names the node count and
+        // the recency, and counts its lookups by outcome.
+        let mut diagnostics = DhtDiagnostics {
+            lookups_attempted: 3,
+            lookups_found: 1,
+            lookups_not_found: 1,
+            lookups_unavailable: 1,
+            publishes_attempted: 1,
+            publishes_succeeded: 1,
+            publishes_failed: 0,
+            last_publish_nodes: Some(8),
+            last_publish_millis: Some(now_millis()),
+            last_publish_error: None,
+            last_lookup_error: Some("DHT lookup timed out after 20s".to_string()),
+        };
+        let summary = diagnostics.summary();
+        assert!(
+            summary.contains("published to 8 DHT nodes just now"),
+            "expected publish line in {summary:?}"
+        );
+        assert!(
+            summary.contains("3 lookups: 1 found, 1 no record, 1 failed"),
+            "expected lookup counts in {summary:?}"
+        );
+        assert!(
+            summary.contains("last error: DHT lookup timed out after 20s"),
+            "expected last error in {summary:?}"
+        );
+        // A failed publish with no success says the attempt
+        // happened and names the error — never a fake node count.
+        diagnostics = DhtDiagnostics {
+            publishes_attempted: 2,
+            publishes_failed: 2,
+            last_publish_error: Some("no DHT peers yet".to_string()),
+            ..DhtDiagnostics::default()
+        };
+        let summary = diagnostics.summary();
+        assert!(
+            summary.contains("publish attempted 2 times (none stored yet)"),
+            "expected failed-publish line in {summary:?}"
+        );
+        assert!(
+            summary.contains("last error: no DHT peers yet"),
+            "expected publish error in {summary:?}"
+        );
+        // Relative times: future timestamps (clock skew) read as
+        // "just now", never negative.
+        assert_eq!(format_ago_millis(u64::MAX), "just now");
     }
 
     #[test]
@@ -899,6 +1243,32 @@ mod tests {
             found.ip_addrs().collect::<Vec<_>>()
         );
         assert_eq!(resolver.status(), DhtStatus::Ready);
+        // The round-trip left honest diagnostics: the resolver
+        // counted its lookups (at least the one that found the
+        // record) and the publisher stored its record on DHT
+        // nodes (the debounce is 50 ms, the test runs seconds).
+        let diagnostics = resolver.diagnostics();
+        assert!(
+            diagnostics.lookups_found >= 1,
+            "expected at least one found lookup in {diagnostics:?}"
+        );
+        assert!(
+            diagnostics.lookups_attempted >= diagnostics.lookups_found,
+            "attempts must cover found lookups in {diagnostics:?}"
+        );
+        let publisher_diagnostics = publisher.diagnostics();
+        assert!(
+            publisher_diagnostics.publishes_succeeded >= 1,
+            "expected at least one stored publish in {publisher_diagnostics:?}"
+        );
+        assert!(
+            publisher_diagnostics.last_publish_nodes.unwrap_or(0) >= 1,
+            "a stored publish names its nodes in {publisher_diagnostics:?}"
+        );
+        assert!(
+            publisher_diagnostics.last_publish_millis.is_some(),
+            "a stored publish records its time in {publisher_diagnostics:?}"
+        );
     }
 
     #[tokio::test]

@@ -19,6 +19,68 @@ pub struct ReactionRecord {
     pub created_millis: u64,
 }
 
+/// A reaction we applied locally but have not yet confirmed the
+/// peer received: the retry queue for reaction delivery. One row
+/// per (message, emoji) — toggling the same reaction again
+/// supersedes the pending row (the `added` flag flips) instead of
+/// queueing a second delivery. `attempts` counts failed sends;
+/// `next_retry_millis` is when the retry driver may try again
+/// (0 = due now); `last_error` is the most recent failure, for
+/// honest surfacing. A row whose `attempts` reached the app's
+/// retry budget is failed, never retried again, and surfaced in
+/// the UI as "reaction not delivered" instead of silently
+/// pretending the peer saw it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingReactionRecord {
+    /// Message id (UUID string) the reaction is on.
+    pub message_id: String,
+    /// Conversation id (UUID string) the message belongs to.
+    pub conversation_id: String,
+    /// Peer id the reaction must be delivered to.
+    pub peer_id: String,
+    /// Emoji reaction.
+    pub emoji: String,
+    /// `true` = add the reaction, `false` = remove it.
+    pub added: bool,
+    /// Failed send attempts so far.
+    pub attempts: u32,
+    /// Unix millis of the next retry (0 = due immediately).
+    pub next_retry_millis: u64,
+    /// Unix millis when the row was created.
+    pub created_millis: u64,
+    /// Most recent send failure, if any.
+    pub last_error: Option<String>,
+}
+
+/// One member's undelivered copy of a group text message: the
+/// fan-out queue that makes group messaging solid for members who
+/// had no dialable address, or whose dial failed, when the message
+/// was sent. The plaintext is stored (encrypted, like every other
+/// value in the store) and re-encrypted under the group's current
+/// key at retry time, so a key rotation between send and retry
+/// cannot deliver a message the member cannot decrypt. A row is
+/// dropped when the group no longer exists, the member left, or
+/// the retry budget is spent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingGroupDeliveryRecord {
+    /// Group id (UUID string).
+    pub group_id: String,
+    /// Message id (UUID string) of the sender's stored copy.
+    pub message_id: String,
+    /// Member peer id the copy must be delivered to.
+    pub member_id: String,
+    /// Plaintext of the group text message.
+    pub text: String,
+    /// Failed send attempts so far.
+    pub attempts: u32,
+    /// Unix millis of the next retry (0 = due immediately).
+    pub next_retry_millis: u64,
+    /// Unix millis when the row was created.
+    pub created_millis: u64,
+    /// Most recent send failure, if any.
+    pub last_error: Option<String>,
+}
+
 /// A contact (a peer we know).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContactRecord {
@@ -36,6 +98,15 @@ pub struct ContactRecord {
     /// existed still deserialize (as unblocked).
     #[serde(default)]
     pub blocked: bool,
+    /// The peer's push endpoint, compact encoding
+    /// (`yzpush1;up=…` / `yzpush1;fcm=…`, see `yzchat-push`),
+    /// learned from their invite or DHT record. `None` means the
+    /// peer published no push endpoint, so they can only be
+    /// reached over P2P directly. `#[serde(default)]` so contacts
+    /// stored before push existed still deserialize (as no
+    /// endpoint).
+    #[serde(default)]
+    pub push_endpoint: Option<String>,
     /// Unix millis of first contact.
     pub created_millis: u64,
 }

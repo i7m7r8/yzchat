@@ -104,7 +104,13 @@
             android:label="yzchat"
             android:exported="true"
             android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode">
+            <!-- `adjustResize`: the window resizes when the soft
+                 keyboard shows, so the Slint content rect shrinks
+                 and the chat composer is never covered by the
+                 keyboard (without it the composer sits under the
+                 keyboard on phones). -->
             <!-- NativeActivity loads lib<value>.so; this must stay in
                  sync with the cdylib library name in Cargo.toml. -->
             <meta-data
@@ -115,6 +121,21 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- File provider for received files (see
+             YzchatFileProvider.java): serves files under the app's
+             internal files directory to the system viewer / share
+             sheet through content://org.yzchat.files/... URIs.
+             Not exported: only an app handed a URI with
+             FLAG_GRANT_READ_URI_PERMISSION can read that one file.
+             Read-only by construction (insert/delete/update throw).
+             `android:authorities` must stay in sync with
+             FILE_PROVIDER_AUTHORITY in src/android.rs. -->
+        <provider
+            android:name="org.yzchat.YzchatFileProvider"
+            android:authorities="org.yzchat.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- Foreground service for active calls, started from Rust
              via startForegroundService (crates/yzchat-app/src/android.rs).
@@ -136,6 +157,31 @@
             android:name="org.yzchat.ScreenCaptureActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- UnifiedPush receiver + foreground raiser (see
+             PushReceiver.java / RaiseToForegroundService.java):
+             the distributor delivers NEW_ENDPOINT /
+             REGISTRATION_FAILED / MESSAGE / UNREGISTERED /
+             TEMP_UNAVAILABLE broadcasts here, and RAISE_TO_FOREGROUND
+             wakes the app to fetch the real message over P2P.
+             Exported because the distributor (another app) must be
+             able to send these broadcasts. No new permissions:
+             POST_NOTIFICATIONS is already declared above. -->
+
+        <receiver android:name="org.yzchat.PushReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" />
+                <action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" />
+                <action android:name="org.unifiedpush.android.connector.MESSAGE" />
+                <action android:name="org.unifiedpush.android.connector.UNREGISTERED" />
+                <action android:name="org.unifiedpush.android.connector.TEMP_UNAVAILABLE" />
+            </intent-filter>
+        </receiver>
+        <service android:name="org.yzchat.RaiseToForegroundService" android:exported="true">
+            <intent-filter>
+                <action android:name="org.unifiedpush.android.connector.RAISE_TO_FOREGROUND" />
+            </intent-filter>
+        </service>
 
     </application>
 

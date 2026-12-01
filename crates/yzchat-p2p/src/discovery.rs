@@ -25,6 +25,7 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+use yzchat_push::PushEndpoint;
 
 /// mDNS service type advertised and browsed for yzchat nodes.
 pub const MDNS_SERVICE_TYPE: &str = "_yzchat._tcp.local.";
@@ -167,6 +168,12 @@ pub struct ParsedInvite {
     /// Identity fingerprint from a v2 invite, or `None` for a v1
     /// invite (endpoint id only).
     pub identity_fingerprint: Option<String>,
+    /// The inviter's push endpoint, when a v2 invite carries one
+    /// (`;push=<base64url>` after the fingerprint). `None` for v1
+    /// invites and for v2 invites without a push segment: the peer
+    /// simply has no push endpoint to wake, and must be reached
+    /// over P2P directly.
+    pub push_endpoint: Option<PushEndpoint>,
 }
 
 impl ParsedInvite {
@@ -281,7 +288,34 @@ impl KnownPeerCache {
             Some((main, fingerprint)) => (main, Some(fingerprint)),
             None => (body, None),
         };
-        let identity_fingerprint = match (is_v2, fingerprint_part) {
+        // The `#` section is the fingerprint plus optional
+        // `;key=value` segments (currently only `push=` — the
+        // inviter's push endpoint, base64url of the compact
+        // `yzpush1` encoding, see `PushEndpoint`). Unknown
+        // segments are ignored so a future segment cannot break
+        // this parser; a malformed `push=` value is warned about
+        // and dropped, never allowed to invalidate the invite —
+        // the address and fingerprint are what matter, and a peer
+        // without a usable push endpoint is simply woken over
+        // P2P directly.
+        let (fingerprint_text, push_segment) = match fingerprint_part {
+            Some(part) => match part.split_once(';') {
+                Some((fingerprint, rest)) => (Some(fingerprint), Some(rest)),
+                None => (Some(part), None),
+            },
+            None => (None, None),
+        };
+        let push_endpoint = push_segment.and_then(|segments| {
+            segments.split(';').find_map(|segment| {
+                let value = segment.strip_prefix("push=")?;
+                let endpoint = PushEndpoint::from_invite_segment(value);
+                if endpoint.is_none() {
+                    warn!("invite has a malformed push endpoint segment; ignoring it");
+                }
+                endpoint
+            })
+        });
+        let identity_fingerprint = match (is_v2, fingerprint_text) {
             (true, Some(fingerprint)) => {
                 if !is_valid_fingerprint(fingerprint) {
                     return Err(crate::P2pError::InvalidAddress(
@@ -326,6 +360,7 @@ impl KnownPeerCache {
         Ok(ParsedInvite {
             addr,
             identity_fingerprint,
+            push_endpoint,
         })
     }
 
@@ -337,6 +372,28 @@ impl KnownPeerCache {
     /// fingerprint can never produce a malformed v2 invite.
     #[must_use]
     pub fn format_invite(addr: &EndpointAddr, identity_fingerprint: Option<&str>) -> String {
+        Self::format_invite_with_push(addr, identity_fingerprint, None)
+    }
+
+    /// Build an invite string for `addr`, carrying the inviter's
+    /// push endpoint when one is given:
+    /// `yzchat2:<id>[@addrs]#<fingerprint>;push=<base64url>`.
+    /// The push segment is only added to v2 invites (it hangs off
+    /// the `#` section, which v1 invites do not have) and only
+    /// when the endpoint encodes (see
+    /// [`PushEndpoint::to_invite_segment`]) — an unencodable
+    /// endpoint is silently omitted rather than producing a
+    /// malformed invite, and the peer is then reachable over P2P
+    /// directly. Old parsers (this build included, before the
+    /// push segment existed) reject the whole invite when the
+    /// fingerprint section is malformed, so a push segment is
+    /// only ever added to invites this build also parses.
+    #[must_use]
+    pub fn format_invite_with_push(
+        addr: &EndpointAddr,
+        identity_fingerprint: Option<&str>,
+        push: Option<&PushEndpoint>,
+    ) -> String {
         let id = addr.id.to_string();
         let direct: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
         let base = if direct.is_empty() {
@@ -346,8 +403,11 @@ impl KnownPeerCache {
         };
         match identity_fingerprint {
             Some(fingerprint) if is_valid_fingerprint(fingerprint) => {
+                let push_suffix = push
+                    .and_then(PushEndpoint::to_invite_segment)
+                    .map_or_else(String::new, |segment| format!(";push={segment}"));
                 format!(
-                    "{INVITE_V2_PREFIX}{base}#{}",
+                    "{INVITE_V2_PREFIX}{base}#{}{push_suffix}",
                     fingerprint.to_ascii_lowercase()
                 )
             }
@@ -659,6 +719,61 @@ mod tests {
         let addr = cache.find(&id).unwrap();
         assert_eq!(addr.id, id);
         assert!(cache.find(&"11".repeat(32).parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn invite_v2_round_trip_carries_push_endpoint() {
+        let fingerprint = "cd".repeat(32);
+        let addr = EndpointAddr::new("00".repeat(32).parse().unwrap())
+            .with_ip_addr("127.0.0.1:12345".parse().unwrap());
+        let push = PushEndpoint::UnifiedPush {
+            url: "https://ntfy.example.com/yzchat-abc123".to_string(),
+        };
+        let invite =
+            KnownPeerCache::format_invite_with_push(&addr, Some(&fingerprint), Some(&push));
+        assert!(invite.contains(";push="), "{invite}");
+        let parsed = KnownPeerCache::parse_invite_full(&invite).unwrap();
+        assert_eq!(parsed.push_endpoint.as_ref(), Some(&push));
+        assert_eq!(
+            parsed.identity_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // Without a push endpoint the invite is byte-identical to
+        // the old v2 form, so old builds still parse it.
+        let plain = KnownPeerCache::format_invite(&addr, Some(&fingerprint));
+        assert!(!plain.contains(";push="));
+        assert_eq!(
+            KnownPeerCache::parse_invite_full(&plain)
+                .unwrap()
+                .push_endpoint,
+            None
+        );
+        // A v1 invite (no fingerprint) cannot carry a push
+        // segment: the segment hangs off the `#` section.
+        let v1 = KnownPeerCache::format_invite_with_push(&addr, None, Some(&push));
+        assert!(!v1.contains(";push="));
+        // A malformed push segment does not invalidate the
+        // invite: the address and fingerprint survive, the
+        // endpoint is dropped.
+        let broken = format!(
+            "yzchat2:{}@127.0.0.1:12345#{fingerprint};push=!!!not-base64!!!",
+            "00".repeat(32)
+        );
+        let parsed_broken = KnownPeerCache::parse_invite_full(&broken).unwrap();
+        assert_eq!(parsed_broken.push_endpoint, None);
+        assert_eq!(
+            parsed_broken.identity_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        // An unknown `;` segment is ignored (forward compat).
+        let future = format!("{invite};carrier=pigeon");
+        assert_eq!(
+            KnownPeerCache::parse_invite_full(&future)
+                .unwrap()
+                .push_endpoint
+                .as_ref(),
+            Some(&push)
+        );
     }
 
     #[test]

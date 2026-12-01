@@ -8,6 +8,7 @@ description = "Peer-to-peer transport for yzchat: iroh QUIC, direct connections,
 
 [dependencies]
 yzchat-crypto = { path = "../yzchat-crypto" }
+yzchat-push = { path = "../yzchat-push" }
 thiserror = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }

@@ -9,6 +9,34 @@ This is a **complete rewrite from scratch** of the old yzchat (Kotlin +
 Rust FFI + Gradle). The old stack is not used here: no Kotlin, no
 Gradle, no Java, no UniFFI, no Android-only build.
 
+## Free software
+
+yzchat is **free software, free forever**: licensed under the
+[GPL-3.0-or-later](LICENSE), with the full source in this repository
+and no proprietary component. Concretely:
+
+- **Truly serverless.** There is no yzchat server: no accounts, no
+  phone number, no message server, no call server. Your identity is
+  your public key, and messages and calls go directly peer to peer
+  over iroh QUIC. A relay is used only if *you* opt in (or point the
+  app at a relay you run yourself), and it forwards encrypted
+  packets only — it cannot read anything.
+- **No tracking, no ads.** The app contains no telemetry, no
+  analytics, no ads, and no update checks, and there is no yzchat
+  server to phone home to. Two network features are on by default
+  and are disclosed in Settings: DHT discovery (publishes a signed
+  pkarr record with your direct addresses so peers can find you by
+  endpoint id — turn it off in Settings) and LAN mDNS. Relay and
+  STUN are strictly opt-in.
+- **Quantum-resistant crypto.** Hybrid post-quantum key agreement
+  (ML-KEM-768 + X25519) and signatures (ML-DSA-65 + Ed25519), Double
+  Ratchet forward secrecy, Noise IK handshake — all implemented in
+  pure Rust in `crates/yzchat-crypto/`.
+- **Built from source.** Every dependency is a free-software crate
+  from crates.io with a pinned version in `Cargo.lock` (no git or
+  proprietary dependencies, no closed binaries); the Android APK is
+  assembled from the same Rust code with cargo-apk2, no Gradle.
+
 ## What this is
 
 A peer-to-peer messenger where:

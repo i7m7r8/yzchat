@@ -56,6 +56,23 @@
 // messaging / P2P / crypto / store layers. Chat, message and contact
 // lists start empty and are filled from the encrypted store; nothing
 // here is sample data.
+//
+// MODERN UI (2026-12-01) — Jami + Signal + Telegram-inspired
+// polish inside the relay identity, all additive: chat-list rows
+// (44px ringed avatars, name + time on one row, unread-bold
+// preview, hairline dividers, "Clear search" empty state),
+// message bubbles (bordered, delivery ticks on own messages:
+// ✓ Sent / ✓✓ Delivered / ✓✓ Read in teal, ◷ Queued), a
+// profile overlay (own + peer, via `open-my-profile` /
+// `open-peer-profile`, filled from Rust in `wire_profile`),
+// organised Settings (teal section headings + hairlines; the
+// networking group is headed only — its controls belong to the
+// P2P workstream), bottom-nav + chat-row background animations,
+// and call refinements (duration pill, PiP "Tap to swap" hint,
+// muted / sharing button tints). Nothing was removed: every
+// button, callback, status line and control is still here.
+// Headless geometry tests: tests/modern_ui_geometry.rs,
+// tests/modern_ui_call_geometry.rs.
 
 struct ChatItem {
     name: string,
@@ -207,10 +224,12 @@ export component AppWindow inherits Window {
     in-out property <string> busy-text: "";
     in-out property <string> relay-warning: "";
     in-out property <bool> backup-restart-needed: false;
-    // True on desktop (files can be opened by another app, the
-    // process can re-exec itself); false on Android, where files
-    // live in app-private storage and the app cannot restart
-    // itself — the UI hides those buttons there instead.
+    // True on desktop (files can be opened by another app from a
+    // raw path, the process can re-exec itself); false on Android,
+    // where files live in app-private storage and only reach
+    // another app through the file provider (Open / Share / Save
+    // buttons instead), and the app cannot restart itself — the
+    // UI hides the desktop-only buttons there instead.
     in-out property <bool> can-open-external: true;
     in-out property <bool> can-restart-in-place: true;
     // Success feedback that renders on the Settings page itself
@@ -234,10 +253,39 @@ export component AppWindow inherits Window {
     in-out property <string> voice-recording-text: "";
     in-out property <string> selected-contact: "";
     in-out property <string> contact-rename-input: "";
+    // --- profile overlay (Modern UI, additive): the overlay is
+    // --- filled from Rust by `open-my-profile` /
+    // --- `open-peer-profile` (see `wire_profile` in lib.rs) and
+    // --- shown by setting `profile-visible`. `profile-kind` is
+    // --- "own" or "peer"; for a group it is "peer" with an empty
+    // --- `profile-peer-id` (no 1:1 actions) and the member list
+    // --- in `profile-safety-number`.
+    in-out property <bool> profile-visible: false;
+    in-out property <string> profile-kind: "";
+    in-out property <string> profile-name: "";
+    in-out property <string> profile-initial: "";
+    in-out property <string> profile-peer-id: "";
+    in-out property <string> profile-safety-number: "";
+    in-out property <bool> profile-verified: false;
+    in-out property <string> profile-path: "";
+    // Initial of the open conversation's title, for the chat
+    // header avatar (set from Rust in
+    // `refresh_conversation_header`).
+    in-out property <string> current-chat-initial: "";
 
     // settings (loaded from the store, saved on Save)
     in-out property <string> display-name: "";
     in-out property <bool> notifications: true;
+    // Push notifications (UnifiedPush on Android; desktop uses
+    // local notifications only). `push-status` is human status
+    // text set from Rust (`push_status_text`) — it never
+    // contains a token or a full capability URL.
+    // `push-endpoint` is the safe description of our published
+    // push endpoint (`PushEndpoint::describe`: kind + host, or
+    // project + token prefix — never the full URL or token);
+    // empty while not registered.
+    in-out property <string> push-status: "";
+    in-out property <string> push-endpoint: "";
     in-out property <bool> read-receipts: true;
     in-out property <bool> typing-indicators: true;
     in-out property <string> max-video-quality: "1080p";
@@ -247,16 +295,29 @@ export component AppWindow inherits Window {
     // the public Google STUN server for this device's public
     // address to help cross NAT. It never sees call content.
     in-out property <bool> use-stun: false;
-    // Opt-in DHT discovery for worldwide lookup by endpoint id
-    // (off by default): when on, this device publishes its direct
+    // DHT discovery for worldwide lookup by endpoint id
+    // (on by default): when on, this device publishes its direct
     // IP address in a public signed DHT record and contacts the
     // four public DHT bootstrap nodes to join the peer network.
     // It never stores messages or accounts anywhere.
-    in-out property <bool> use-dht: false;
+    in-out property <bool> use-dht: true;
     // Current DHT status text, set from Rust ("DHT discovery is
     // off — …" when disabled, "DHT discovery is working" /
-    // "DHT discovery unavailable — <reason>" when enabled).
+    // "DHT discovery unavailable — <reason>" when enabled, plus
+    // the diagnostics summary once there is activity).
     in-out property <string> dht-status: "";
+    // First-run DHT notice: shown once to users whose settings
+    // predate DHT-by-default, until they dismiss it (see
+    // `dht-notice` for the text and `dismiss-dht-notice` for the
+    // button). Fresh installs start with this off — the Settings
+    // text below states the trade-off instead.
+    in-out property <bool> dht-notice-pending: false;
+    // The first-run DHT notice text, set from Rust.
+    in-out property <string> dht-notice: "";
+    // Current mDNS (LAN discovery) status text, set from Rust:
+    // the three-state snapshot (down / up but joined to no LAN
+    // interface / working on <interface>).
+    in-out property <string> mdns-status: "";
     in-out property <string> turn-url: "";
     in-out property <string> turn-username: "";
     in-out property <string> turn-credential: "";
@@ -313,6 +374,8 @@ export component AppWindow inherits Window {
     callback pick-voice();
     callback play-voice-message(string);
     callback open-message-file(string);
+    callback share-message-file(string);
+    callback export-message-file(string);
     callback send-sticker(string);
     callback send-gif(string);
     callback start-call(string);
@@ -325,6 +388,10 @@ export component AppWindow inherits Window {
     callback toggle-screen-share();
     callback toggle-speakerphone();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool, bool, bool);
+    callback register-push();
+    callback unregister-push();
+    callback copy-push-endpoint();
+    callback dismiss-dht-notice();
     callback set-identity-passphrase(string, string);
     callback unlock(string);
     callback export-backup();
@@ -341,6 +408,9 @@ export component AppWindow inherits Window {
     callback open-settings();
     callback back-to-chats();
     callback search-chats();
+    // Profile overlay (Modern UI): fill + show the overlay.
+    callback open-my-profile();
+    callback open-peer-profile();
 
     // ---- unlock screen (store is passphrase-protected) ----
     // Unlock screen: a Flickable, not a centred VerticalLayout,
@@ -444,6 +514,15 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                             color: #eaf4ef;
                             vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                        }
+                        // Own profile (Modern UI): the avatar dot
+                        // opens the own-profile overlay.
+                        Rectangle {
+                            width: 36px; height: 36px; background: #1a2e26; border-radius: 18px; border-width: 1px; border-color: #2dd4a7;
+                            Text { text: "Me"; font-size: 12px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.open-my-profile(); } }
                         }
                     }
                     Text {
@@ -478,6 +557,8 @@ export component AppWindow inherits Window {
                             edited => { root.search-chats(); }
                         }
                     }
+                    // Chat-list section heading (Modern UI).
+                    Text { text: "CHATS"; font-size: 11px; font-weight: 700; color: #5f7a70; }
                     if chats.length == 0: VerticalLayout {
                         spacing: 8px;
                         HorizontalLayout {
@@ -488,20 +569,36 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: "No chats yet";
+                            text: search-text != "" ? "No chats match your search" : "No chats yet";
                             font-size: 16px;
                             font-weight: 700;
                             color: #eaf4ef;
                             horizontal-alignment: center;
                         }
                         Text {
-                            text: "Add a contact with their invite to start a private, end-to-end encrypted conversation.";
+                            text: search-text != "" ? "Try a different name, or a word from a message in that chat." : "Add a contact with their invite to start a private, end-to-end encrypted conversation.";
                             font-size: 13px;
                             color: #8fa89e;
                             wrap: word-wrap;
                             horizontal-alignment: center;
                         }
-                        HorizontalLayout {
+                        if search-text != "": HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 180px; height: 48px;
+                                background: #244138;
+                                border-radius: 8px;
+                                Text {
+                                    text: "Clear search";
+                                    font-size: 14px;
+                                    color: white;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea { clicked => { search-text = ""; root.search-chats(); } }
+                            }
+                        }
+                        if search-text == "": HorizontalLayout {
                             alignment: center;
                             Rectangle {
                                 width: 180px; height: 48px;
@@ -523,9 +620,12 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             width: parent.width;
                     for chat in chats: Rectangle {
-                        height: 56px;
+                        height: 64px;
                         background: chat.name == current-chat ? #1a2e26 : #0e1713;
                         border-radius: 8px;
+                        // Smooth highlight when the open chat
+                        // changes (Modern UI).
+                        animate background { duration: 150ms; }
                         TouchArea {
                             clicked => {
                                 current-chat = chat.name;
@@ -544,23 +644,38 @@ export component AppWindow inherits Window {
                                 border-radius: 2px;
                             }
                             Rectangle {
-                                width: 38px; height: 38px; background: #1a2e26; border-radius: 19px;
-                                Text { text: chat.initial; font-size: 16px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                                width: 44px; height: 44px; background: #1a2e26; border-radius: 22px; border-width: 1px; border-color: chat.unread > 0 ? #2dd4a7 : #2a4a3e;
+                                Text { text: chat.initial; font-size: 17px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
-                                Text {
-                                    text: chat.name;
-                                    font-size: 15px;
-                                    font-weight: 600;
-                                    color: #eaf4ef;
-                                    overflow: elide;
+                                // Name + time on one row
+                                // (Telegram-style), preview below.
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: chat.name;
+                                        font-size: 15px;
+                                        font-weight: chat.unread > 0 ? 700 : 600;
+                                        color: #eaf4ef;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: chat.time;
+                                        font-size: 11px;
+                                        color: chat.unread > 0 ? #2dd4a7 : #5f7a70;
+                                        vertical-alignment: center;
+                                    }
                                 }
                                 Text {
-                                    text: chat.last-message;
+                                    text: chat.last-message == "" ? "No messages yet" : chat.last-message;
                                     font-size: 12px;
-                                    color: #8fa89e;
+                                    font-weight: chat.unread > 0 ? 600 : 400;
+                                    color: chat.unread > 0 ? #c9d8d1 : #8fa89e;
                                     overflow: elide;
                                 }
                             }
@@ -568,12 +683,9 @@ export component AppWindow inherits Window {
                                 width: 24px; height: 24px; background: #2dd4a7; border-radius: 12px;
                                 Text { text: chat.unread-text; font-size: 11px; font-weight: 700; color: #06281f; horizontal-alignment: center; vertical-alignment: center; }
                             }
-                            Text {
-                                text: chat.time;
-                                font-size: 11px;
-                                color: #5f7a70;
-                            }
                         }
+                        // Hairline divider between rows.
+                        Rectangle { y: parent.height - 1px; height: 1px; background: #122019; }
                     }
                         }
                     }
@@ -664,6 +776,13 @@ export component AppWindow inherits Window {
                     // for now" cut off).
                     if !is-narrow: HorizontalLayout {
                         spacing: 8px;
+                        // Peer avatar (Modern UI): tap to open the
+                        // peer profile overlay.
+                        if current-chat != "": Rectangle {
+                            width: 36px; height: 36px; background: #1a2e26; border-radius: 18px; border-width: 1px; border-color: #2dd4a7;
+                            Text { text: current-chat-initial; font-size: 15px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.open-peer-profile(); } }
+                        }
                         Text {
                             text: current-chat == "" ? "yzchat" : current-chat;
                             font-size: 18px;
@@ -719,6 +838,13 @@ export component AppWindow inherits Window {
                                 width: 44px; height: 44px; background: #1a2e26; border-radius: 8px;
                                 Text { text: "←"; font-size: 18px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
                                 TouchArea { clicked => { current-chat = ""; current-page = "chats"; chats-error = ""; root.back-to-chats(); } }
+                            }
+                            // Peer avatar (Modern UI): tap to open
+                            // the peer profile overlay.
+                            if current-chat != "": Rectangle {
+                                width: 44px; height: 44px; background: #1a2e26; border-radius: 22px; border-width: 1px; border-color: #2dd4a7;
+                                Text { text: current-chat-initial; font-size: 17px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.open-peer-profile(); } }
                             }
                             Text {
                                 text: current-chat == "" ? "yzchat" : current-chat;
@@ -784,6 +910,12 @@ export component AppWindow inherits Window {
                         if current-chat-kind == "group": Rectangle {
                             height: 24px; background: #1a2e26; border-radius: 12px;
                             Text { text: "Group"; font-size: 11px; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        // Profile shortcut (Modern UI).
+                        Rectangle {
+                            height: 24px; background: #1a2e26; border-radius: 12px;
+                            Text { text: "Profile"; font-size: 11px; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.open-peer-profile(); } }
                         }
                         Text {
                             text: current-chat-path;
@@ -851,6 +983,14 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                             horizontal-alignment: center;
                         }
+                        // End-to-end-encryption pill (Modern UI).
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 24px; background: #14231d; border-radius: 12px; border-width: 1px; border-color: #2dd4a7;
+                                Text { text: "End-to-end encrypted"; font-size: 11px; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
                         if current-chat == "": HorizontalLayout {
                             alignment: center;
                             Rectangle {
@@ -881,17 +1021,41 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 background: msg.is-mine ? #0e7c66 : #14231d;
                                 border-radius: 12px;
+                                border-width: 1px;
+                                border-color: msg.is-mine ? #0e9f7a : #2a4a3e;
                                 // Long messages wrap inside the bubble
                                 // instead of pushing past the screen.
                                 max-width: is-narrow ? root.width - 140px : 600px;
                                 VerticalLayout {
                                     padding: 8px;
                                     spacing: 4px;
-                                    Text {
-                                        text: msg.sender + "  " + msg.time + "  " + msg.status;
-                                        font-size: 11px;
-                                        color: #c9d8d1;
-                                        overflow: elide;
+                                    // Sender + time, then (own
+                                    // messages only) a delivery
+                                    // tick: ✓ Sent / ✓✓ Delivered /
+                                    // ✓✓ Read in relay-teal /
+                                    // ◷ Queued (Modern UI).
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: msg.sender;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: #c9d8d1;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+                                        Text {
+                                            text: msg.time;
+                                            font-size: 11px;
+                                            color: #8fa89e;
+                                        }
+                                        if msg.is-mine: Text {
+                                            text: msg.status == "read" ? "✓✓ Read" : msg.status == "delivered" ? "✓✓ Delivered" : msg.status == "sent" ? "✓ Sent" : msg.status == "queued" ? "◷ Queued" : msg.status;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            color: msg.status == "read" ? #2dd4a7 : #8fa89e;
+                                        }
                                     }
                                     if msg.reply-quote != "": Text {
                                         text: msg.reply-quote;
@@ -922,7 +1086,29 @@ export component AppWindow inherits Window {
                                             Text { text: "Open"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
                                             TouchArea { clicked => { root.open-message-file(msg.id); } }
                                         }
-                                        if !can-open-external: Text { text: "Saved to app storage"; font-size: 11px; color: #8fa89e; vertical-alignment: center; wrap: word-wrap; }
+                                        // Android: files live in app-private storage, so they
+                                        // are opened / shared / saved through the file
+                                        // provider and MediaStore (see `open_received_file` /
+                                        // `share_received_file` / `export_received_file` in
+                                        // src/android.rs), not through a raw path.
+                                        if !can-open-external: HorizontalLayout {
+                                            spacing: 6px;
+                                            Rectangle {
+                                                width: 54px; height: 36px; background: #244138; border-radius: 6px;
+                                                Text { text: "Open"; font-size: 11px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                                TouchArea { clicked => { root.open-message-file(msg.id); } }
+                                            }
+                                            Rectangle {
+                                                width: 54px; height: 36px; background: #244138; border-radius: 6px;
+                                                Text { text: "Share"; font-size: 11px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                                TouchArea { clicked => { root.share-message-file(msg.id); } }
+                                            }
+                                            Rectangle {
+                                                width: 54px; height: 36px; background: #244138; border-radius: 6px;
+                                                Text { text: "Save"; font-size: 11px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                                TouchArea { clicked => { root.export-message-file(msg.id); } }
+                                            }
+                                        }
                                     }
                                     if msg.kind != "voice" && msg.kind != "video" && msg.kind != "file": Text {
                                         text: msg.text;
@@ -1443,6 +1629,12 @@ export component AppWindow inherits Window {
                             Text { text: "Cancel"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea { clicked => { confirm-delete-contact = false; } }
                         }
+                        // Peer profile (Modern UI).
+                        Rectangle {
+                            width: 180px; height: 44px; background: #244138; border-radius: 8px;
+                            Text { text: "View profile"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.open-peer-profile(); } }
+                        }
                         if contacts-status != "": Text {
                             text: contacts-status;
                             font-size: 12px;
@@ -1857,11 +2049,19 @@ export component AppWindow inherits Window {
                                         color: #8fa89e;
                                         wrap: word-wrap;
                                     }
-                                    if call-duration != "": Text {
-                                        text: call-duration;
-                                        font-size: 18px;
-                                        font-weight: 700;
-                                        color: #2dd4a7;
+                                    // Duration pill (Modern UI): the
+                                    // live timer in a teal-rimmed
+                                    // pill instead of bare text.
+                                    if call-duration != "": Rectangle {
+                                        width: 96px; height: 28px; background: #14231d; border-radius: 14px; border-width: 1px; border-color: #2dd4a7;
+                                        Text {
+                                            text: call-duration;
+                                            font-size: 18px;
+                                            font-weight: 700;
+                                            color: #2dd4a7;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                     if busy-text != "": Text {
                                         text: busy-text;
@@ -1932,11 +2132,22 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
                                 }
+                                // Swap hint (Modern UI): the PiP is
+                                // tappable — say so under the status
+                                // line, in relay-teal.
+                                if call-is-video: Text {
+                                    text: "Tap the preview to swap views";
+                                    font-size: 11px;
+                                    color: #2dd4a7;
+                                    width: parent.width;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
                                 if !is-narrow: HorizontalLayout {
                                     spacing: 8px;
                                     alignment: center;
                                     if call-state == "Connected" || call-state == "Connecting": Rectangle {
-                                        width: 100px; height: 48px; background: #244138; border-radius: 8px;
+                                        width: 100px; height: 48px; background: call-muted ? #7f1d1d : #244138; border-radius: 8px;
                                         Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                                         TouchArea { clicked => { root.toggle-mute(); } }
                                     }
@@ -1946,7 +2157,7 @@ export component AppWindow inherits Window {
                                         TouchArea { clicked => { root.toggle-camera(); } }
                                     }
                                     if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
-                                        width: 118px; height: 48px; background: #244138; border-radius: 8px;
+                                        width: 118px; height: 48px; background: call-sharing-screen ? #0e7c66 : #244138; border-radius: 8px;
                                         Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                                         TouchArea { clicked => { root.toggle-screen-share(); } }
                                     }
@@ -1966,7 +2177,7 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         if call-state == "Connected" || call-state == "Connecting": Rectangle {
-                                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                            horizontal-stretch: 1; height: 48px; background: call-muted ? #7f1d1d : #244138; border-radius: 8px;
                                             Text { text: call-muted ? "Unmute" : "Mute"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                                             TouchArea { clicked => { root.toggle-mute(); } }
                                         }
@@ -1979,7 +2190,7 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         if call-is-video && (call-state == "Connected" || call-state == "Connecting"): Rectangle {
-                                            horizontal-stretch: 1; height: 48px; background: #244138; border-radius: 8px;
+                                            horizontal-stretch: 1; height: 48px; background: call-sharing-screen ? #0e7c66 : #244138; border-radius: 8px;
                                             Text { text: call-sharing-screen ? "Stop share" : "Share screen"; color: white; horizontal-alignment: center; vertical-alignment: center; }
                                             TouchArea { clicked => { root.toggle-screen-share(); } }
                                         }
@@ -2028,6 +2239,14 @@ export component AppWindow inherits Window {
                     spacing: 10px;
                     Text { text: "Settings & identity"; font-size: 20px; font-weight: 700; color: #eaf4ef; }
                     Text { text: "No account. No phone number. Your identity is your public key."; font-size: 13px; color: #8fa89e; wrap: word-wrap; }
+                    // Organised sections (Modern UI): a heading +
+                    // hairline per group, consistent 10px spacing
+                    // from the page layout. The networking group
+                    // below (relay / TURN / STUN / DHT) is owned by
+                    // the P2P workstream — its controls are not
+                    // touched here, only headed.
+                    Text { text: "PROFILE & IDENTITY"; font-size: 11px; font-weight: 700; color: #2dd4a7; }
+                    Rectangle { height: 1px; background: #14231d; }
                     Text { text: "Fingerprint:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
                     Text { text: my-fingerprint; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     Text { text: "Safety number:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
@@ -2052,6 +2271,8 @@ export component AppWindow inherits Window {
                             selection-foreground-color: #06281f;
                         }
                     }
+                    Text { text: "CALLS & MEDIA"; font-size: 11px; font-weight: 700; color: #2dd4a7; }
+                    Rectangle { height: 1px; background: #14231d; }
                     Text { text: "Video quality (720p, 1080p, 4k or 4k60) — the call encoder uses this, capped by what the device can do (4K needs a device that can encode it; otherwise the call runs the highest tier it can and says so):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
                     Rectangle {
                         height: 48px;
@@ -2072,6 +2293,8 @@ export component AppWindow inherits Window {
                             selection-foreground-color: #06281f;
                         }
                     }
+                    Text { text: "NETWORK & DISCOVERY"; font-size: 11px; font-weight: 700; color: #2dd4a7; }
+                    Rectangle { height: 1px; background: #14231d; }
                     Text { text: "Relay URL (your own relay server, empty for none — only used when the opt-in relay below is on):"; font-size: 13px; font-weight: 600; color: #eaf4ef; wrap: word-wrap; }
                     Rectangle {
                         height: 48px;
@@ -2170,23 +2393,64 @@ export component AppWindow inherits Window {
                         TouchArea { clicked => { use-stun = !use-stun; } }
                     }
                     Text { text: "STUN is off by default. When on, calls ask the public Google STUN server (stun.l.google.com:19302) for this phone's public address, to help calls cross NAT. It never sees call content or media — it only learns your public address. Off means calls use direct and LAN addresses only."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    // First-run DHT notice (see `dht-notice`): shown
+                    // once to users whose settings predate DHT-by-
+                    // default, until they dismiss it. It states the
+                    // public-record trade-off in plain language.
+                    if dht-notice-pending: VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "DHT notice — please read:"; font-size: 13px; font-weight: 600; color: #f5b544; wrap: word-wrap; }
+                        Text { text: dht-notice; font-size: 12px; color: #f5d67a; wrap: word-wrap; }
+                        Rectangle {
+                            width: 120px; height: 40px; background: #0e9f7a; border-radius: 8px;
+                            Text { text: "Got it"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.dismiss-dht-notice(); } }
+                        }
+                    }
                     Rectangle {
                         width: 220px; height: 44px; background: use-dht ? #0e9f7a : #244138; border-radius: 8px;
                         Text { text: use-dht ? "DHT discovery: on" : "DHT discovery: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { clicked => { use-dht = !use-dht; } }
                     }
-                    Text { text: "DHT discovery is off by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts the four DHT bootstrap nodes (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Takes effect after a restart."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    Text { text: "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts the four DHT bootstrap nodes (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite or on your LAN. Takes effect after a restart."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     if dht-status != "": Text { text: dht-status; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
-                    // Read receipts is real (gated in Rust); the
-                    // opt-in relay is real too, and typing
-                    // indicators are real now: the toggle gates
-                    // sending our "typing…" to the peer and showing
-                    // theirs (see `send_typing` / `sync_typing_ui`
-                    // in src/lib.rs). The notifications toggle
-                    // stays out: no message-notification sender
-                    // exists yet, so a toggle would pretend to
-                    // control one — it comes back when the sender
-                    // does.
+                    if mdns-status != "": Text { text: mdns-status; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    // Notifications are real now: the push
+                    // sender exists (see `push.rs`), so the
+                    // toggle controls registration with the
+                    // UnifiedPush distributor (Android) and
+                    // local message notifications — turning it
+                    // off unregisters and clears the published
+                    // endpoint. Save persists the choice;
+                    // Register / Unregister act immediately.
+                    Text { text: "MESSAGES & PRIVACY"; font-size: 11px; font-weight: 700; color: #2dd4a7; }
+                    Rectangle { height: 1px; background: #14231d; }
+                    Rectangle {
+                        height: 44px; background: notifications ? #0e9f7a : #244138; border-radius: 8px;
+                        Text { text: notifications ? "Notifications: on" : "Notifications: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea { clicked => { notifications = !notifications; } }
+                    }
+                    Text { text: "Notifications are on by default. When on, incoming messages wake the app through a push distributor (UnifiedPush on Android — install one, e.g. ntfy, to receive pushes while the app is closed; desktop shows local notifications only). Wake pings carry only your endpoint id, never message content. Turning notifications off unregisters from the distributor and clears the published endpoint so peers stop pinging it. Takes effect when you tap Save, or immediately with Unregister below."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    if push-status != "": Text { text: push-status; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    if push-endpoint != "": Text { text: "Push endpoint: " + push-endpoint; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1; min-width: 0px; height: 44px; background: #0e9f7a; border-radius: 8px;
+                            Text { text: "Register push"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.register-push(); } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; min-width: 0px; height: 44px; background: #244138; border-radius: 8px;
+                            Text { text: "Unregister"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { notifications = false; root.unregister-push(); } }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1; min-width: 0px; height: 44px; background: #244138; border-radius: 8px;
+                            Text { text: "Copy endpoint"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea { clicked => { root.copy-push-endpoint(); } }
+                        }
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         Rectangle {
@@ -2200,6 +2464,8 @@ export component AppWindow inherits Window {
                             TouchArea { clicked => { use-relay = !use-relay; } }
                         }
                     }
+                    Text { text: "Opt-in relay is off by default. When on, the app routes traffic through a relay server when a direct connection cannot be made (strict NAT or firewall). With no relay URL above it uses iroh's public relay; with a URL above it uses your own relay instead. A relay only forwards encrypted traffic — it never sees message content or call media — but it does learn your IP address and that you use yzchat. While DHT discovery is on, the relay is not used. Takes effect after a restart."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
+                    Text { text: "TURN relay only is off by default. When on, calls go only through your TURN server above — never direct, never via STUN. Use it only if direct calls must be blocked."; font-size: 12px; color: #8fa89e; wrap: word-wrap; }
                     Rectangle {
                         height: 44px; background: typing-indicators ? #0e9f7a : #244138; border-radius: 8px;
                         Text { text: typing-indicators ? "Typing indicators: on" : "Typing indicators: off"; font-size: 12px; color: white; horizontal-alignment: center; vertical-alignment: center; }
@@ -2245,6 +2511,8 @@ export component AppWindow inherits Window {
                         Text { text: "I compared — mark verified"; font-size: 13px; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                         TouchArea { clicked => { root.confirm-safety-verified(); } }
                     }
+                    Text { text: "BACKUP & SECURITY"; font-size: 11px; font-weight: 700; color: #2dd4a7; }
+                    Rectangle { height: 1px; background: #14231d; }
                     Text { text: "Backup passphrase:"; font-size: 13px; font-weight: 600; color: #eaf4ef; }
                     Rectangle {
                         height: 48px;
@@ -2352,7 +2620,9 @@ export component AppWindow inherits Window {
                         color: #f87171;
                         wrap: word-wrap;
                     }
-                    Text { text: "Relay: off by default (local / direct only). Enable the opt-in relay only if you need NAT traversal. STUN is off by default too: calls use direct and LAN addresses only unless you turn STUN on above. DHT discovery is off by default too: with it on, your direct IP is published in a public signed DHT record so peers can find you by endpoint ID."; font-size: 12px; color: #5f7a70; wrap: word-wrap; }
+                    Text { text: "ABOUT"; font-size: 11px; font-weight: 700; color: #2dd4a7; }
+                    Rectangle { height: 1px; background: #14231d; }
+                    Text { text: "DHT discovery is on by default (worldwide lookup by endpoint ID, no central server — your direct IP is published in a public signed DHT record so peers can find you). Relay is off by default (direct only); enable the opt-in relay only if you need NAT traversal. STUN is off by default too: calls use direct and LAN addresses only unless you turn STUN on above."; font-size: 12px; color: #5f7a70; wrap: word-wrap; }
                     Rectangle {
                         width: 120px; height: 48px; background: #244138; border-radius: 8px;
                         Text { text: "← Back"; color: white; horizontal-alignment: center; vertical-alignment: center; }
@@ -2362,6 +2632,126 @@ export component AppWindow inherits Window {
                     // buttons above scroll above the open keyboard
                     // (see the header note).
                     Rectangle { height: 300px; }
+                    }
+                }
+
+                // ---- profile overlay (Modern UI) ----
+                // Full-cover panel over the main area (not the call
+                // screen: `profile-visible` is only set from list /
+                // chat pages). Own profile shows the local identity;
+                // peer profile shows the contact / group. Every
+                // control here reuses an existing callback — Chat
+                // opens the 1:1 conversation, Call / Video start a
+                // call exactly as the chat header does, Close just
+                // hides the panel. Nothing else is removed or moved.
+                if profile-visible && current-page != "call": Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: #0a100e;
+                    Flickable {
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                    VerticalLayout {
+                        width: parent.width;
+                        padding: is-narrow ? 16px : 24px;
+                        spacing: 12px;
+                        alignment: center;
+                        HorizontalLayout {
+                            alignment: end;
+                            Rectangle {
+                                width: 88px; height: 44px; background: #1a2e26; border-radius: 8px;
+                                Text { text: "✕ Close"; font-size: 13px; color: #eaf4ef; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { profile-visible = false; } }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 96px; height: 96px; background: #1a2e26; border-radius: 48px; border-width: 2px; border-color: #2dd4a7;
+                                Text { text: profile-initial; font-size: 40px; font-weight: 700; color: #2dd4a7; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        Text {
+                            text: profile-name;
+                            font-size: 22px;
+                            font-weight: 700;
+                            color: #eaf4ef;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: profile-kind == "own" ? "Your profile — this device" : "Contact";
+                            font-size: 13px;
+                            color: #8fa89e;
+                            horizontal-alignment: center;
+                        }
+                        if profile-kind == "peer" && profile-verified: HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 24px; background: #3a2f10; border-radius: 12px;
+                                Text { text: "✓ Verified"; font-size: 11px; font-weight: 700; color: #f5b544; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        if profile-kind == "peer" && !profile-verified && profile-peer-id != "": HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 24px; background: #1a2e26; border-radius: 12px;
+                                Text { text: "Unverified — compare safety numbers out of band"; font-size: 11px; color: #8fa89e; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        if profile-peer-id != "": Text {
+                            text: profile-kind == "own" ? "Fingerprint: " + profile-peer-id : "Endpoint ID: " + profile-peer-id;
+                            font-size: 12px;
+                            color: #8fa89e;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        if profile-safety-number != "": Text {
+                            text: profile-kind == "own" ? "Safety number: " + profile-safety-number : profile-safety-number;
+                            font-size: 12px;
+                            color: #2dd4a7;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        if profile-path != "": Text {
+                            text: profile-path;
+                            font-size: 12px;
+                            color: #8fa89e;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                        if profile-kind == "peer" && profile-peer-id != "": HorizontalLayout {
+                            spacing: 8px;
+                            alignment: center;
+                            Rectangle {
+                                width: 96px; height: 48px; background: #0e9f7a; border-radius: 8px;
+                                Text { text: "Chat"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { profile-visible = false; current-page = "chats"; root.open-contact-chat(profile-peer-id); } }
+                            }
+                            Rectangle {
+                                width: 96px; height: 48px; background: #0e9f7a; border-radius: 8px;
+                                Text { text: "Call"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { profile-visible = false; call-peer = profile-name; call-state = "Ringing"; call-video-swapped = false; current-page = "call"; root.start-audio-call(profile-name); } }
+                            }
+                            Rectangle {
+                                width: 96px; height: 48px; background: #244138; border-radius: 8px;
+                                Text { text: "Video"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { profile-visible = false; call-peer = profile-name; call-state = "Ringing"; call-video-swapped = false; current-page = "call"; root.start-call(profile-name); } }
+                            }
+                        }
+                        if profile-kind == "own": HorizontalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 200px; height: 48px; background: #0e9f7a; border-radius: 8px;
+                                Text { text: "Edit in Settings"; font-size: 14px; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { profile-visible = false; current-page = "settings"; settings-error = ""; root.open-settings(); } }
+                            }
+                        }
+                        Rectangle { height: 24px; }
+                    }
                     }
                 }
             }
@@ -2375,6 +2765,8 @@ export component AppWindow inherits Window {
                 Rectangle {
                     horizontal-stretch: 1;
                     background: current-page == "chats" ? #14231d : #0e1713;
+                    // Smooth tab highlight (Modern UI).
+                    animate background { duration: 150ms; }
                     VerticalLayout {
                         spacing: 0px;
                         Rectangle { height: 3px; background: current-page == "chats" ? #2dd4a7 : transparent; }
@@ -2393,6 +2785,8 @@ export component AppWindow inherits Window {
                 Rectangle {
                     horizontal-stretch: 1;
                     background: current-page == "contacts" ? #14231d : #0e1713;
+                    // Smooth tab highlight (Modern UI).
+                    animate background { duration: 150ms; }
                     VerticalLayout {
                         spacing: 0px;
                         Rectangle { height: 3px; background: current-page == "contacts" ? #2dd4a7 : transparent; }
@@ -2411,6 +2805,8 @@ export component AppWindow inherits Window {
                 Rectangle {
                     horizontal-stretch: 1;
                     background: current-page == "groups" ? #14231d : #0e1713;
+                    // Smooth tab highlight (Modern UI).
+                    animate background { duration: 150ms; }
                     VerticalLayout {
                         spacing: 0px;
                         Rectangle { height: 3px; background: current-page == "groups" ? #2dd4a7 : transparent; }
@@ -2429,6 +2825,8 @@ export component AppWindow inherits Window {
                 Rectangle {
                     horizontal-stretch: 1;
                     background: current-page == "settings" ? #14231d : #0e1713;
+                    // Smooth tab highlight (Modern UI).
+                    animate background { duration: 150ms; }
                     VerticalLayout {
                         spacing: 0px;
                         Rectangle { height: 3px; background: current-page == "settings" ? #2dd4a7 : transparent; }
