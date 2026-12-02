@@ -1,6 +1,5 @@
 package org.yzchat;
 
-import android.app.BroadcastOptions;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -9,7 +8,6 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
-import android.os.Bundle;
 import android.util.Log;
 
 import java.util.ArrayList;
@@ -28,9 +26,8 @@ import java.util.List;
  *       installed distributors.
  *   <li>Registration: a {@code REGISTER} broadcast to the chosen
  *       distributor (explicit package), extra {@code token} (a fresh
- *       UUIDv4 per registration, generated in Rust). On SDK 34+ the
- *       broadcast carries {@code BroadcastOptions.FLAG_SHARE_IDENTITY};
- *       below 34 it carries an extra {@code pi} — an immutable
+ *       UUIDv4 per registration, generated in Rust). The broadcast
+ *       carries an extra {@code pi} — an immutable
  *       {@link PendingIntent} for a broadcast to the dummy app
  *       {@code org.unifiedpush.dummy_app} — so the distributor can
  *       learn our package. No VAPID key is sent: yzchat has no P-256
@@ -190,20 +187,17 @@ public class PushConnector {
     }
 
     /**
-     * Send a broadcast to a distributor, sharing our identity the way
-     * the distributor's SDK level expects: SDK 34+ uses
-     * {@code BroadcastOptions.FLAG_SHARE_IDENTITY}; below 34 the intent
-     * carries the dummy-app PendingIntent extra {@code pi}.
+     * Send a broadcast to a distributor. The requesting application's
+     * identity is shared via the dummy-app PendingIntent extra {@code pi}
+     * on every API level: {@code BroadcastOptions.setShareIdentity} needs
+     * API 35, and the APK compiles against android-34, so the
+     * BroadcastOptions path cannot be used here. Pre-34 distributors
+     * already expect the {@code pi} extra; 34+ distributors accept it
+     * the same way.
      */
     private static void sendToDistributor(Context context, Intent intent) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            BroadcastOptions options = BroadcastOptions.makeBasic();
-            options.setShareIdentity(true);
-            context.sendBroadcast(intent, null, options.toBundle());
-        } else {
-            intent.putExtra("pi", dummyPendingIntent(context));
-            context.sendBroadcast(intent);
-        }
+        intent.putExtra("pi", dummyPendingIntent(context));
+        context.sendBroadcast(intent);
     }
 
     /**
