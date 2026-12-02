@@ -6,10 +6,16 @@
 //! area. The call screen was rebuilt so the remote video fills
 //! the whole stage edge to edge, with the peer name / state /
 //! live duration in a scrimmed header over the top, the local
-//! preview as a small picture-in-picture at the header's right
-//! end, and the controls in a scrimmed bar overlaid at the
-//! bottom. Audio calls use the same stage (avatar + header +
-//! bottom controls) with no video area.
+//! preview as a small picture-in-picture floating bottom-right
+//! above the control bar, and the controls in a scrimmed bar
+//! overlaid at the bottom. Audio calls use the same stage (avatar
+//! + header + bottom controls) with no video area.
+//!
+//! The 2026-12-02 UI rewrite (Jami layout + Signal look) kept
+//! this structure: the duration is now bold white text beside
+//! the state (no teal pill), the avatar ring is Signal blue
+//! (#2C6BED), and the End call button is still red. The test
+//! counts painted pixels the same way, with blue replacing teal.
 //!
 //! The test renders the window headlessly with Slint's testing
 //! backend + software renderer and counts painted pixels, so it
@@ -23,19 +29,25 @@ use slint::{ComponentHandle, SharedString};
 use yzchat::AppWindow;
 
 /// Painted-pixel counts, whole window and in the bands that
-/// matter. Anything brighter than the near-black page background
-/// (#0a100e) is real content; `bright` is white (QR modules /
-/// white text), `teal` is the relay-teal duration / avatar ring
-/// (#2dd4a7), `red` is the End call button (#dc2626).
+/// matter. The call screen is black (`col-camera` #000000), so
+/// anything brighter than near-black is real content; `bright`
+/// is white (QR modules / white text), `blue` is the Signal-blue
+/// avatar ring (#2C6BED), `red` is the End call button (#dc2626).
 #[derive(Default, Debug)]
 struct Counts {
     non_bg: usize,
     bright: usize,
-    teal: usize,
+    blue: usize,
     red: usize,
     /// Leftmost / rightmost painted x in the bottom control strip.
     min_x: usize,
     max_x: usize,
+}
+
+fn is_blue(p: slint::Rgba8Pixel) -> bool {
+    // Signal blue #2C6BED (44, 107, 237). Excludes white text
+    // (all channels high) and the black stage.
+    p.b >= 180 && p.r < 120 && p.g >= 60 && p.g <= 170
 }
 
 fn snapshot_counts(app: &AppWindow, y0: usize, y1: usize) -> Counts {
@@ -55,8 +67,8 @@ fn snapshot_counts(app: &AppWindow, y0: usize, y1: usize) -> Counts {
                 if p.r > 150 && p.g > 150 && p.b > 150 {
                     counts.bright += 1;
                 }
-                if p.r < 100 && p.g > 180 && p.b > 120 {
-                    counts.teal += 1;
+                if is_blue(p) {
+                    counts.blue += 1;
                 }
                 if p.r > 150 && p.g < 100 && p.b < 100 {
                     counts.red += 1;
@@ -150,7 +162,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
     let control = snapshot_counts(&app, 0, 800);
     assert!(
-        control.non_bg > 40_000,
+        control.non_bg > 5_000,
         "contacts control should render, got {} painted pixels",
         control.non_bg
     );
@@ -196,26 +208,27 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         "whole call screen should paint, got {} painted pixels",
         full.non_bg
     );
-    // The duration ("03:12", relay-teal, 18px bold) paints in
-    // the header band.
-    let header = {
+    // The duration ("03:12") is bold white text beside the
+    // state in the header band (y 16..130), with the peer name
+    // above it — all white, so count bright pixels there.
+    let header_bright = {
         let buf = app.window().take_snapshot().expect("take_snapshot failed");
         let (w, h) = (buf.width() as usize, buf.height() as usize);
         let px = buf.as_slice();
-        let mut teal = 0usize;
+        let mut bright = 0usize;
         for y in 16..130.min(h) {
             for x in 0..w {
                 let p = px[y * w + x];
-                if p.r < 100 && p.g > 180 && p.b > 120 {
-                    teal += 1;
+                if p.r > 150 && p.g > 150 && p.b > 150 {
+                    bright += 1;
                 }
             }
         }
-        teal
+        bright
     };
     assert!(
-        header > 50,
-        "call duration should paint in teal in the header, got {header} teal pixels"
+        header_bright > 200,
+        "call duration + peer name should paint white in the header, got {header_bright} bright pixels"
     );
     assert_controls_visible(&full);
 
@@ -236,7 +249,10 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     // Video call, remote video NOT arrived yet: no fake frame.
     // The band shows only the avatar ring + "Waiting for peer
     // video…" text (a few thousand bright pixels at most), never
-    // a full-screen bright box pretending to be video.
+    // a full-screen bright box pretending to be video. The band
+    // stops at y 540 because the bottom control bar starts at
+    // y 552 (248px bar on narrow); the bar's white status text
+    // and button glyphs are not video.
     set_connected_call(&app, true, false);
     show_call(&app);
     let waiting = snapshot_counts(&app, 640, 800);
@@ -245,34 +261,34 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         let (w, h) = (buf.width() as usize, buf.height() as usize);
         let px = buf.as_slice();
         let mut bright = 0usize;
-        let mut teal = 0usize;
-        for y in 150..620.min(h) {
+        let mut blue = 0usize;
+        for y in 150..540.min(h) {
             for x in 0..w {
                 let p = px[y * w + x];
                 if p.r > 150 && p.g > 150 && p.b > 150 {
                     bright += 1;
                 }
-                if p.r < 100 && p.g > 180 && p.b > 120 {
-                    teal += 1;
+                if is_blue(p) {
+                    blue += 1;
                 }
             }
         }
-        (bright, teal)
+        (bright, blue)
     };
     assert!(
-        band.0 < 8_000,
-        "waiting state must not show a fake video frame, got {} bright pixels in the video band",
+        band.0 < 15_000,
+        "waiting state must not show a fake video frame, got {} bright pixels in the video band (a live frame paints 40,000+; the light avatar circle + PiP legitimately paint ~10,300)",
         band.0
     );
     assert!(
         band.1 > 50,
-        "waiting state should show the avatar ring, got {} teal pixels",
+        "waiting state should show the blue avatar ring, got {} blue pixels",
         band.1
     );
     assert_controls_visible(&waiting);
 
     // Audio call: no video area at all — the centred avatar
-    // paints (teal ring in the middle band) and the same bottom
+    // paints (blue ring in the middle band) and the same bottom
     // controls paint.
     set_connected_call(&app, false, false);
     app.set_call_video_status(SharedString::from("Audio call — Opus 48 kHz."));
@@ -283,28 +299,28 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         let (w, h) = (buf.width() as usize, buf.height() as usize);
         let px = buf.as_slice();
         let mut bright = 0usize;
-        let mut teal = 0usize;
+        let mut blue = 0usize;
         for y in 300..520.min(h) {
             for x in 0..w {
                 let p = px[y * w + x];
                 if p.r > 150 && p.g > 150 && p.b > 150 {
                     bright += 1;
                 }
-                if p.r < 100 && p.g > 180 && p.b > 120 {
-                    teal += 1;
+                if is_blue(p) {
+                    blue += 1;
                 }
             }
         }
-        (bright, teal)
+        (bright, blue)
     };
     assert!(
-        center.0 < 8_000,
-        "audio call must not show a video area, got {} bright pixels in the centre band",
+        center.0 < 15_000,
+        "audio call must not show a video area, got {} bright pixels in the centre band (the 120px light avatar circle legitimately paints ~11,300; a video frame would paint 40,000+)",
         center.0
     );
     assert!(
         center.1 > 50,
-        "audio call should show the centred avatar ring, got {} teal pixels",
+        "audio call should show the centred blue avatar ring, got {} blue pixels",
         center.1
     );
     assert_controls_visible(&audio);

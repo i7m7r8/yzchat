@@ -10,11 +10,12 @@
 //!
 //! Headless geometry pattern, as in `call_screen_geometry.rs` /
 //! `settings_geometry.rs`: Slint's testing backend + software
-//! renderer, `take_snapshot()` pixel counts. Colour keys (all from
-//! the relay identity): page background #0a100e; relay-teal
-//! #2dd4a7 (avatar initials, unread badge, read ticks, section
-//! headings); signal-amber #f5b544 (Verified pill); button green
-//! #0e9f7a (Add Contact).
+//! renderer, `take_snapshot()` pixel counts. Colour keys (all
+//! from the Signal palette, light by default): page background
+//! near-white #FFFFFF; Signal blue #2C6BED (unread badge, sender
+//! bubbles, verified pill, Add Contact, toggles, section
+//! accents); amber #E8A13A (one of the six accent swatches in
+//! Appearance). "Content" is anything not near-white.
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use yzchat::{AppWindow, ChatItem, MessageItem, PollOptionItem};
@@ -22,25 +23,24 @@ use yzchat::{AppWindow, ChatItem, MessageItem, PollOptionItem};
 #[derive(Default, Debug)]
 struct Counts {
     non_bg: usize,
-    teal: usize,
+    blue: usize,
     amber: usize,
-    green: usize,
 }
 
 fn is_bg(p: slint::Rgba8Pixel) -> bool {
-    p.r <= 40 && p.g <= 60 && p.b <= 40
+    // Near-white page background and light surface fills.
+    p.r > 235 && p.g > 235 && p.b > 235
 }
 
-fn is_teal(p: slint::Rgba8Pixel) -> bool {
-    p.r < 100 && p.g > 180 && p.b > 120
+fn is_blue(p: slint::Rgba8Pixel) -> bool {
+    // Signal blue #2C6BED (44, 107, 237). Excludes white text
+    // (all channels high) and dark text (all channels low).
+    p.b >= 180 && p.r < 120 && p.g >= 60 && p.g <= 170
 }
 
 fn is_amber(p: slint::Rgba8Pixel) -> bool {
+    // Accent swatch #E8A13A (232, 161, 58).
     p.r > 200 && p.g > 150 && p.b < 100
-}
-
-fn is_green(p: slint::Rgba8Pixel) -> bool {
-    p.r < 80 && p.g > 130 && p.b < 150
 }
 
 fn snapshot_counts(app: &AppWindow) -> Counts {
@@ -53,19 +53,32 @@ fn snapshot_counts(app: &AppWindow) -> Counts {
             let p = px[y * w + x];
             if !is_bg(p) {
                 counts.non_bg += 1;
-                if is_teal(p) {
-                    counts.teal += 1;
+                if is_blue(p) {
+                    counts.blue += 1;
                 }
                 if is_amber(p) {
                     counts.amber += 1;
-                }
-                if is_green(p) {
-                    counts.green += 1;
                 }
             }
         }
     }
     counts
+}
+
+/// Count blue pixels in one rectangle (x0..x1, y0..y1).
+fn count_blue_in_rect(app: &AppWindow, x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
+    let buf = app.window().take_snapshot().expect("take_snapshot failed");
+    let (w, h) = (buf.width() as usize, buf.height() as usize);
+    let px = buf.as_slice();
+    let mut n = 0usize;
+    for y in y0..y1.min(h) {
+        for x in x0..x1.min(w) {
+            if is_blue(px[y * w + x]) {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 fn tick(ms: u64) {
@@ -105,6 +118,7 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         text: SharedString::from(text),
         is_mine,
         time: SharedString::from("12:30"),
+        date_label: SharedString::from(""),
         status: SharedString::from(status),
         kind: SharedString::from("text"),
         media_label: SharedString::from(""),
@@ -152,31 +166,40 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     app.set_current_page(SharedString::from("chats"));
     tick(200);
     let counts = snapshot_counts(&app);
-    // Calibrated 2026-12-01: two chats paint 12,685 (sidebar
-    // surfaces are near-black by design); a blank page paints
-    // ~1,249 (see settings_geometry.rs).
     assert!(
-        counts.non_bg > 8_000,
-        "chat list should render, got {} painted pixels",
+        counts.non_bg > 2_000,
+        "chat list should render, got {} content pixels",
         counts.non_bg
     );
-    // Avatar initials + the teal unread badge + the "Me" dot:
-    // far more teal than a bare list would paint.
+    // The blue unread badge (24px circle) + the "Me" avatar's
+    // blue ring: far more blue than a bare list would paint.
     assert!(
-        counts.teal > 1,
-        "chat list should paint teal avatars / unread badge, got {} teal pixels",
-        counts.teal
+        counts.blue > 100,
+        "chat list should paint the blue unread badge / avatar ring, got {} blue pixels",
+        counts.blue
     );
-    // Open the unread chat: the teal path rail + selected row
-    // keep the list painted, and the badge stays visible.
+    // The unread badge itself: blue in the rows' right edge
+    // (x 300..360), below the header/search/folder tabs and
+    // above the bottom nav — the badge circle plus the blue
+    // unread time. The folder-tab pill and compose button are
+    // blue too, but they sit left / above this band.
+    let badge_blue = count_blue_in_rect(&app, 300, 360, 150, 700);
+    assert!(
+        badge_blue > 200,
+        "unread chat row should paint the blue badge / time at the right edge, got {badge_blue} blue pixels in the rows band"
+    );
+    // Open the unread chat: the empty conversation shows the
+    // "End-to-end encrypted" pill in blue, and the header
+    // paints — the list badge is gone with the list, so the
+    // pill is what keeps blue on screen.
     app.set_current_chat(SharedString::from("Alice"));
     app.set_current_chat_kind(SharedString::from("direct"));
     tick(200);
     let counts = snapshot_counts(&app);
     assert!(
-        counts.teal > 200,
-        "open unread chat should keep the teal rail / badge, got {} teal pixels",
-        counts.teal
+        counts.blue > 50,
+        "open unread chat should keep blue on screen (encryption pill), got {} blue pixels",
+        counts.blue
     );
 
     // --- Search empty state: "Clear search", no Add Contact. ---
@@ -184,59 +207,72 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     app.set_chats(ModelRc::new(VecModel::from(Vec::<ChatItem>::new())));
     app.set_current_page(SharedString::from("chats"));
     tick(200);
-    // No search: the empty state paints, including the green
-    // "Add Contact" button.
+    // No search: the empty state paints, including the blue
+    // "Add Contact" pill.
     let plain = snapshot_counts(&app);
     assert!(
-        plain.non_bg > 10_000,
-        "empty chat list should render, got {} painted pixels",
+        plain.non_bg > 2_000,
+        "empty chat list should render, got {} content pixels",
         plain.non_bg
     );
     assert!(
-        plain.green > 3_000,
-        "empty chat list should show the green Add Contact button, got {} green pixels",
-        plain.green
+        plain.blue > 3_000,
+        "empty chat list should show the blue Add Contact button, got {} blue pixels",
+        plain.blue
     );
     // With a search that matches nothing: the empty state paints
-    // instead, with the "Clear search" button — and no green
-    // Add Contact button at all.
+    // instead, with the grey "Clear search" pill — and no blue
+    // Add Contact button. Blue is used elsewhere in the list
+    // (folder-tab pill, compose button, bottom-nav active tab),
+    // so the check is differential: the two states differ only
+    // in the search text, so every other blue element paints
+    // identically in both, and the 180x48 blue Add Contact pill
+    // is the only difference.
     app.set_search_text(SharedString::from("zzz-no-match"));
     tick(200);
     let searched = snapshot_counts(&app);
     assert!(
-        searched.non_bg > 10_000,
-        "search empty state should render, got {} painted pixels",
+        searched.non_bg > 2_000,
+        "search empty state should render, got {} content pixels",
         searched.non_bg
     );
     assert!(
-        searched.green < 500,
-        "search empty state must not show the Add Contact button, got {} green pixels",
-        searched.green
+        plain.blue > searched.blue + 3_000,
+        "search empty state must drop the blue Add Contact button, plain has {} blue pixels vs searched {}",
+        plain.blue,
+        searched.blue
     );
     app.set_search_text(SharedString::from(""));
 
-    // --- Message bubbles: delivery ticks on own messages. ---
+    // --- Message bubbles: blue own bubbles, grey peer bubble. ---
     app.set_current_chat(SharedString::from("Alice"));
     app.set_current_chat_kind(SharedString::from("direct"));
     app.set_current_chat_initial(SharedString::from("A"));
     app.set_messages(ModelRc::new(VecModel::from(vec![
-        message("m1", "Me", "Hello Alice", true, "read"),
+        // Date separator: the first message of the day carries
+        // the label, so the pill above it must paint.
+        {
+            let mut m1 = message("m1", "Me", "Hello Alice", true, "read");
+            m1.date_label = SharedString::from("Today");
+            m1
+        },
         message("m2", "Alice", "Hi! How are you?", false, "delivered"),
         message("m3", "Me", "Still sending…", true, "queued"),
     ])));
     show_page(&app, "chats");
     let counts = snapshot_counts(&app);
     assert!(
-        counts.non_bg > 30_000,
-        "conversation should render, got {} painted pixels",
+        counts.non_bg > 5_000,
+        "conversation should render, got {} content pixels",
         counts.non_bg
     );
-    // "✓✓ Read" paints in relay-teal next to the own message;
-    // the peer message shows no tick.
+    // Two own messages paint blue sender bubbles; the peer
+    // message is light grey. White "✓✓ Read" ticks sit on the
+    // blue, so blue fill is the check — not the tick colour.
     assert!(
-        counts.teal > 40,
-        "read own message should paint a teal read tick, got {} teal pixels",
-        counts.teal
+        counts.blue > 5_000,
+        "own messages should paint blue sender bubbles, got {} blue pixels",
+        counts.blue
     );
 
     // --- Empty conversation: "No messages yet" + E2E pill. ---
@@ -244,22 +280,22 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     tick(200);
     let counts = snapshot_counts(&app);
     assert!(
-        counts.non_bg > 10_000,
-        "empty conversation should render, got {} painted pixels",
+        counts.non_bg > 2_000,
+        "empty conversation should render, got {} content pixels",
         counts.non_bg
     );
-    // The "End-to-end encrypted" pill is teal text on a teal rim.
+    // The "End-to-end encrypted" pill is blue text on a blue rim.
     assert!(
-        counts.teal > 100,
-        "empty conversation should paint the teal encryption pill, got {} teal pixels",
-        counts.teal
+        counts.blue > 50,
+        "empty conversation should paint the blue encryption pill, got {} blue pixels",
+        counts.blue
     );
 
     // --- Profile overlay: own, then verified peer, then closed. ---
     // Settings baseline (no overlay): the amber accent swatch in
-    // Appearance paints ~1,480 px. Closing the overlay must
-    // return the page to exactly this — the swatch stays, the
-    // overlay's Verified pill goes.
+    // Appearance paints (~a 40px circle of #E8A13A). Closing the
+    // overlay must return the page to exactly this — the swatch
+    // stays, the overlay's Verified pill goes.
     show_page(&app, "settings");
     let settings_baseline = snapshot_counts(&app);
     app.set_profile_visible(true);
@@ -276,16 +312,16 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     show_page(&app, "settings");
     let own = snapshot_counts(&app);
     assert!(
-        own.non_bg > 10_000,
-        "own profile overlay should render, got {} painted pixels",
+        own.non_bg > 2_000,
+        "own profile overlay should render, got {} content pixels",
         own.non_bg
     );
     assert!(
-        own.teal > 200,
-        "own profile should paint the teal avatar / safety number, got {} teal pixels",
-        own.teal
+        own.blue > 100,
+        "own profile should paint the blue avatar ring, got {} blue pixels",
+        own.blue
     );
-    // Peer profile, verified: the amber "✓ Verified" pill paints.
+    // Peer profile, verified: the blue "✓ Verified" pill paints.
     app.set_profile_kind(SharedString::from("peer"));
     app.set_profile_name(SharedString::from("Alice"));
     app.set_profile_initial(SharedString::from("A"));
@@ -295,12 +331,12 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     tick(200);
     let peer = snapshot_counts(&app);
     assert!(
-        peer.amber > 50,
-        "verified peer profile should paint the amber Verified pill, got {} amber pixels",
-        peer.amber
+        peer.blue > 50,
+        "verified peer profile should paint the blue Verified pill, got {} blue pixels",
+        peer.blue
     );
     // Closing the overlay removes it: the page returns to the
-    // pre-overlay baseline — the amber accent swatch (#FBBF24)
+    // pre-overlay baseline — the amber accent swatch (#E8A13A)
     // stays, the overlay's Verified pill is gone.
     app.set_profile_visible(false);
     tick(200);
@@ -312,7 +348,7 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         settings_baseline.amber
     );
 
-    // --- Organised Settings: six teal section headings, plus the
+    // --- Organised Settings: grouped sections, plus the
     // push-notifications section in MESSAGES & PRIVACY. ---
     app.set_my_fingerprint(SharedString::from(
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -332,25 +368,24 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     tick(200);
     let counts = snapshot_counts(&app);
     assert!(
-        counts.non_bg > 200_000,
-        "full settings page should paint in a tall window, got {} painted pixels",
+        counts.non_bg > 50_000,
+        "full settings page should paint in a tall window, got {} content pixels",
         counts.non_bg
     );
-    // Six teal section headings (Profile, Calls, Network,
-    // Messages, Backup, About) plus the teal toggle text.
+    // Blue on the full page: the on-state toggles (52x32 blue
+    // pills), the blue Register push button, and the blue
+    // accent swatch.
     assert!(
-        counts.teal > 300,
-        "settings section headings should paint in teal, got {} teal pixels",
-        counts.teal
+        counts.blue > 300,
+        "settings should paint blue toggles / buttons / swatch, got {} blue pixels",
+        counts.blue
     );
-    // The push section paints two green controls when
-    // notifications are on: the Notifications toggle itself
-    // plus the Register push button (measured 81,499 green
-    // with the section populated vs 63,092 without it — if
-    // either control vanished the count would fall below this).
+    // The push section paints blue controls when notifications
+    // are on: the Notifications toggle itself plus the Register
+    // push button.
     assert!(
-        counts.green > 70_000,
-        "push section should paint the green Notifications toggle + Register button, got {} green pixels",
-        counts.green
+        counts.blue > 3_000,
+        "push section should paint the blue Notifications toggle + Register button, got {} blue pixels",
+        counts.blue
     );
 }

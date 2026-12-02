@@ -236,6 +236,53 @@ pub fn format_time(millis: u64) -> String {
     format!("{hours:02}:{minutes:02}")
 }
 
+/// UTC day number for Unix `millis` (days since 1970-01-01).
+fn day_number(millis: u64) -> i64 {
+    i64::try_from(millis / 86_400_000).unwrap_or(i64::MAX)
+}
+
+/// Civil (year, month, day) for a UTC day number — Howard
+/// Hinnant's algorithm, no date crate needed.
+fn civil_date(day_number: i64) -> (i64, u32, u32) {
+    let z = day_number + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    // Both are provably in range (day 1..=31, month 1..=12);
+    // the fallbacks are unreachable but keep clippy happy.
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Short month names for date-separator labels.
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Date-separator label for a message, given the previous
+/// message's UTC day (`None` for the first message). Empty when
+/// the message falls on the same day as the previous one —
+/// Slint shows the pill only for a non-empty label.
+fn date_label_for(sent_millis: u64, prev_day: Option<i64>, now_millis: u64) -> String {
+    let day = day_number(sent_millis);
+    if prev_day == Some(day) {
+        return String::new();
+    }
+    let today = day_number(now_millis);
+    if day == today {
+        return "Today".to_string();
+    }
+    if day == today - 1 {
+        return "Yesterday".to_string();
+    }
+    let (year, month, d) = civil_date(day);
+    format!("{} {} {}", d, MONTH_NAMES[(month - 1) as usize], year)
+}
+
 // ---------------------------------------------------------------------------
 // Identity persistence
 // ---------------------------------------------------------------------------
@@ -4929,6 +4976,7 @@ fn message_item_for(
     failed_reactions: &HashSet<String>,
     playing_id: Option<&str>,
     video_note_playing_id: Option<&str>,
+    date_label: String,
 ) -> MessageItem {
     let media = record
         .media_id
@@ -4987,6 +5035,7 @@ fn message_item_for(
         text: SharedString::from(text),
         is_mine,
         time: SharedString::from(format_time(record.sent_millis)),
+        date_label: SharedString::from(date_label),
         status: SharedString::from(record.status.clone()),
         kind: SharedString::from(record.kind.clone()),
         media_label: SharedString::from(media_label_text),
@@ -5046,15 +5095,20 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()));
+    let now = now_millis();
+    let mut prev_day: Option<i64> = None;
     let items: Vec<MessageItem> = records
         .into_iter()
         .map(|record| {
+            let label = date_label_for(record.sent_millis, prev_day, now);
+            prev_day = Some(day_number(record.sent_millis));
             message_item_for(
                 state,
                 &record,
                 &failed_reactions,
                 playing_id.as_deref(),
                 video_note_playing_id.as_deref(),
+                label,
             )
         })
         .collect();
@@ -15245,6 +15299,28 @@ mod tests {
     fn format_time_looks_right() {
         assert_eq!(format_time(0), "00:00");
         assert_eq!(format_time(3_661_000), "01:01");
+    }
+
+    #[test]
+    fn date_label_for_groups_by_day() {
+        // 1970-01-01 is day 0; with "now" on day 2 it formats
+        // as a plain date (neither today nor yesterday).
+        assert_eq!(civil_date(0), (1970, 1, 1));
+        assert_eq!(date_label_for(0, None, 2 * 86_400_000), "1 Jan 1970");
+        // A fixed "now" (2026-12-02 12:00 UTC = day 20789:
+        // 1796212800 s / 86400 = 20789.5).
+        let now = 20_789 * 86_400_000 + 12 * 3_600_000;
+        assert_eq!(date_label_for(now, None, now), "Today");
+        assert_eq!(
+            date_label_for(now, Some(day_number(now)), now),
+            "",
+            "same day as the previous message: no separator"
+        );
+        assert_eq!(date_label_for(now - 86_400_000, None, now), "Yesterday");
+        assert_eq!(
+            date_label_for(now - 2 * 86_400_000, None, now),
+            "30 Nov 2026"
+        );
     }
 
     #[test]

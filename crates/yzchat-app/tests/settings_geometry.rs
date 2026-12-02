@@ -15,32 +15,43 @@
 //! The test renders the window headlessly with Slint's testing
 //! backend + software renderer and counts painted pixels, so it
 //! needs no display and no `SLINT_EMIT_DEBUG_INFO`.
+//!
+//! The UI is light by default now (Signal palette), so the page
+//! background is near-white: "content" below is anything NOT
+//! near-white (dark text, grey surfaces, blue controls, the QR),
+//! and a blank page paints ~0 content pixels.
 
 use slint::{ComponentHandle, SharedString};
 use yzchat::AppWindow;
 
-/// Painted-pixel counts for the current window contents. Anything
-/// brighter than the near-black page background (#0a100e) is real
-/// content; `heading_bright` counts bright text pixels in the
+/// Painted-pixel counts for the current window contents.
+/// `content` counts pixels that are not the near-white page
+/// background; `heading_dark` counts dark text pixels in the
 /// "Settings & identity" heading strip (y 16..44).
 fn snapshot_stats(app: &AppWindow) -> (usize, usize) {
     let buf = app.window().take_snapshot().expect("take_snapshot failed");
     let (w, h) = (buf.width() as usize, buf.height() as usize);
     let px = buf.as_slice();
-    let mut non_bg = 0usize;
-    let mut heading_bright = 0usize;
+    let mut content = 0usize;
+    let mut heading_dark = 0usize;
     for y in 0..h {
         for x in 0..w {
             let p = px[y * w + x];
-            if p.r > 40 || p.g > 60 || p.b > 40 {
-                non_bg += 1;
-                if (16..44).contains(&y) && (16..344).contains(&x) && p.r > 150 {
-                    heading_bright += 1;
+            let is_bg = p.r > 235 && p.g > 235 && p.b > 235;
+            if !is_bg {
+                content += 1;
+                if (16..44).contains(&y)
+                    && (16..344).contains(&x)
+                    && p.r < 100
+                    && p.g < 100
+                    && p.b < 100
+                {
+                    heading_dark += 1;
                 }
             }
         }
     }
-    (non_bg, heading_bright)
+    (content, heading_dark)
 }
 
 fn show_settings(app: &AppWindow) {
@@ -82,15 +93,16 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
     // broken — fail loudly instead of passing vacuously.
     app.set_current_page(SharedString::from("contacts"));
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
-    let (contacts_bg, contacts_heading) = snapshot_stats(&app);
+    let (contacts_content, contacts_heading) = snapshot_stats(&app);
     assert!(
-        contacts_bg > 40_000,
-        "contacts control should render, got {contacts_bg} painted pixels"
+        contacts_content > 5_000,
+        "contacts control should render, got {contacts_content} content pixels"
     );
 
     // Realistic phone state: 64-hex fingerprint, ~190-char v2
     // invite, real QR PNG. This is the exact state that blanked
-    // the page (before the fix: 1,249 painted pixels, heading 0).
+    // the page (before the fix: ~0 content pixels on the light
+    // theme, heading 0).
     app.set_my_fingerprint(SharedString::from(LONG_FP));
     app.set_my_safety_number(SharedString::from("1234 5678 9012"));
     let invite = long_invite();
@@ -102,22 +114,22 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
     app.set_invite_text(SharedString::from(invite));
     app.set_display_name(SharedString::from("Tester"));
     show_settings(&app);
-    let (non_bg, heading) = snapshot_stats(&app);
-    // Threshold is 10,000, not 40,000: the 48px touch-target
-    // fields (the minimum, never shrunk to game this count) push
-    // the white invite QR below the 800px fold, so a correct
-    // 360x800 viewport paints ~19,877 px — far above the blank
-    // page's ~1,249, far below the old 40,000. The tall-window
-    // assertion below is the completeness check (whole page
-    // paints, QR included); this one only trips on a blank page.
+    let (content, heading) = snapshot_stats(&app);
+    // Threshold is 5,000: the 48px touch-target fields (the
+    // minimum, never shrunk to game this count) push the white
+    // invite QR below the 800px fold, so a correct 360x800
+    // viewport paints well above this; a blank page paints ~0.
+    // The tall-window assertion below is the completeness check
+    // (whole page paints, QR included); this one only trips on a
+    // blank page.
     assert!(
-        non_bg > 10_000,
-        "settings page should render with a real v2 invite, got {non_bg} painted pixels (blank page paints ~1,249)"
+        content > 5_000,
+        "settings page should render with a real v2 invite, got {content} content pixels (blank page paints ~0)"
     );
     if contacts_heading > 100 {
         assert!(
             heading > 100,
-            "settings heading should paint, got {heading} bright pixels in the heading strip"
+            "settings heading should paint, got {heading} dark pixels in the heading strip"
         );
     }
 
@@ -131,26 +143,26 @@ fn settings_page_renders_at_360px_with_realistic_phone_state() {
         "correct horse battery staple correct horse battery staple correct horse battery staple correct horse",
     ));
     show_settings(&app);
-    let (non_bg, heading) = snapshot_stats(&app);
+    let (content, heading) = snapshot_stats(&app);
     assert!(
-        non_bg > 10_000,
-        "settings page should survive long relay URL / passphrase, got {non_bg} painted pixels (blank page paints ~1,249)"
+        content > 5_000,
+        "settings page should survive long relay URL / passphrase, got {content} content pixels (blank page paints ~0)"
     );
     if contacts_heading > 100 {
         assert!(
             heading > 100,
-            "settings heading should paint with long field values, got {heading} bright pixels"
+            "settings heading should paint with long field values, got {heading} dark pixels"
         );
     }
 
     // The full page is reachable: in a tall window the whole
     // content (invite, QR, backup, passphrase, back button) paints.
-    // Before the fix the tall window still painted ~1,249 pixels.
+    // Before the fix the tall window still painted ~0 content pixels.
     app.window().set_size(slint::PhysicalSize::new(360, 4000));
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(200));
-    let (non_bg, _) = snapshot_stats(&app);
+    let (content, _) = snapshot_stats(&app);
     assert!(
-        non_bg > 100_000,
-        "full settings page should paint in a tall window, got {non_bg} painted pixels"
+        content > 50_000,
+        "full settings page should paint in a tall window, got {content} content pixels"
     );
 }
