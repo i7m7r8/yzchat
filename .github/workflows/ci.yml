@@ -97,7 +97,12 @@ jobs:
             SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "ndk;27.2.12479018"
+          # `platforms;android-34` too: the Slint Android backend's
+          # build script (i-slint-backend-android-activity) finds
+          # android.jar at build time and fails with "No Android
+          # platforms found" without it — `cargo check -p yzchat-app`
+          # below runs that build script.
+          "$SDKMANAGER" "ndk;27.2.12479018" "platforms;android-34"
       - name: Point cc-rs at the NDK toolchain
         run: |
           NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -110,13 +115,18 @@ jobs:
           echo "CC_armv7_linux_androideabi=$NDK/armv7a-linux-androideabi33-clang" >> "$GITHUB_ENV"
           echo "AR_armv7_linux_androideabi=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$NDK/armv7a-linux-androideabi33-clang" >> "$GITHUB_ENV"
-      # Cross-check the non-UI layers for Android. The Slint app also
-      # packages as a real Android APK — see the android-apk job below.
-      # `cargo check` only — no Gradle, no Kotlin, no Java.
-      - run: cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -p yzchat-media --target aarch64-linux-android
+      # Cross-check for Android. This MUST include the app crate
+      # (`yzchat-app`) and the push crate (`yzchat-push`): run #233
+      # proved the gap — the APK job's `cargo ndk build` failed on
+      # 4 JNI type errors in `yzchat-app/src/push.rs` that no earlier
+      # job caught, because this job only checked the non-UI layers.
+      # The Slint app also packages as a real Android APK — see the
+      # android-apk job below. `cargo check` only — no Gradle, no
+      # Kotlin, no Java.
+      - run: cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -p yzchat-media -p yzchat-push -p yzchat-app --target aarch64-linux-android
       # Same check for armv7 (armeabi-v7a): the 32-bit target catches
       # pointer-size / alignment assumptions the 64-bit check cannot.
-      - run: cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -p yzchat-media --target armv7-linux-androideabi
+      - run: cargo check -p yzchat-crypto -p yzchat-p2p -p yzchat-store -p yzchat-messaging -p yzchat-media -p yzchat-push -p yzchat-app --target armv7-linux-androideabi
 
   android-apk:
     name: Android APK (aarch64, release)
