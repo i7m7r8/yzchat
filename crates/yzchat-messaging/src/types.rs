@@ -43,6 +43,14 @@ pub enum MessageKind {
         /// Duration in seconds.
         duration_secs: u64,
     },
+    /// Round video message (VP8, Telegram-style video note).
+    /// Rendered as a circle, not a rectangle.
+    VideoNote {
+        /// Media record id / BLAKE3 hash.
+        media_id: String,
+        /// Duration in seconds.
+        duration_secs: u64,
+    },
     /// File attachment.
     File {
         /// Original file name.
@@ -82,6 +90,17 @@ pub enum DeliveryStatus {
     Failed,
 }
 
+/// Where a forwarded message originally came from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardInfo {
+    /// Peer id of the original sender.
+    pub from_peer_id: String,
+    /// Display name of the original sender.
+    pub from_name: String,
+    /// Unix millis when the original was sent.
+    pub original_sent_millis: u64,
+}
+
 /// A message.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Message {
@@ -101,6 +120,19 @@ pub struct Message {
     pub sent_millis: u64,
     /// Delivery status (for outgoing messages).
     pub status: DeliveryStatus,
+    /// Unix millis of the last edit, if the message was edited.
+    /// `#[serde(default)]` so messages stored before editing
+    /// existed still deserialize (as never edited).
+    #[serde(default)]
+    pub edited_millis: Option<u64>,
+    /// Original source, if this message was forwarded from
+    /// another conversation. `#[serde(default)]` for old messages.
+    #[serde(default)]
+    pub forwarded_from: Option<ForwardInfo>,
+    /// Unix millis when this message expires (disappearing
+    /// messages), if any. `#[serde(default)]` for old messages.
+    #[serde(default)]
+    pub expires_at_millis: Option<u64>,
 }
 
 impl Message {
@@ -116,6 +148,9 @@ impl Message {
             reactions: Vec::new(),
             sent_millis: crate::now_millis(),
             status: DeliveryStatus::Queued,
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
         }
     }
 
@@ -157,6 +192,12 @@ impl Message {
             reactions: Vec::new(),
             sent_millis: record.sent_millis,
             status: DeliveryStatus::Queued,
+            edited_millis: record.edited_millis,
+            forwarded_from: record
+                .forwarded_from
+                .as_ref()
+                .and_then(|encoded| serde_json::from_str(encoded).ok()),
+            expires_at_millis: record.expires_at_millis,
         })
     }
 }
@@ -199,6 +240,13 @@ pub struct Group {
     pub members: Vec<String>,
     /// Admin peer ids.
     pub admins: Vec<String>,
+    /// Owner peer id (group creator). The owner outranks admins:
+    /// only the owner can transfer ownership or remove admins.
+    /// `#[serde(default)]` so groups created before owners were
+    /// tracked still deserialize (as ownerless; the oldest admin
+    /// acts as owner).
+    #[serde(default)]
+    pub owner_id: Option<String>,
     /// Whether this is a broadcast channel.
     pub is_channel: bool,
 }
@@ -243,6 +291,9 @@ mod tests {
             media_id: None,
             sent_millis: 1234,
             status: "queued".to_string(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
         }
     }
 
