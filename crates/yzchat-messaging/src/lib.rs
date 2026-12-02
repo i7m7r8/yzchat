@@ -22,25 +22,63 @@
 //! - Delivery / read receipts, typing indicators, offline queue.
 //!
 //! Message editing / deletion propagation and disappearing messages
-//! are future work.
+//! are implemented in `edit`, `delete`, `pins` and `disappearing` (Telegram
+//! round, 2026-12-02).
 
+pub mod channels;
+pub mod delete;
+pub mod disappearing;
+pub mod drafts;
+pub mod edit;
 pub mod envelope;
+pub mod folders;
+pub mod forward;
 pub mod group;
+pub mod location;
 pub mod media;
+pub mod pins;
+pub mod polls;
 pub mod queue;
+pub mod roles;
+pub mod saved;
+pub mod schedule;
 pub mod session;
 pub mod transfer;
 pub mod types;
 
+pub use disappearing::{
+    assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
+    timer_for, DISAPPEARING_TIMER_PRESETS_SECS, MAX_DISAPPEARING_TIMER_SECS,
+};
 pub use envelope::{decrypt_envelope, encrypt_envelope, envelope_aad, Envelope, ReactionFrame};
+pub use folders::{
+    archive_conversation, delete_folder, list_archived, list_folders, move_conversation,
+    rename_folder, validate_folder_name, FolderSummary, FOLDER_NAME_MAX_LEN,
+};
 pub use group::GroupSession;
+pub use location::{
+    LiveLocationShare, LiveLocationTracker, LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND,
+    MAX_LOCATION_ACCURACY_METERS,
+};
 pub use media::{
     decrypt_media_frame, derive_group_media_key, derive_media_key, encrypt_media_frame,
     media_frame_aad, MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW,
 };
+pub use polls::{
+    apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote, close_poll,
+    create_poll, percentages, tally, total_ballots, voter_choices, PollOutcome, MAX_POLL_OPTIONS,
+    MAX_POLL_OPTION_CHARS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS,
+};
 pub use queue::OfflineQueue;
+pub use saved::{
+    ensure_saved_conversation, get_saved_conversation, list_saved, send_to_saved,
+    SAVED_MESSAGES_TITLE,
+};
 pub use session::{HandledFrame, MessagingSession};
-pub use transfer::{chunk_media, reassemble_media, Chunk, FileTransfer, Reassembler, CHUNK_SIZE};
+pub use transfer::{
+    chunk_media, reassemble_media, Chunk, DownloadState, FileTransfer, Reassembler, ResumeState,
+    TransferProgress, CHUNK_SIZE, MAX_CHUNKS, MAX_FILE_BYTES,
+};
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
     TypingIndicator,

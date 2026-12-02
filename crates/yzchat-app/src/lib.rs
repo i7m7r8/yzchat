@@ -32,7 +32,7 @@ use std::time::Duration;
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use slint::{Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
+use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
@@ -47,12 +47,15 @@ use yzchat_media::webrtc::{
 };
 #[cfg(target_os = "android")]
 use yzchat_media::ChannelScreenCapture;
+use yzchat_media::{bundled_gifs, VideoNoteRecorder};
 use yzchat_media::{
-    create_camera_back, platform_video_caps, resolve_video_tier, tier_for_quality,
-    video_config_for_tier, AudioDevice, CallSession, CallSignaling, CallState, IceConfig,
-    MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats,
-    RemoteTrackSink, TurnConfig, VideoCapture, VideoConfig, VideoQuality,
+    create_camera_back, i420_to_rgba_frame, platform_video_caps, resolve_video_tier,
+    tier_for_quality, video_config_for_tier, AudioDevice, CallSession, CallSignaling, CallState,
+    IceConfig, MediaKind, MediaPipeline, OpusAudio, PeerConnection, PipelineConfig, PipelineStats,
+    RemoteTrackSink, TurnConfig, VideoCapture, VideoConfig, VideoFrame, VideoNotePlayer,
+    VideoNotePlayerState, VideoQuality,
 };
+use yzchat_messaging::location::LiveLocationShare;
 use yzchat_messaging::{
     Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
     Receipt, TypingIndicator,
@@ -64,8 +67,9 @@ use yzchat_p2p::{
 };
 use yzchat_push::{PushEndpoint, PushManager, WakeOutcome};
 use yzchat_store::records::{
-    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, PendingGroupDeliveryRecord,
-    PendingReactionRecord, SettingsRecord,
+    ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord,
+    PendingGroupDeliveryRecord, PendingReactionRecord, ScheduledMessageRecord, SettingsRecord,
+    BUILTIN_EMOJI, BUILTIN_EMOJI_SET_ID,
 };
 use yzchat_store::Store;
 
@@ -1222,6 +1226,9 @@ enum NodeRequest {
         addr: iroh::EndpointAddr,
         conversation_id: Uuid,
         text: String,
+        /// Disappearing-message expiry for this message, if the
+        /// conversation's timer is on. `None` means no expiry.
+        expires_at_millis: Option<u64>,
         done: tokio::sync::oneshot::Sender<Option<String>>,
     },
     /// Send a handshake frame to a peer over the node, with the
@@ -1505,6 +1512,65 @@ pub struct AppState {
     last_mdns_check_millis: Mutex<u64>,
     /// Last time the mDNS status snapshot was taken (millis).
     last_mdns_status_check_millis: Mutex<u64>,
+    /// Live-location shares in progress (ours and peers'), in
+    /// memory only: a share ends on restart by design, and
+    /// coordinates are never persisted or logged (see
+    /// `yzchat_messaging::location`).
+    location_tracker: Mutex<yzchat_messaging::location::LiveLocationTracker>,
+    /// The GPS fix the user last fetched with "Use my location",
+    /// if any. The share handler only applies it when the
+    /// coordinates in the fields still match it (see
+    /// [`yzchat_messaging::location::LocationFix::matches`]) —
+    /// editing the fields after a fix falls back to manual, so a
+    /// fix can never silently become a different position.
+    /// Cleared after a share is sent.
+    pending_location_fix: Mutex<Option<yzchat_messaging::location::LocationFix>>,
+    /// Last time due scheduled messages were sent (millis).
+    last_scheduled_flush_millis: Mutex<u64>,
+    /// Last time expired disappearing messages were swept (millis).
+    last_disappearing_sweep_millis: Mutex<u64>,
+    /// Message id being edited, if the composer holds an edit
+    /// instead of a new message. Set by the Edit action, cleared
+    /// on send or cancel.
+    editing_message_id: Mutex<Option<String>>,
+    /// Message id awaiting a forward target, if the user picked
+    /// Forward and has not chosen a chat yet. Set by the Forward
+    /// action, cleared once the forward is sent or cancelled.
+    forwarding_message_id: Mutex<Option<String>>,
+    /// Last time the composer draft was saved (millis), so typing
+    /// saves at most once per 500 ms.
+    last_draft_save_millis: Mutex<u64>,
+    /// In-progress incoming file downloads, keyed by transfer id:
+    /// (message id, bytes received, total bytes, last UI refresh
+    /// millis). The message row shows the progress from this map
+    /// until the transfer finalizes.
+    downloads: Mutex<HashMap<Uuid, (String, u64, u64, u64)>>,
+    /// Installed sticker packs (bundled + user-installed),
+    /// hydrated from the store at startup and persisted back on
+    /// install / uninstall (see `yzchat_media::StickerPackStore`).
+    sticker_packs: Mutex<yzchat_media::StickerPackStore>,
+    /// DHT discovery handle for global endpoint-id search, when
+    /// DHT is on. Cloned from the node when the node task starts;
+    /// `None` while DHT is off or before the node starts.
+    dht: Mutex<Option<yzchat_p2p::DhtDiscovery>>,
+    /// In-progress video-note recording (stop flag + start time),
+    /// mirroring `voice_recording`.
+    video_note_recording: Mutex<Option<VideoRecording>>,
+    /// Video-note playback in progress, if any (stop flag + the
+    /// message id being played, so the UI can show its state).
+    /// Mirrors `voice_playing`.
+    video_note_playing: Mutex<Option<VideoNotePlayback>>,
+    /// Current frame of the video note being played (message id,
+    /// decoded RGBA picture, progress 0.0..=1.0), so
+    /// `refresh_messages` can keep showing it when the message
+    /// list rebuilds.
+    video_note_frame: Mutex<Option<VideoNoteFrameState>>,
+    /// First-frame thumbnails of video notes, by media id, as
+    /// decoded RGBA pictures (not Slint images — see
+    /// [`VideoNoteFrameState`]), so the bubble shows a still
+    /// before playback without decoding the keyframe on every
+    /// message refresh.
+    video_note_thumbs: Mutex<HashMap<String, VideoFrame>>,
 }
 
 /// What the call screen shows about the current call's video:
@@ -1538,12 +1604,46 @@ struct VoiceRecording {
     started_millis: u64,
 }
 
+/// In-progress video-note recording: the same stop flag + start
+/// time as [`VoiceRecording`], for the camera thread.
+struct VideoRecording {
+    /// Set by the UI thread to stop the capture thread.
+    stop: Arc<AtomicBool>,
+    /// When the recording started (millis), for the on-screen timer.
+    started_millis: u64,
+}
+
 /// A voice-note playback in progress.
 struct VoicePlayback {
     /// Set by the UI thread to stop the playback thread.
     stop: Arc<AtomicBool>,
     /// Message id of the voice note being played.
     message_id: String,
+}
+
+/// A video-note playback in progress: the same stop-flag +
+/// message-id shape as [`VoicePlayback`], for the in-bubble
+/// player.
+struct VideoNotePlayback {
+    /// Set by the UI thread to stop the playback thread.
+    stop: Arc<AtomicBool>,
+    /// Message id of the video note being played.
+    message_id: String,
+}
+
+/// Current frame of the video note being played, for
+/// `refresh_messages`: the message id it belongs to, the decoded
+/// picture in RGBA form, and the playback progress 0.0..=1.0.
+/// The picture is a [`VideoFrame`], not a Slint image:
+/// `slint::Image` is not `Send`, so it must never live in
+/// `AppState` — the UI thread builds the image from the frame.
+struct VideoNoteFrameState {
+    /// Message id of the video note being played.
+    message_id: String,
+    /// Current decoded picture, in RGBA form.
+    frame: VideoFrame,
+    /// Playback progress 0.0..=1.0.
+    progress: f32,
 }
 
 /// A QR-code scan in progress (see [`wire_qr_scan`]).
@@ -1787,11 +1887,14 @@ impl AppState {
     /// encryption, node send, Sent marking). Returns `None` when the
     /// message was sent, or the error text. A transport failure
     /// after persistence leaves the message Queued in the store.
+    /// `expires_at_millis` is the disappearing-message expiry for
+    /// this message (`None` when the conversation's timer is off).
     fn send_text_via_node(
         &self,
         addr: &iroh::EndpointAddr,
         conversation_id: Uuid,
         text: &str,
+        expires_at_millis: Option<u64>,
     ) -> Option<String> {
         self.runtime.block_on(async {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -1799,6 +1902,7 @@ impl AppState {
                 addr: addr.clone(),
                 conversation_id,
                 text: text.to_string(),
+                expires_at_millis,
                 done: done_tx,
             };
             if self.node_tx.send(request).await.is_err() {
@@ -1881,6 +1985,19 @@ struct GroupKeyFrame {
     title: String,
     /// Group members (peer ids), so the receiver can list them.
     members: Vec<String>,
+    /// Whether this is a broadcast channel (only admins post).
+    /// `#[serde(default)]` so key frames from before channels
+    /// existed still parse (as a plain group).
+    #[serde(default)]
+    is_channel: bool,
+    /// Owner peer id, if the sender tracks one. `#[serde(default)]`
+    /// so old frames still parse (as ownerless).
+    #[serde(default)]
+    owner_id: Option<String>,
+    /// Admin peer ids. `#[serde(default)]` so old frames still
+    /// parse (as no admins).
+    #[serde(default)]
+    admins: Vec<String>,
 }
 
 /// App-layer group-message frame: a text message encrypted under
@@ -2429,7 +2546,12 @@ fn conversation_kind(state: &AppState, conversation_id: Uuid) -> Option<String> 
 /// Persist a text message locally as Queued (no ratchet session
 /// exists yet, so nothing can be sent — the message is kept, not
 /// dropped, and shows in the chat history).
-fn queue_text_locally(state: &AppState, conversation_id: Uuid, text: &str) {
+fn queue_text_locally(
+    state: &AppState,
+    conversation_id: Uuid,
+    text: &str,
+    expires_at_millis: Option<u64>,
+) {
     let record = MessageRecord {
         id: Uuid::now_v7().to_string(),
         conversation_id: conversation_id.to_string(),
@@ -2440,6 +2562,9 @@ fn queue_text_locally(state: &AppState, conversation_id: Uuid, text: &str) {
         media_id: None,
         sent_millis: now_millis(),
         status: "queued".to_string(),
+        edited_millis: None,
+        forwarded_from: None,
+        expires_at_millis,
     };
     if let Err(e) = state.store.put_message(&record) {
         warn!("could not queue message locally: {e}");
@@ -2460,6 +2585,18 @@ pub fn send_group_text_message(
     text: &str,
 ) -> anyhow::Result<()> {
     validate_text_message(text)?;
+    // Channels are admin-only: a subscriber's composer never
+    // sends. Legacy groups (no GroupRecord) stay open to all
+    // members — roles were never tracked for them.
+    if let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string()) {
+        if record.is_channel {
+            yzchat_messaging::channels::check_channel_post(&record, &state.local_peer_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        } else {
+            yzchat_messaging::roles::check_can_post(&record, &state.local_peer_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
     let (epoch, ciphertext) = state
         .session
         .encrypt_group_message(conversation_id, text.as_bytes())?;
@@ -2503,13 +2640,28 @@ pub fn send_group_text_message(
         media_id: None,
         sent_millis: now_millis(),
         status: if sent_any { "sent" } else { "queued" }.to_string(),
+        edited_millis: None,
+        forwarded_from: None,
+        // Group expiry is local only: the group frame carries
+        // text, not the record, so the receiver applies its own
+        // timer (if any) on receipt. The sender's copy expires
+        // on this timer either way.
+        expires_at_millis: yzchat_messaging::disappearing::timer_for(
+            &state.store,
+            &conversation_id.to_string(),
+        )
+        .ok()
+        .flatten()
+        .and_then(|secs| yzchat_messaging::disappearing::expiry_for(now_millis(), Some(secs))),
     })?;
     touch_conversation(state, conversation_id);
     Ok(())
 }
 
 /// Keep a stored group conversation record's member list in sync
-/// with the live group session after an add / remove.
+/// with the live group session after an add / remove. The
+/// `GroupRecord`'s member list is synced the same way (roles are
+/// kept — only the member list changes).
 fn sync_group_record_members(state: &AppState, group_id: Uuid, members: &[String]) {
     let Ok(mut conversations) = state.store.list_conversations() else {
         return;
@@ -2520,6 +2672,12 @@ fn sync_group_record_members(state: &AppState, group_id: Uuid, members: &[String
             if let Err(e) = state.store.put_conversation(conversation) {
                 warn!("could not update group record: {e}");
             }
+        }
+    }
+    if let Ok(Some(mut record)) = state.store.get_group_record(&group_id.to_string()) {
+        record.members = members.to_vec();
+        if let Err(e) = state.store.put_group_record(&record) {
+            warn!("could not update group role record: {e}");
         }
     }
 }
@@ -2542,6 +2700,17 @@ fn distribute_group_key_to_member(
     let addr = state
         .peer_addr(member_id)
         .ok_or_else(|| anyhow::anyhow!("no dialable address for {member_id}"))?;
+    // Roles + channel flag ride the key frame, so a member who
+    // learns the group from this frame also learns who may post:
+    // the key is redistributed on every membership change, so
+    // role changes propagate with the next rotation. A group with
+    // no record yet (legacy) sends the defaults: plain group, no
+    // owner, no admins.
+    let group_record = state
+        .store
+        .get_group_record(&group_id.to_string())
+        .ok()
+        .flatten();
     let frame = GroupKeyFrame {
         kind: "yzchat-group-key-v1".to_string(),
         group_id: group_id.to_string(),
@@ -2550,6 +2719,13 @@ fn distribute_group_key_to_member(
         sender: state.local_peer_id.clone(),
         title: record.title.clone(),
         members: record.members.clone(),
+        is_channel: group_record.as_ref().is_some_and(|group| group.is_channel),
+        owner_id: group_record
+            .as_ref()
+            .and_then(|group| group.owner_id.clone()),
+        admins: group_record
+            .as_ref()
+            .map_or_else(Vec::new, |group| group.admins.clone()),
     };
     let bytes = serde_json::to_vec(&frame)?;
     if !state.send_envelope(&addr, &bytes) {
@@ -2614,6 +2790,8 @@ pub fn create_group(
     if title.is_empty() {
         anyhow::bail!("enter a group name");
     }
+    yzchat_messaging::group::validate_member_count(members.len() + 1)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut members: Vec<String> = members
         .into_iter()
         .filter(|member| member != &state.local_peer_id)
@@ -2624,6 +2802,20 @@ pub fn create_group(
         anyhow::bail!("pick at least one contact for the group");
     }
     let conversation = state.session.create_group(title, members.clone())?;
+    // Roles are tracked from creation: the creator is owner and
+    // sole admin, so pin/admin gating and channel checks have a
+    // record to read.
+    let mut all_members = vec![state.local_peer_id.clone()];
+    all_members.extend(members.iter().cloned());
+    state.store.put_group_record(&GroupRecord {
+        id: conversation.id.to_string(),
+        name: title.to_string(),
+        members: all_members,
+        admins: vec![state.local_peer_id.clone()],
+        owner_id: Some(state.local_peer_id.clone()),
+        is_channel: false,
+        created_millis: now_millis(),
+    })?;
     for member in &members {
         if !state.session.has_session(member) {
             let _ = establish_peer_session(state, member);
@@ -2634,6 +2826,70 @@ pub fn create_group(
         *current = Some(conversation.id);
     }
     info!("group created: {title} ({} members)", members.len() + 1);
+    Ok(conversation)
+}
+
+/// Create a broadcast channel: like a group, but only the owner
+/// and admins may post — subscribers receive. The creator is owner
+/// and sole admin. The channel becomes the current conversation.
+///
+/// # Errors
+///
+/// Returns an error when the title is empty, no subscribers were
+/// picked, the member cap is exceeded, or the channel cannot be
+/// stored.
+pub fn create_channel(
+    state: &AppState,
+    title: &str,
+    subscribers: Vec<String>,
+) -> anyhow::Result<Conversation> {
+    let title = title.trim();
+    if title.is_empty() {
+        anyhow::bail!("enter a channel name");
+    }
+    yzchat_messaging::group::validate_member_count(subscribers.len() + 1)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut subscribers: Vec<String> = subscribers
+        .into_iter()
+        .filter(|member| member != &state.local_peer_id)
+        .collect();
+    subscribers.sort();
+    subscribers.dedup();
+    if subscribers.is_empty() {
+        anyhow::bail!("pick at least one contact for the channel");
+    }
+    // The session group is the same shape as a plain group
+    // (shared key + per-member ratchets); the channel flag lives
+    // on the record, and the conversation kind marks it a channel.
+    let conversation = state.session.create_group(title, subscribers.clone())?;
+    let mut all_members = vec![state.local_peer_id.clone()];
+    all_members.extend(subscribers.iter().cloned());
+    state.store.put_group_record(&GroupRecord {
+        id: conversation.id.to_string(),
+        name: title.to_string(),
+        members: all_members,
+        admins: vec![state.local_peer_id.clone()],
+        owner_id: Some(state.local_peer_id.clone()),
+        is_channel: true,
+        created_millis: now_millis(),
+    })?;
+    if let Some(mut record) = conversation_record(state, conversation.id) {
+        record.kind = "channel".to_string();
+        let _ = state.store.put_conversation(&record);
+    }
+    for member in &subscribers {
+        if !state.session.has_session(member) {
+            let _ = establish_peer_session(state, member);
+        }
+        distribute_group_key_best_effort(state, conversation.id, member);
+    }
+    if let Ok(mut current) = state.current_conversation.lock() {
+        *current = Some(conversation.id);
+    }
+    info!(
+        "channel created: {title} ({} subscribers)",
+        subscribers.len() + 1
+    );
     Ok(conversation)
 }
 
@@ -2716,16 +2972,45 @@ fn handle_group_key_frame(
     if conversation_record(state, group_id).is_none() {
         if let Err(e) = state.store.put_conversation(&ConversationRecord {
             id: group_id.to_string(),
-            kind: "group".to_string(),
+            kind: if frame.is_channel {
+                "channel".to_string()
+            } else {
+                "group".to_string()
+            },
             title: frame.title.clone(),
-            members,
+            members: members.clone(),
             last_message_millis: 0,
             unread_count: 0,
             muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
         }) {
             warn!("could not store group conversation: {e}");
             return false;
         }
+    }
+    // Roles + channel flag from the key frame: the sender is the
+    // owner (or an admin re-distributing), so its view of the
+    // roles is authoritative for this group.
+    let group_record = GroupRecord {
+        id: group_id.to_string(),
+        name: frame.title.clone(),
+        members: members.clone(),
+        admins: frame.admins.clone(),
+        owner_id: frame.owner_id.clone(),
+        is_channel: frame.is_channel,
+        created_millis: state
+            .store
+            .get_group_record(&group_id.to_string())
+            .ok()
+            .flatten()
+            .map_or(now_millis(), |record| record.created_millis),
+    };
+    if let Err(e) = state.store.put_group_record(&group_record) {
+        warn!("could not store group record: {e}");
     }
     info!(
         "received group key for {} from {}",
@@ -2762,6 +3047,22 @@ fn handle_group_message_frame(
     let Ok(text) = String::from_utf8(plaintext) else {
         return false;
     };
+    // Receiver-side channel enforcement: a subscriber's post to
+    // a channel is dropped here, even if the sender's own check
+    // was bypassed (e.g. an older build). Groups are open to all
+    // members; a conversation with no record yet is treated as a
+    // plain group.
+    if let Ok(Some(record)) = state.store.get_group_record(&group_id.to_string()) {
+        if record.is_channel
+            && !yzchat_messaging::channels::channel_can_post(&record, &frame.sender)
+        {
+            warn!(
+                "dropped channel post from non-admin {} in {}",
+                frame.sender, group_id
+            );
+            return false;
+        }
+    }
     if conversation_record(state, group_id).is_none() {
         let short: String = group_id.to_string().chars().take(8).collect();
         if let Err(e) = state.store.put_conversation(&ConversationRecord {
@@ -2772,6 +3073,11 @@ fn handle_group_message_frame(
             last_message_millis: 0,
             unread_count: 0,
             muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
         }) {
             warn!("could not store group conversation: {e}");
             return false;
@@ -2789,6 +3095,19 @@ fn handle_group_message_frame(
             media_id: None,
             sent_millis: now_millis(),
             status: "delivered".to_string(),
+            edited_millis: None,
+            forwarded_from: None,
+            // The receiver's own timer, if set: the group frame
+            // carries text, not the record, so the sender's
+            // expiry does not travel — the receiver expires the
+            // message on its own timer instead.
+            expires_at_millis: yzchat_messaging::disappearing::timer_for(
+                &state.store,
+                &group_id.to_string(),
+            )
+            .ok()
+            .flatten()
+            .and_then(|secs| yzchat_messaging::disappearing::expiry_for(now_millis(), Some(secs))),
         })
         .is_err()
     {
@@ -2796,6 +3115,7 @@ fn handle_group_message_frame(
     }
     bump_unread(state, group_id);
     touch_conversation(state, group_id);
+    unarchive_on_message(state, group_id);
     // Same notification rule as 1:1 messages, with the group
     // title as the sender name (the body stays generic — never
     // message content).
@@ -3119,18 +3439,57 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
     let conversations = state.store.list_conversations().unwrap_or_default();
     let group_items: Vec<GroupItem> = conversations
         .into_iter()
-        .filter(|conversation| conversation.kind == "group")
+        .filter(|conversation| conversation.kind == "group" || conversation.kind == "channel")
         .map(|conversation| {
-            let members = conversation
-                .members
+            // The local user's role in this group / channel, from
+            // the role record (empty for a legacy group with no
+            // record yet). Channels show "Subscriber" for plain
+            // members.
+            let record = state
+                .store
+                .get_group_record(&conversation.id)
+                .ok()
+                .flatten();
+            let role = record.as_ref().map_or_else(String::new, |group| {
+                use yzchat_messaging::roles::{role_of, Role};
+                match role_of(group, &state.local_peer_id) {
+                    Some(Role::Owner) => "Owner".to_string(),
+                    Some(Role::Admin) => "Admin".to_string(),
+                    Some(Role::Member) => {
+                        if group.is_channel {
+                            "Subscriber".to_string()
+                        } else {
+                            "Member".to_string()
+                        }
+                    }
+                    None => String::new(),
+                }
+            });
+            // First page of members (50) + overflow count: 200
+            // members do not fit in the old one-line text.
+            let page = yzchat_messaging::group::member_page(
+                &conversation.members,
+                0,
+                yzchat_messaging::group::MEMBER_PAGE_SIZE,
+            );
+            let mut members = page
                 .iter()
                 .map(|member| display_name_for(state, member))
                 .collect::<Vec<_>>()
                 .join(", ");
+            if conversation.members.len() > page.len() {
+                let _ = write!(
+                    members,
+                    " … +{} more",
+                    conversation.members.len() - page.len()
+                );
+            }
             GroupItem {
                 id: SharedString::from(conversation.id),
                 name: SharedString::from(conversation.title),
                 members: SharedString::from(members),
+                role: SharedString::from(role),
+                is_channel: conversation.kind == "channel",
             }
         })
         .collect();
@@ -3461,6 +3820,7 @@ fn display_text(record: &MessageRecord) -> String {
         "sticker" => format!("✦ {}", strip_chunk_suffix(&record.body)),
         "voice" => "🎙 Voice note".to_string(),
         "video" => format!("🎬 {}", strip_chunk_suffix(&record.body)),
+        "deleted" => yzchat_messaging::delete::DELETED_PLACEHOLDER.to_string(),
         _ => format!("📄 {}", strip_chunk_suffix(&record.body)),
     }
 }
@@ -3474,6 +3834,7 @@ fn media_label(kind: &str, file_name: &str, size_bytes: u64) -> String {
         "sticker" => "✦",
         "voice" => "🎙",
         "video" => "🎬",
+        "video_note" => "🎥",
         _ => "📄",
     };
     format!("{icon} {file_name} · {}", format_file_size(size_bytes))
@@ -3990,11 +4351,16 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
     Image::default()
 }
 
-/// Refresh the chat list from the store.
+/// Refresh the chat list from the store. The folder filter
+/// (`folder-filter`: "" = All chats, a folder name, or
+/// "Archived") hides archived chats from the main list and shows
+/// them only under Archived. Saved Messages is always first,
+/// then most-recently-active first.
 fn refresh_chats(app: &AppWindow, state: &AppState) {
     let search = app.get_search_text().to_string();
     let search_lower = search.to_lowercase();
-    let Ok(conversations) = state.store.list_conversations() else {
+    let folder_filter = app.get_folder_filter().to_string();
+    let Ok(mut conversations) = state.store.list_conversations() else {
         return;
     };
     // Conversations whose messages match the search text, via the
@@ -4008,6 +4374,34 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
             }
         }
     }
+    conversations.retain(|conversation| {
+        // Folder / archive filter.
+        if folder_filter == "Archived" {
+            if !conversation.archived {
+                return false;
+            }
+        } else {
+            if conversation.archived {
+                return false;
+            }
+            if !folder_filter.is_empty()
+                && conversation.folder.as_deref() != Some(folder_filter.as_str())
+            {
+                return false;
+            }
+        }
+        // Search filter (title or matching message).
+        search_lower.is_empty()
+            || conversation.title.to_lowercase().contains(&search_lower)
+            || matching_conversations.contains(&conversation.id)
+    });
+    // Saved Messages first, then most-recently-active first.
+    conversations.sort_by(|a, b| {
+        b.is_saved_messages
+            .cmp(&a.is_saved_messages)
+            .then_with(|| b.last_message_millis.cmp(&a.last_message_millis))
+            .then_with(|| a.title.cmp(&b.title))
+    });
     let mut items: Vec<ChatItem> = Vec::new();
     let mut chat_id = state
         .chat_id
@@ -4018,12 +4412,6 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for conversation in conversations {
-        if !search_lower.is_empty()
-            && !conversation.title.to_lowercase().contains(&search_lower)
-            && !matching_conversations.contains(&conversation.id)
-        {
-            continue;
-        }
         let last = state
             .store
             .list_messages_for(&conversation.id)
@@ -4066,7 +4454,65 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
     drop(chat_id);
     drop(chat_peer);
     app.set_chats(ModelRc::new(VecModel::from(items)));
+    refresh_folders(app, state);
     refresh_contacts(app, state);
+}
+
+/// Refresh the folder tabs above the chat list, and the pinned
+/// bar of the open conversation. Folder tabs come from
+/// `list_folders` (name + count); the pinned bar from
+/// `list_pinned` (message preview text).
+fn refresh_folders(app: &AppWindow, state: &AppState) {
+    let folders = yzchat_messaging::folders::list_folders(&state.store).unwrap_or_default();
+    let items: Vec<FolderItem> = folders
+        .into_iter()
+        .map(|folder| FolderItem {
+            name: SharedString::from(folder.name),
+            count: i32::try_from(folder.conversation_count).unwrap_or(0),
+        })
+        .collect();
+    app.set_folders(ModelRc::new(VecModel::from(items)));
+    refresh_pinned(app, state);
+}
+
+/// Refresh the pinned-messages bar of the open conversation.
+fn refresh_pinned(app: &AppWindow, state: &AppState) {
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        app.set_pinned_items(ModelRc::new(VecModel::from(Vec::<PinnedItem>::new())));
+        return;
+    };
+    let pinned =
+        yzchat_messaging::pins::list_pinned(&state.store, conversation_id).unwrap_or_default();
+    let items: Vec<PinnedItem> = pinned
+        .into_iter()
+        .map(|record| PinnedItem {
+            id: SharedString::from(record.id.clone()),
+            text: SharedString::from(display_text(&record)),
+        })
+        .collect();
+    app.set_pinned_items(ModelRc::new(VecModel::from(items)));
+}
+
+/// A new message un-archives its conversation: an archived chat
+/// that gets a message comes back to the main list, like every
+/// other messenger.
+fn unarchive_on_message(state: &AppState, conversation_id: Uuid) {
+    let Ok(mut conversations) = state.store.list_conversations() else {
+        return;
+    };
+    for conversation in &mut conversations {
+        if conversation.id == conversation_id.to_string() && conversation.archived {
+            conversation.archived = false;
+            if let Err(e) = state.store.put_conversation(conversation) {
+                warn!("could not un-archive conversation: {e}");
+            }
+        }
+    }
 }
 
 /// Refresh the contacts list from the store, and keep the selected
@@ -4364,6 +4810,207 @@ fn permanently_failed_reaction_message_ids(state: &AppState) -> HashSet<String> 
         .unwrap_or_default()
 }
 
+/// Reaction emojis for a message ("❤ 👍"), with a marker when a
+/// reaction failed permanently (its retry budget is spent, so the
+/// peer never got it).
+fn reactions_text_for(
+    state: &AppState,
+    record: &MessageRecord,
+    failed_reactions: &HashSet<String>,
+) -> String {
+    let mut reactions = if let Ok(message_id) = Uuid::parse_str(&record.id) {
+        state
+            .session
+            .list_reactions_for(message_id)
+            .ok()
+            .map(|reactions| {
+                reactions
+                    .iter()
+                    .map(|reaction| reaction.emoji.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if failed_reactions.contains(&record.id) {
+        if !reactions.is_empty() {
+            reactions.push(' ');
+        }
+        reactions.push_str("(reaction not delivered)");
+    }
+    reactions
+}
+
+/// Download progress 0.0..=1.0 for a message id, or -1.0 when no
+/// download is in progress for it.
+fn download_progress_for(state: &AppState, message_id: &str) -> f32 {
+    state
+        .downloads
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.values().find_map(|(id, done, total, _)| {
+                if id != message_id {
+                    return None;
+                }
+                Some(download_progress_fraction(*done, *total))
+            })
+        })
+        .unwrap_or(-1.0)
+}
+
+/// Progress fraction 0.0..=1.0 for `done / total` bytes. The
+/// u64→f32 cast loses precision past 2^24, which is irrelevant
+/// for a progress bar (and chunk counts never get near it).
+#[allow(clippy::cast_precision_loss)]
+fn download_progress_fraction(done: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        done as f32 / total as f32
+    }
+}
+
+/// Poll rows for one message record: one [`PollOptionItem`]
+/// per option with live counts, shares and whether we voted for
+/// it, plus the closed flag and whether we may close it (the
+/// creator, while it is open). Non-poll messages, or a poll
+/// whose state is missing, get empty options and no close button.
+fn poll_items_for(
+    state: &AppState,
+    record: &MessageRecord,
+) -> (ModelRc<PollOptionItem>, bool, bool) {
+    let empty = || ModelRc::new(VecModel::from(Vec::<PollOptionItem>::new()));
+    if record.kind != "poll" {
+        return (empty(), false, false);
+    }
+    let Ok(Some(poll)) = state.store.get_poll(&record.id) else {
+        return (empty(), false, false);
+    };
+    let counts = yzchat_messaging::polls::tally(&poll);
+    let shares = yzchat_messaging::polls::percentages(&poll);
+    let ours = yzchat_messaging::polls::voter_choices(&poll, &state.local_peer_id).unwrap_or(&[]);
+    let options: Vec<PollOptionItem> = poll
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, label)| PollOptionItem {
+            label: SharedString::from(label),
+            votes: counts
+                .get(index)
+                .copied()
+                .unwrap_or(0)
+                .try_into()
+                .unwrap_or(i32::MAX),
+            percent: shares
+                .get(index)
+                .copied()
+                .unwrap_or(0)
+                .try_into()
+                .unwrap_or(100),
+            selected: ours.contains(&index),
+        })
+        .collect();
+    (
+        ModelRc::new(VecModel::from(options)),
+        poll.closed,
+        !poll.closed && poll.creator_id == state.local_peer_id,
+    )
+}
+
+/// Build one [`MessageItem`] for the message list from a
+/// stored record (text/media label, reactions, poll rows,
+/// video-note state, …).
+fn message_item_for(
+    state: &AppState,
+    record: &MessageRecord,
+    failed_reactions: &HashSet<String>,
+    playing_id: Option<&str>,
+    video_note_playing_id: Option<&str>,
+) -> MessageItem {
+    let media = record
+        .media_id
+        .as_deref()
+        .and_then(|id| state.store.get_media(id).ok().flatten());
+    let (text, media_label_text) = match record.kind.as_str() {
+        "text" | "reply" => (record.body.clone(), String::new()),
+        // A tombstone shows the placeholder, never the
+        // wiped body or a media label for content that
+        // is gone.
+        "deleted" => (
+            yzchat_messaging::delete::DELETED_PLACEHOLDER.to_string(),
+            String::new(),
+        ),
+        kind => {
+            let file_name = media
+                .as_ref()
+                .and_then(|media| media.file_name.clone())
+                .unwrap_or_else(|| strip_chunk_suffix(&record.body).to_string());
+            let size = media.as_ref().map_or(0, |media| media.size_bytes);
+            (file_name.clone(), media_label(kind, &file_name, size))
+        }
+    };
+    let reply_quote = record
+        .reply_to
+        .as_deref()
+        .map_or_else(String::new, |reply_to| reply_quote_for(state, reply_to));
+    let reactions = reactions_text_for(state, record, failed_reactions);
+    let image = message_image(state, record);
+    let has_image = image.size().width > 0 && image.size().height > 0;
+    let voice_playing = playing_id == Some(record.id.as_str());
+    let (video_note_playing, video_note_image, video_note_has_image, video_note_progress) =
+        video_note_ui_state(state, record, video_note_playing_id);
+    let is_mine = record.sender_id == state.local_peer_id;
+    // Telegram round: forwarded header, edited marker,
+    // disappearing countdown, download progress and the
+    // voice-note waveform for this message.
+    let forwarded_from = forwarded_from_text(record);
+    let expiry_hint = expiry_hint_text(record.expires_at_millis, now_millis());
+    let download_progress = download_progress_for(state, &record.id);
+    let voice_waveform = if record.kind == "voice" {
+        record
+            .media_id
+            .as_deref()
+            .map_or_else(Vec::new, |id| voice_waveform_for(state, id))
+    } else {
+        Vec::new()
+    };
+    // Polls: one option row per option, with live counts,
+    // shares and whether we voted for it.
+    let (poll_options, poll_closed, poll_can_close) = poll_items_for(state, record);
+    let deleted = yzchat_messaging::delete::is_deleted(record);
+    MessageItem {
+        id: SharedString::from(record.id.clone()),
+        sender: SharedString::from(display_name_for(state, &record.sender_id)),
+        text: SharedString::from(text),
+        is_mine,
+        time: SharedString::from(format_time(record.sent_millis)),
+        status: SharedString::from(record.status.clone()),
+        kind: SharedString::from(record.kind.clone()),
+        media_label: SharedString::from(media_label_text),
+        image,
+        has_image,
+        reactions: SharedString::from(reactions),
+        reply_quote: SharedString::from(reply_quote),
+        voice_playing,
+        edited: record.edited_millis.is_some(),
+        deleted,
+        forwarded_from: SharedString::from(forwarded_from),
+        expiry_hint: SharedString::from(expiry_hint),
+        download_progress,
+        voice_waveform: ModelRc::new(VecModel::from(voice_waveform)),
+        poll_options,
+        poll_closed,
+        poll_can_close,
+        video_note_playing,
+        video_note_image,
+        video_note_has_image,
+        video_note_progress,
+    }
+}
+
 fn refresh_messages(app: &AppWindow, state: &AppState) {
     sync_typing_ui(app, state);
     let Some(conversation_id) = state
@@ -4394,72 +5041,227 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()));
+    let video_note_playing_id = state
+        .video_note_playing
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()));
     let items: Vec<MessageItem> = records
         .into_iter()
         .map(|record| {
-            let media = record
-                .media_id
-                .as_deref()
-                .and_then(|id| state.store.get_media(id).ok().flatten());
-            let (text, media_label_text) = match record.kind.as_str() {
-                "text" | "reply" => (record.body.clone(), String::new()),
-                kind => {
-                    let file_name = media
-                        .as_ref()
-                        .and_then(|media| media.file_name.clone())
-                        .unwrap_or_else(|| strip_chunk_suffix(&record.body).to_string());
-                    let size = media.as_ref().map_or(0, |media| media.size_bytes);
-                    (file_name.clone(), media_label(kind, &file_name, size))
-                }
-            };
-            let reply_quote = record
-                .reply_to
-                .as_deref()
-                .map_or_else(String::new, |reply_to| reply_quote_for(state, reply_to));
-            let mut reactions = if let Ok(message_id) = Uuid::parse_str(&record.id) {
-                state
-                    .session
-                    .list_reactions_for(message_id)
-                    .ok()
-                    .map(|reactions| {
-                        reactions
-                            .iter()
-                            .map(|reaction| reaction.emoji.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if failed_reactions.contains(&record.id) {
-                if !reactions.is_empty() {
-                    reactions.push(' ');
-                }
-                reactions.push_str("(reaction not delivered)");
-            }
-            let image = message_image(state, &record);
-            let has_image = image.size().width > 0 && image.size().height > 0;
-            let voice_playing = playing_id.as_deref() == Some(record.id.as_str());
-            let is_mine = record.sender_id == state.local_peer_id;
-            MessageItem {
-                id: SharedString::from(record.id),
-                sender: SharedString::from(display_name_for(state, &record.sender_id)),
-                text: SharedString::from(text),
-                is_mine,
-                time: SharedString::from(format_time(record.sent_millis)),
-                status: SharedString::from(record.status),
-                kind: SharedString::from(record.kind),
-                media_label: SharedString::from(media_label_text),
-                image,
-                has_image,
-                reactions: SharedString::from(reactions),
-                reply_quote: SharedString::from(reply_quote),
-                voice_playing,
-            }
+            message_item_for(
+                state,
+                &record,
+                &failed_reactions,
+                playing_id.as_deref(),
+                video_note_playing_id.as_deref(),
+            )
         })
         .collect();
     app.set_messages(ModelRc::new(VecModel::from(items)));
+    refresh_pinned(app, state);
+    refresh_scheduled(app, state);
+    refresh_live_locations(app, state);
+    refresh_disappearing_label(app, state, conversation_id);
+}
+
+/// Refresh the scheduled-messages list for the open conversation
+/// (send-time order, pending + failed, with a relative send time).
+fn refresh_scheduled(app: &AppWindow, state: &AppState) {
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        app.set_scheduled_items(ModelRc::new(VecModel::from(Vec::<ScheduledItem>::new())));
+        return;
+    };
+    let scheduled = yzchat_messaging::schedule::list_scheduled_for(&state.store, conversation_id)
+        .unwrap_or_default();
+    let now = now_millis();
+    let items: Vec<ScheduledItem> = scheduled
+        .into_iter()
+        .map(|record| {
+            let remaining = record.send_at_millis.saturating_sub(now);
+            let time = if remaining < 60_000 {
+                format!("in {}s", remaining / 1000)
+            } else if remaining < 3_600_000 {
+                format!("in {}m", remaining / 60_000)
+            } else {
+                format_time(record.send_at_millis)
+            };
+            let mut text = truncate_snippet(&record.body, 60);
+            if record.status == "failed" {
+                text.push_str(" (failed)");
+            }
+            ScheduledItem {
+                id: SharedString::from(record.id),
+                text: SharedString::from(text),
+                time: SharedString::from(time),
+            }
+        })
+        .collect();
+    app.set_scheduled_items(ModelRc::new(VecModel::from(items)));
+}
+
+/// Refresh the live-location rows for the open conversation from
+/// the tracker (own shares + peers' shares, unexpired).
+fn refresh_live_locations(app: &AppWindow, state: &AppState) {
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        app.set_live_locations(ModelRc::new(VecModel::from(Vec::<LiveLocationItem>::new())));
+        return;
+    };
+    let now = now_millis();
+    let items: Vec<LiveLocationItem> = {
+        let Ok(guard) = state.location_tracker.lock() else {
+            app.set_live_locations(ModelRc::new(VecModel::from(Vec::<LiveLocationItem>::new())));
+            return;
+        };
+        guard
+            .active_for(conversation_id, now)
+            .into_iter()
+            .map(|share| {
+                let remaining = share.expires_at_millis.saturating_sub(now);
+                let remaining_text = if remaining < 60_000 {
+                    format!("{}s left", remaining / 1000)
+                } else if remaining < 3_600_000 {
+                    format!("{}m left", remaining / 60_000)
+                } else {
+                    format!("{}h left", remaining / 3_600_000)
+                };
+                LiveLocationItem {
+                    share_id: SharedString::from(share.share_id.to_string()),
+                    peer_name: SharedString::from(display_name_for(state, &share.peer_id)),
+                    coords: SharedString::from(format!(
+                        "{:.5}, {:.5} · {}",
+                        share.lat,
+                        share.lon,
+                        share.source_accuracy_text()
+                    )),
+                    remaining: SharedString::from(remaining_text),
+                    is_mine: share.peer_id == state.local_peer_id,
+                }
+            })
+            .collect()
+    };
+    app.set_live_locations(ModelRc::new(VecModel::from(items)));
+}
+
+/// The disappearing-message timer label for the open conversation
+/// ("Off", "5s", "1m", "1h", "1d", "1wk", or "Ns" for a custom
+/// value), shown in the chat header.
+fn disappearing_timer_label(timer_secs: Option<u64>) -> String {
+    match timer_secs {
+        None => "Off".to_string(),
+        Some(5) => "5s".to_string(),
+        Some(60) => "1m".to_string(),
+        Some(3600) => "1h".to_string(),
+        Some(86_400) => "1d".to_string(),
+        Some(604_800) => "1wk".to_string(),
+        Some(secs) => format!("{secs}s"),
+    }
+}
+
+fn refresh_disappearing_label(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
+    let timer =
+        yzchat_messaging::disappearing::timer_for(&state.store, &conversation_id.to_string())
+            .ok()
+            .flatten();
+    app.set_disappearing_timer_text(SharedString::from(disappearing_timer_label(timer)));
+}
+
+/// "Forwarded from {name}" for a stored forward, or "" when the
+/// message was not forwarded (or its forward info does not parse).
+fn forwarded_from_text(record: &MessageRecord) -> String {
+    let Some(encoded) = &record.forwarded_from else {
+        return String::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(encoded) else {
+        return String::new();
+    };
+    value
+        .get("from_name")
+        .and_then(|name| name.as_str())
+        .map_or_else(String::new, |name| format!("Forwarded from {name}"))
+}
+
+/// Disappearing-message countdown for a stored expiry ("disappears
+/// in 4m"), or "" when the message never expires.
+fn expiry_hint_text(expires_at_millis: Option<u64>, now: u64) -> String {
+    let Some(expires) = expires_at_millis else {
+        return String::new();
+    };
+    let remaining = expires.saturating_sub(now);
+    if remaining == 0 {
+        return "disappearing…".to_string();
+    }
+    let secs = remaining / 1000;
+    if secs < 60 {
+        format!("disappears in {secs}s")
+    } else if secs < 3600 {
+        format!("disappears in {}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("disappears in {}h", secs / 3600)
+    } else {
+        format!("disappears in {}d", secs / 86_400)
+    }
+}
+
+/// Persist a voice-note waveform sidecar for the message whose
+/// body starts with `file_name` (the voice note just sent), so
+/// `voice_waveform_for` can render its bars. Best-effort: a
+/// missing message simply means no waveform is shown.
+fn write_voice_waveform_sidecar(
+    state: &AppState,
+    conversation_id: Uuid,
+    file_name: &str,
+    waveform: &[u8],
+) {
+    if waveform.is_empty() {
+        return;
+    }
+    let Ok(messages) = state.store.list_messages_for(&conversation_id.to_string()) else {
+        return;
+    };
+    let Some(media_id) = messages.iter().rev().find_map(|message| {
+        if message.kind == "voice" && message.body.starts_with(file_name) {
+            message.media_id.clone()
+        } else {
+            None
+        }
+    }) else {
+        return;
+    };
+    let dir = state.data_dir.join("voice-notes");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(
+        dir.join(format!("{media_id}.waveform.json")),
+        serde_json::to_vec(waveform).unwrap_or_default(),
+    );
+}
+
+/// Voice-note waveform peaks (0..1) for a media id, from the
+/// sidecar file written at record time, or empty when absent.
+fn voice_waveform_for(state: &AppState, media_id: &str) -> Vec<f32> {
+    let path = state
+        .data_dir
+        .join("voice-notes")
+        .join(format!("{media_id}.waveform.json"));
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(peaks) = serde_json::from_slice::<Vec<u8>>(&bytes) else {
+        return Vec::new();
+    };
+    peaks.iter().map(|peak| f32::from(*peak) / 255.0).collect()
 }
 
 /// Update the call screen from the live call session — and from a
@@ -4897,7 +5699,33 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
     else {
         anyhow::bail!("add a contact first, then send a message");
     };
-    if conversation_kind(state, conversation_id).as_deref() == Some("group") {
+    // Edit mode: the composer holds a new body for an existing
+    // message instead of a new message. The local edit is applied
+    // first (`prepare_edit`), then the edit frame is fanned out
+    // to the peer (1:1) or every member (group) over their 1:1
+    // ratchet — best-effort, like a reaction: the local edit
+    // stands even if the peer is offline.
+    if let Some(message_id) = state
+        .editing_message_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        if let Ok(mut guard) = state.editing_message_id.lock() {
+            *guard = None;
+        }
+        return send_message_edit(state, conversation_id, &message_id, text);
+    }
+    // Disappearing messages: the conversation's timer, if on,
+    // gives this message its expiry — assigned before the send,
+    // so the stored record and the wire copy agree.
+    let timer =
+        yzchat_messaging::disappearing::timer_for(&state.store, &conversation_id.to_string())
+            .ok()
+            .flatten();
+    let expires_at =
+        timer.and_then(|secs| yzchat_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
+    if is_group_conversation(state, conversation_id) {
         let result = send_group_text_message(state, conversation_id, text);
         attach_reply(state, conversation_id, text);
         return result;
@@ -4911,7 +5739,7 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
         // ratchet does not exist, so `send_text` would fail before
         // persisting anything and the message would be lost.
         establish_peer_session(state, &peer_id)?;
-        queue_text_locally(state, conversation_id, text);
+        queue_text_locally(state, conversation_id, text, expires_at);
         touch_conversation(state, conversation_id);
         attach_reply(state, conversation_id, text);
         info!("message queued locally; secure session with {peer_id} is being set up");
@@ -4919,7 +5747,7 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
     }
     touch_conversation(state, conversation_id);
     if let Some(addr) = state.peer_addr(&peer_id) {
-        let outcome = state.send_text_via_node(&addr, conversation_id, text);
+        let outcome = state.send_text_via_node(&addr, conversation_id, text, expires_at);
         // The message is persisted by the send (Queued, then
         // Sent on success), so the reply reference can be
         // attached to it now.
@@ -4936,10 +5764,178 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
     } else {
         // No dialable address: persist and queue locally. The
         // session key argument is ignored by the messaging layer.
-        let _envelope = state.session.send_text(conversation_id, text, &[0u8; 32])?;
+        let _envelope =
+            state
+                .session
+                .send_text_with_expiry(conversation_id, text, &[0u8; 32], expires_at)?;
         attach_reply(state, conversation_id, text);
         info!("message queued ({} in queue)", state.session.queued_count());
     }
+    Ok(())
+}
+
+/// Whether a conversation is a group or a channel (both fan out
+/// to members under a shared key, unlike a 1:1 direct chat).
+fn is_group_conversation(state: &AppState, conversation_id: Uuid) -> bool {
+    matches!(
+        conversation_kind(state, conversation_id).as_deref(),
+        Some("group" | "channel")
+    )
+}
+
+/// Apply an edit to one of our messages and fan the edit frame out
+/// to the peer (1:1) or every member (group). The local edit stands
+/// even when the peer is offline — the frame is best-effort, like a
+/// reaction.
+fn send_message_edit(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: &str,
+    text: &str,
+) -> anyhow::Result<()> {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        anyhow::bail!("invalid message id for edit");
+    };
+    let (_record, frame) = state
+        .session
+        .prepare_edit(id, text)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let envelope = yzchat_messaging::envelope::Envelope::for_edit(
+        state.local_peer_id.clone(),
+        conversation_id,
+        frame,
+    );
+    fan_out_envelope(state, conversation_id, &envelope);
+    Ok(())
+}
+
+/// Delete one of our own messages for everyone and fan the delete
+/// frame out to the peer (1:1) or every member (group). The local
+/// tombstone stands even when the peer is offline — the frame is
+/// best-effort, like an edit.
+fn send_message_delete(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: &str,
+) -> anyhow::Result<()> {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        anyhow::bail!("invalid message id for delete");
+    };
+    let (_record, frame) = state
+        .session
+        .prepare_delete(id)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let envelope = yzchat_messaging::envelope::Envelope::for_delete(
+        state.local_peer_id.clone(),
+        conversation_id,
+        frame,
+    );
+    fan_out_envelope(state, conversation_id, &envelope);
+    Ok(())
+}
+
+/// Encrypt an envelope for the peer(s) of a conversation and hand
+/// it to the node task: the 1:1 peer, or every member for a group
+/// or channel. Best-effort — a member with no session or address
+/// is skipped, like a reaction.
+fn fan_out_envelope(
+    state: &AppState,
+    conversation_id: Uuid,
+    envelope: &yzchat_messaging::envelope::Envelope,
+) {
+    if is_group_conversation(state, conversation_id) {
+        let Ok(members) = state.session.group_members(conversation_id) else {
+            return;
+        };
+        for member in members {
+            if member == state.local_peer_id {
+                continue;
+            }
+            send_envelope_to_peer(state, &member, envelope);
+        }
+        return;
+    }
+    if let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) {
+        send_envelope_to_peer(state, &peer_id, envelope);
+    }
+}
+
+/// Encrypt one envelope for one peer and hand it to the node task
+/// for sending.
+fn send_envelope_to_peer(
+    state: &AppState,
+    peer_id: &str,
+    envelope: &yzchat_messaging::envelope::Envelope,
+) {
+    let Some(addr) = state.peer_addr(peer_id) else {
+        return;
+    };
+    if let Ok(bytes) = state.session.encrypt_envelope_for_peer(peer_id, envelope) {
+        state.send_envelope(&addr, &bytes);
+    }
+}
+
+/// Create a poll in a conversation and fan the create frame out
+/// to the peer (1:1) or every member (group). The local poll
+/// stands even when the peer is offline — the frame is
+/// best-effort, like a reaction. Blank options are dropped by
+/// validation; at least two options must remain.
+fn send_poll_create(
+    state: &AppState,
+    conversation_id: Uuid,
+    question: &str,
+    options: &[String],
+) -> anyhow::Result<()> {
+    let (_message, _poll, frame) = state
+        .session
+        .prepare_poll(conversation_id, question, options, false)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let envelope = yzchat_messaging::envelope::Envelope::for_poll_create(
+        state.local_peer_id.clone(),
+        conversation_id,
+        frame,
+    );
+    fan_out_envelope(state, conversation_id, &envelope);
+    touch_conversation(state, conversation_id);
+    Ok(())
+}
+
+/// Cast (or change) our vote in a poll and fan the vote frame
+/// out to the peer (1:1) or every member (group). The local
+/// ballot stands even when the peer is offline.
+fn send_poll_vote(
+    state: &AppState,
+    conversation_id: Uuid,
+    poll_id: Uuid,
+    option_index: usize,
+) -> anyhow::Result<()> {
+    let (_poll, frame) = state
+        .session
+        .prepare_poll_vote(poll_id, &[option_index])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let envelope = yzchat_messaging::envelope::Envelope::for_poll_vote(
+        state.local_peer_id.clone(),
+        conversation_id,
+        frame,
+    );
+    fan_out_envelope(state, conversation_id, &envelope);
+    Ok(())
+}
+
+/// Close one of our own polls and fan the close frame out to the
+/// peer (1:1) or every member (group). Only the creator may
+/// close; the session enforces that before anything is stored.
+fn send_poll_close(state: &AppState, conversation_id: Uuid, poll_id: Uuid) -> anyhow::Result<()> {
+    let (_poll, frame) = state
+        .session
+        .prepare_poll_close(poll_id)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let envelope = yzchat_messaging::envelope::Envelope::for_poll_close(
+        state.local_peer_id.clone(),
+        conversation_id,
+        frame,
+    );
+    fan_out_envelope(state, conversation_id, &envelope);
     Ok(())
 }
 
@@ -5047,7 +6043,6 @@ pub fn send_media_bytes(
     kind: &str,
     local_path: Option<String>,
 ) -> anyhow::Result<()> {
-    validate_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -5056,7 +6051,27 @@ pub fn send_media_bytes(
     else {
         anyhow::bail!("add a contact first, then send media");
     };
-    if conversation_kind(state, conversation_id).as_deref() == Some("group") {
+    send_media_bytes_to(state, conversation_id, file_name, bytes, kind, local_path)
+}
+
+/// Send already-read media bytes into one conversation (the
+/// scheduled-message path, which sends into a conversation that
+/// is not necessarily open). `send_media_bytes` is the
+/// current-chat wrapper around this.
+///
+/// # Errors
+///
+/// Returns an error when the bytes are too large or persistence fails.
+pub fn send_media_bytes_to(
+    state: &AppState,
+    conversation_id: Uuid,
+    file_name: &str,
+    bytes: &[u8],
+    kind: &str,
+    local_path: Option<String>,
+) -> anyhow::Result<()> {
+    validate_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
+    if is_group_conversation(state, conversation_id) {
         anyhow::bail!(
             "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
         );
@@ -5083,6 +6098,9 @@ pub fn send_media_bytes(
         media_id: Some(media_id),
         sent_millis: now_millis(),
         status: "queued".to_string(),
+        edited_millis: None,
+        forwarded_from: None,
+        expires_at_millis: None,
     };
     state.store.put_message(&record)?;
     touch_conversation(state, conversation_id);
@@ -5111,7 +6129,12 @@ fn send_chunks(
     kind: &str,
     hash: &str,
 ) -> bool {
-    let Some(peer) = current_peer_id(state) else {
+    let Some(peer) = state
+        .session
+        .peer_of_conversation(conversation_id)
+        .ok()
+        .or_else(|| current_peer_id(state))
+    else {
         return false;
     };
     let Some(addr) = state.peer_addr(&peer) else {
@@ -5320,6 +6343,9 @@ fn asset_items(subdir: &str, extension: &str) -> Vec<AssetItem> {
                 label: SharedString::from(label),
                 image,
                 has_image,
+                // Shipped assets are not pack stickers.
+                pack_id: SharedString::from(""),
+                media_id: SharedString::from(""),
             }
         })
         .collect()
@@ -5754,6 +6780,20 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         last_retry_flush_millis: Mutex::new(0),
         last_mdns_check_millis: Mutex::new(0),
         last_mdns_status_check_millis: Mutex::new(0),
+        location_tracker: Mutex::new(yzchat_messaging::location::LiveLocationTracker::new()),
+        pending_location_fix: Mutex::new(None),
+        last_scheduled_flush_millis: Mutex::new(0),
+        last_disappearing_sweep_millis: Mutex::new(0),
+        editing_message_id: Mutex::new(None),
+        forwarding_message_id: Mutex::new(None),
+        last_draft_save_millis: Mutex::new(0),
+        downloads: Mutex::new(HashMap::new()),
+        sticker_packs: Mutex::new(yzchat_media::StickerPackStore::new()),
+        dht: Mutex::new(None),
+        video_note_recording: Mutex::new(None),
+        video_note_playing: Mutex::new(None),
+        video_note_frame: Mutex::new(None),
+        video_note_thumbs: Mutex::new(HashMap::new()),
     });
     // Push endpoints learned from contacts: a contact whose
     // record carries a push endpoint (from the invite it was
@@ -5812,6 +6852,11 @@ fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
         last_message_millis: now_millis(),
         unread_count: 0,
         muted: false,
+        folder: None,
+        archived: false,
+        disappearing_timer_secs: None,
+        is_saved_messages: false,
+        pinned_message_ids: Vec::new(),
     });
 }
 
@@ -6070,7 +7115,14 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
         if record.status != "queued" || record.sender_id != state.local_peer_id {
             continue;
         }
-        let Some(message) = Message::from_record(&record) else {
+        let Some(message) = Message::from_record(&record).or_else(|| {
+            // Text-only `from_record` cannot rebuild media kinds:
+            // forwarded media (image / video / file / …) is
+            // rebuilt from the stored record instead, reusing its
+            // media id — otherwise a forwarded file stays queued
+            // forever.
+            yzchat_messaging::forward::message_from_record(&state.store, &record)
+        }) else {
             warn!(
                 "queued message {} cannot be rebuilt (kind {}); leaving queued",
                 record.id, record.kind
@@ -6510,6 +7562,7 @@ async fn handle_incoming_frame(
     if let Ok(header) = serde_json::from_slice::<FileHeader>(&frame.payload) {
         if header.kind == "file-header" {
             let transfer_id = header.transfer_id;
+            ensure_download_placeholder(state, &frame.peer, &header);
             if let Ok(mut guard) = state.reassemblers.lock() {
                 let entry = guard
                     .entry(transfer_id)
@@ -6551,6 +7604,32 @@ async fn handle_incoming_frame(
             }
         }
     }
+    handle_ratchet_frame(state, node, weak, frame).await
+}
+
+/// Refresh the open conversation's message list from the event
+/// loop, after a frame was applied to the store by
+/// `handle_frame`.
+fn refresh_messages_from_event_loop(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    let weak = weak.clone();
+    let state_clone = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_messages(&app, &state_clone);
+        }
+    });
+}
+
+/// Handle a ratchet-encrypted envelope frame: without a
+/// session, ask the peer for its public identity and drop
+/// the frame; otherwise decrypt and dispatch (typing / edit
+/// / pin / custom / message / receipt).
+async fn handle_ratchet_frame(
+    state: &Arc<AppState>,
+    node: &Node,
+    weak: &Weak<AppWindow>,
+    frame: IncomingFrame,
+) -> bool {
     // Anything else must be a ratchet-encrypted envelope, which
     // needs an established session. Without one, ask the peer for
     // its public identity so a handshake can start, and drop the
@@ -6569,6 +7648,56 @@ async fn handle_incoming_frame(
                 record_peer_typing(state, weak, &typing);
                 return true;
             }
+            if handled.edit.is_some() || handled.delete.is_some() {
+                // Edit or delete applied to the store by
+                // `handle_frame` (or rejected: NotSender /
+                // UnknownMessage / NotEditable / EmptyBody /
+                // AlreadyDeleted). Refresh the open conversation
+                // so the edited body + "edited" marker, or the
+                // tombstone placeholder, render; nothing else to
+                // show.
+                refresh_messages_from_event_loop(state, weak);
+                return true;
+            }
+            if let Some(poll) = handled.poll {
+                // Poll frame applied to the store by
+                // `handle_frame` (or ignored: UnknownPoll /
+                // ClosedPoll / NotCreator / InvalidOption). A new
+                // poll is a new message for the conversation:
+                // make sure the conversation exists and bump the
+                // unread count; a vote or close just refreshes
+                // the live results.
+                if let yzchat_messaging::PollOutcome::Created {
+                    conversation_id, ..
+                } = poll
+                {
+                    ensure_conversation(state, &conversation_id.to_string(), &peer_id);
+                    bump_unread(state, conversation_id);
+                    touch_conversation(state, conversation_id);
+                    unarchive_on_message(state, conversation_id);
+                    crate::push::notify_for_incoming_message(
+                        state,
+                        conversation_id,
+                        &peer_id,
+                        None,
+                    );
+                }
+                refresh_messages_from_event_loop(state, weak);
+                return true;
+            }
+            if let Some(_pin_state) = handled.pin_state {
+                // Pin list already replaced in the store by
+                // `handle_frame`. Refresh the pinned bar and the
+                // message list.
+                refresh_messages_from_event_loop(state, weak);
+                return true;
+            }
+            if let Some(custom) = handled.custom {
+                // Custom frames (live location, …) are dispatched
+                // by kind; unknown kinds are ignored, never an
+                // error.
+                return handle_custom_frame(state, weak, &peer_id, &custom);
+            }
             let Some(message) = handled.message else {
                 // A receipt or reaction: applied to the store by
                 // `handle_frame`, nothing to show.
@@ -6579,6 +7708,7 @@ async fn handle_incoming_frame(
             ensure_conversation(state, &conversation_id.to_string(), &peer);
             bump_unread(state, conversation_id);
             touch_conversation(state, conversation_id);
+            unarchive_on_message(state, conversation_id);
             // A real message arrived: show the notification
             // unless the user is looking at this conversation
             // (or has notifications / this conversation muted,
@@ -6613,6 +7743,67 @@ async fn handle_incoming_frame(
             false
         }
     }
+}
+
+/// Dispatch a custom frame by kind (live location, …).
+/// Returns `true` when the frame was handled (or ignored):
+/// an unknown kind is never an error.
+fn handle_custom_frame(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer: &str,
+    custom: &yzchat_messaging::envelope::CustomFrame,
+) -> bool {
+    if custom.kind == yzchat_messaging::location::LIVE_LOCATION_FRAME_KIND {
+        // A malformed frame is ignored, never an error.
+        if let Ok(share) = yzchat_messaging::location::LiveLocationShare::from_frame_payload(
+            &custom.kind,
+            &custom.payload_json,
+        ) {
+            // Trust check: the frame arrived inside the
+            // ratchet-encrypted envelope, so the sender is
+            // authenticated. Still reject a share whose
+            // peer_id does not match the frame sender, and
+            // never log the coordinates.
+            if share.peer_id != peer {
+                return true;
+            }
+            if let Ok(mut tracker) = state.location_tracker.lock() {
+                tracker.start(share);
+            }
+            let weak = weak.clone();
+            let state_clone = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            });
+        }
+        return true;
+    }
+    if custom.kind == "live_location_stop" {
+        // `{"share_id":"<uuid>"}` — stop a share the peer ended,
+        // so it stops rendering before its expiry.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&custom.payload_json) {
+            if let Some(share_id) = value.get("share_id").and_then(|id| id.as_str()) {
+                if let Ok(share_id) = Uuid::parse_str(share_id) {
+                    if let Ok(mut tracker) = state.location_tracker.lock() {
+                        tracker.stop(share_id);
+                    }
+                    let weak = weak.clone();
+                    let state_clone = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            refresh_messages(&app, &state_clone);
+                        }
+                    });
+                }
+            }
+        }
+        return true;
+    }
+    // Unknown kinds: ignore, never an error.
+    true
 }
 
 /// How long a peer is shown as typing after its last
@@ -6739,18 +7930,81 @@ fn send_typing(state: &AppState, typing: bool) {
 fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -> bool {
     let transfer_id = chunk.transfer_id;
     let total = chunk.total;
-    {
+    let (done_bytes, total_bytes) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
-        let (reassembler, _) = guard
+        let (reassembler, header) = guard
             .entry(transfer_id)
             .or_insert_with(|| (Reassembler::new(transfer_id, total), None));
         if reassembler.accept(chunk).is_err() {
             return false;
         }
+        let done = reassembler.received_bytes();
+        let total_bytes = header.as_ref().map_or_else(
+            || u64::from(total) * FILE_CHUNK_BYTES as u64,
+            |header| header.size_bytes,
+        );
+        (done, total_bytes)
+    };
+    // Download progress for the in-progress row: the message id
+    // is the transfer id (see `ensure_download_placeholder`), so
+    // `refresh_messages` can attach this to its row. The UI
+    // refresh is throttled to once per 500 ms per transfer.
+    let now = now_millis();
+    let mut should_refresh = false;
+    if let Ok(mut guard) = state.downloads.lock() {
+        let entry =
+            guard
+                .entry(transfer_id)
+                .or_insert((transfer_id.to_string(), 0, total_bytes, 0));
+        entry.1 = done_bytes;
+        entry.2 = total_bytes;
+        if now.saturating_sub(entry.3) >= 500 {
+            entry.3 = now;
+            should_refresh = true;
+        }
     }
-    try_finalize_transfer(state, peer, transfer_id)
+    if try_finalize_transfer(state, peer, transfer_id) {
+        return true;
+    }
+    should_refresh
+}
+
+/// Create the in-progress message row for an incoming file as
+/// soon as its header arrives, so the download progress bar has a
+/// row to attach to (the message id is the transfer id, which is
+/// what `handle_chunk_frame` records progress under). The row is
+/// updated in place by `try_finalize_transfer`; a transfer that
+/// never completes leaves a queued row behind, which is what
+/// "download in progress" looks like in every messenger.
+fn ensure_download_placeholder(state: &AppState, peer: &iroh::EndpointId, header: &FileHeader) {
+    let Ok(conversation_id) = Uuid::parse_str(&header.conversation_id) else {
+        return;
+    };
+    ensure_conversation(state, &header.conversation_id, &peer.to_string());
+    let id = header.transfer_id.to_string();
+    if state.store.get_message(&id).ok().flatten().is_some() {
+        return;
+    }
+    let record = MessageRecord {
+        id,
+        conversation_id: conversation_id.to_string(),
+        sender_id: peer.to_string(),
+        kind: header.media_kind.clone(),
+        body: header.file_name.clone(),
+        reply_to: None,
+        media_id: None,
+        sent_millis: now_millis(),
+        status: "queued".to_string(),
+        edited_millis: None,
+        forwarded_from: None,
+        expires_at_millis: None,
+    };
+    if state.store.put_message(&record).is_err() {
+        return;
+    }
+    touch_conversation(state, conversation_id);
 }
 
 /// Finalize an incoming transfer when all chunks and the header
@@ -6778,6 +8032,9 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
         guard.remove(&transfer_id);
         (bytes, header)
     };
+    if let Ok(mut downloads) = state.downloads.lock() {
+        downloads.remove(&transfer_id);
+    }
     if yzchat_crypto::blake3_hex(&bytes) != header.blake3_hex {
         warn!("file transfer {} failed hash check", header.transfer_id);
         return false;
@@ -6810,22 +8067,38 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
     {
         return false;
     }
-    let record = MessageRecord {
-        id: Uuid::now_v7().to_string(),
-        conversation_id: conversation_id.to_string(),
-        sender_id: peer.to_string(),
-        kind: header.media_kind.clone(),
-        body: header.file_name.clone(),
-        reply_to: None,
-        media_id: Some(media_id),
-        sent_millis: now_millis(),
-        status: "delivered".to_string(),
-    };
+    // Update the in-progress row created by
+    // `ensure_download_placeholder` (same id as the transfer), or
+    // create the message when the header arrived after the chunks
+    // and no placeholder exists.
+    let placeholder_id = header.transfer_id.to_string();
+    let mut record = state
+        .store
+        .get_message(&placeholder_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            conversation_id: conversation_id.to_string(),
+            sender_id: peer.to_string(),
+            kind: header.media_kind.clone(),
+            body: header.file_name.clone(),
+            reply_to: None,
+            media_id: None,
+            sent_millis: now_millis(),
+            status: "delivered".to_string(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
+        });
+    record.media_id = Some(media_id);
+    record.status = "delivered".to_string();
     if state.store.put_message(&record).is_err() {
         return false;
     }
     bump_unread(state, conversation_id);
     touch_conversation(state, conversation_id);
+    unarchive_on_message(state, conversation_id);
     info!("received file {} from {}", header.file_name, peer);
     true
 }
@@ -6871,6 +8144,166 @@ async fn flush_if_due(state: &Arc<AppState>, node: &Node, min_interval_millis: u
         *guard = now;
     }
     flush_queued_messages(state, node).await > 0
+}
+
+/// Whether a scheduled-message flush is due (at most once per 5 s).
+/// The timestamp is claimed here, so two consecutive loop
+/// iterations cannot both run the flush.
+fn scheduled_flush_due(state: &Arc<AppState>) -> bool {
+    let now = now_millis();
+    let last = state
+        .last_scheduled_flush_millis
+        .lock()
+        .ok()
+        .map_or(0, |guard| *guard);
+    if now.saturating_sub(last) < 5_000 {
+        return false;
+    }
+    if let Ok(mut guard) = state.last_scheduled_flush_millis.lock() {
+        *guard = now;
+    }
+    true
+}
+
+/// Send one due scheduled message through the live session.
+/// Text goes through the ratchet (1:1) or the group key
+/// (groups); media kinds re-send their stored bytes through the
+/// media path. The caller deletes the row on success and marks
+/// it failed on error — a failure never loses the row.
+/// The disappearing timer of the conversation is applied at send
+/// time, so a message scheduled before the timer was set still
+/// expires correctly.
+async fn send_scheduled_record(
+    state: &Arc<AppState>,
+    node: &Node,
+    record: &ScheduledMessageRecord,
+) -> anyhow::Result<()> {
+    let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) else {
+        anyhow::bail!("scheduled message has an invalid conversation id");
+    };
+    let timer = yzchat_messaging::disappearing::timer_for(&state.store, &record.conversation_id)
+        .ok()
+        .flatten();
+    let expires_at =
+        timer.and_then(|secs| yzchat_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
+    match record.kind.as_str() {
+        "text" => {
+            if is_group_conversation(state, conversation_id) {
+                return send_group_text_message(state, conversation_id, &record.body);
+            }
+            let peer_id = state
+                .session
+                .peer_of_conversation(conversation_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let Some(addr) = state.peer_addr(&peer_id) else {
+                anyhow::bail!("peer is not reachable right now");
+            };
+            state
+                .session
+                .send_via_node_with_expiry(node, addr, conversation_id, &record.body, expires_at)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        "image" | "video" | "voice" | "video_note" | "file" | "gif" | "sticker" => {
+            let Some(media_id) = &record.media_id else {
+                anyhow::bail!("scheduled {} has no media", record.kind);
+            };
+            let Some(media) = state.store.get_media(media_id).ok().flatten() else {
+                anyhow::bail!("scheduled media is gone from the store");
+            };
+            let Some(path) = &media.local_path else {
+                anyhow::bail!("scheduled media has no local file");
+            };
+            let bytes = std::fs::read(path)?;
+            let file_name = media
+                .file_name
+                .clone()
+                .unwrap_or_else(|| record.body.clone());
+            send_media_bytes_to(
+                state,
+                conversation_id,
+                &file_name,
+                &bytes,
+                &record.kind,
+                Some(path.clone()),
+            )
+        }
+        kind => anyhow::bail!("unknown scheduled message kind {kind}"),
+    }
+}
+
+/// Send due scheduled messages (at most once per 5 s). Returns
+/// how many were sent. Failed rows are kept, marked `failed`
+/// with the error, for the user to retry or discard.
+async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
+    if !scheduled_flush_due(state) {
+        return 0;
+    }
+    let Ok(due) = yzchat_messaging::schedule::due_scheduled(&state.store, now_millis()) else {
+        return 0;
+    };
+    let mut sent = 0;
+    for record in due {
+        match send_scheduled_record(state, node, &record).await {
+            Ok(()) => {
+                let _ = state.store.remove_scheduled_message(&record.id);
+                sent += 1;
+            }
+            Err(e) => {
+                let mut failed = record.clone();
+                failed.status = "failed".to_string();
+                failed.last_error = Some(e.to_string());
+                let _ = state.store.put_scheduled_message(&failed);
+            }
+        }
+    }
+    if sent > 0 {
+        info!("sent {sent} scheduled message(s)");
+    }
+    sent
+}
+
+/// Whether a disappearing-message sweep is due (at most once per
+/// 5 s). The timestamp is claimed here, so two consecutive loop
+/// iterations cannot both run the sweep.
+fn disappearing_sweep_due(state: &Arc<AppState>) -> bool {
+    let now = now_millis();
+    let last = state
+        .last_disappearing_sweep_millis
+        .lock()
+        .ok()
+        .map_or(0, |guard| *guard);
+    if now.saturating_sub(last) < 5_000 {
+        return false;
+    }
+    if let Ok(mut guard) = state.last_disappearing_sweep_millis.lock() {
+        *guard = now;
+    }
+    true
+}
+
+/// Delete expired disappearing messages (now that the store can
+/// delete them) and drop expired live-location shares. Returns
+/// `true` when anything changed, so the UI refreshes.
+fn sweep_disappearing_if_due(state: &Arc<AppState>) -> bool {
+    if !disappearing_sweep_due(state) {
+        return false;
+    }
+    let now = now_millis();
+    let mut changed = false;
+    if let Ok(expired) = yzchat_messaging::disappearing::sweep_expired(&state.store, now) {
+        for id in expired {
+            if state.store.delete_message(&id).unwrap_or(false) {
+                changed = true;
+            }
+        }
+    }
+    if let Ok(mut tracker) = state.location_tracker.lock() {
+        if !tracker.cleanup_expired(now).is_empty() {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Poll call and queue state from the node task. Returns
@@ -6941,6 +8374,14 @@ async fn node_task(
     // Last voice-timer text pushed to the UI, so the timer updates
     // once a second instead of every 50 ms poll.
     let mut voice_timer_shown = String::new();
+    let mut video_note_timer_shown = String::new();
+    // The DHT handle, for global endpoint-id search from the UI:
+    // cloned once here because the node moves into this task.
+    if let Some(dht) = node.dht_discovery() {
+        if let Ok(mut guard) = state.dht.lock() {
+            *guard = Some(dht.clone());
+        }
+    }
     // Last call-duration text pushed to the UI (same once-a-second
     // push pattern as the voice timer).
     let mut call_duration_shown = String::new();
@@ -6967,11 +8408,18 @@ async fn node_task(
                     addr,
                     conversation_id,
                     text,
+                    expires_at_millis,
                     done,
                 } => {
                     let outcome = state
                         .session
-                        .send_via_node(&node, addr, conversation_id, &text)
+                        .send_via_node_with_expiry(
+                            &node,
+                            addr,
+                            conversation_id,
+                            &text,
+                            expires_at_millis,
+                        )
                         .await
                         .map_err(|e| e.to_string())
                         .err();
@@ -7157,6 +8605,15 @@ async fn node_task(
         {
             messages_changed = true;
         }
+        // Scheduled messages whose send time arrived go out here
+        // (throttled to once per 5 s inside), and expired
+        // disappearing messages are deleted on the same cadence.
+        if send_scheduled_if_due(&state, &node).await > 0 {
+            messages_changed = true;
+        }
+        if sweep_disappearing_if_due(&state) {
+            messages_changed = true;
+        }
         // DHT status can change after a lookup (starting ->
         // working / unavailable): push the new text to Settings
         // when it does, so the page never shows a stale status.
@@ -7228,7 +8685,7 @@ async fn node_task(
             });
         }
         // Voice-note timer: while a recording runs, show the
-        // elapsed time against the 2-minute limit (updated here,
+        // elapsed time against the 10-minute limit (updated here,
         // once a second, from the poll loop).
         let recording_text = state
             .voice_recording
@@ -7238,7 +8695,7 @@ async fn node_task(
                 guard.as_ref().map(|recording| {
                     let elapsed = now_millis().saturating_sub(recording.started_millis) / 1000;
                     let elapsed = elapsed.min(MAX_VOICE_SECONDS);
-                    format!("Recording… {}:{:02} / 2:00", elapsed / 60, elapsed % 60)
+                    format!("Recording… {}:{:02} / 10:00", elapsed / 60, elapsed % 60)
                 })
             })
             .unwrap_or_default();
@@ -7248,6 +8705,33 @@ async fn node_task(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     app.set_voice_recording_text(SharedString::from(recording_text));
+                }
+            });
+        }
+        // Video-note timer: the same once-a-second elapsed display
+        // against the 60-second cap.
+        let video_note_text = state
+            .video_note_recording
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|recording| {
+                    let elapsed = now_millis().saturating_sub(recording.started_millis) / 1000;
+                    let elapsed = elapsed.min(yzchat_media::VIDEO_NOTE_MAX_SECONDS);
+                    format!(
+                        "Recording video note… {}:{:02} / 1:00",
+                        elapsed / 60,
+                        elapsed % 60
+                    )
+                })
+            })
+            .unwrap_or_default();
+        if video_note_text != video_note_timer_shown {
+            video_note_timer_shown.clone_from(&video_note_text);
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    app.set_video_note_recording_text(SharedString::from(video_note_text));
                 }
             });
         }
@@ -7319,17 +8803,11 @@ async fn node_task(
 // UI wiring
 // ---------------------------------------------------------------------------
 
-fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
-    // The search box is live: every edit re-filters the chat list
-    // (refresh_chats reads `search-text`).
-    let weak = app.as_weak();
-    let state_clone = state.clone();
-    app.on_search_chats(move || {
-        if let Some(app) = weak.upgrade() {
-            refresh_chats(&app, &state_clone);
-        }
-    });
-
+/// Wire the composer's Send button: the text is sent on a
+/// worker thread (the dial can take seconds) and the UI
+/// thread only refreshes and clears the input on success,
+/// so a failed send keeps the text for a retry.
+fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_send_message(move |text| {
@@ -7372,6 +8850,20 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
                         refresh_chats(app, &state_for_done);
                         refresh_messages(app, &state_for_done);
                         app.set_message_input(SharedString::from(""));
+                        app.set_editing_message(false);
+                        // The text went out, so the draft for this
+                        // chat is gone too.
+                        if let Some(conversation_id) = state_for_done
+                            .current_conversation
+                            .lock()
+                            .ok()
+                            .and_then(|guard| *guard)
+                        {
+                            let _ = yzchat_messaging::drafts::clear_draft(
+                                &state_for_done.store,
+                                conversation_id,
+                            );
+                        }
                     }
                     Err(e) => {
                         show_error(&weak_for_done, &e.to_string());
@@ -7380,6 +8872,20 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             },
         );
     });
+}
+
+fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
+    // The search box is live: every edit re-filters the chat list
+    // (refresh_chats reads `search-text`).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_search_chats(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
+
+    wire_send_message(app, state);
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -7402,6 +8908,16 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             clear_error(&weak);
             refresh_chats(&app, &state_clone);
             refresh_messages(&app, &state_clone);
+            // Draft restore: the composer's unsent text for this
+            // chat comes back (see the debounced save in
+            // `on_notify_typing`).
+            if let Some(id) = id {
+                let draft = yzchat_messaging::drafts::load_draft_text(&state_clone.store, id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                app.set_message_input(SharedString::from(draft));
+            }
         }
     });
 
@@ -7437,6 +8953,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     wire_contacts(app, state);
     wire_message_actions(app, state);
     wire_media_pick(app, state);
+    wire_video_note_and_packs(app, state);
 }
 
 /// Wire contact rows: tap to select (the Chat button opens the
@@ -8306,9 +9823,49 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
     // The composer's `edited` hook reports typing through here:
     // `send_typing` throttles and gates on the setting (see its
     // docs), so every keystroke does not become a P2P frame.
+    let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_notify_typing(move |typing| {
         send_typing(&state_clone, typing);
+        // Draft save (debounced 500 ms): the composer text is
+        // persisted per chat while typing, and restored when the
+        // chat is opened again (`on_select_chat`). Skipped while
+        // editing (the input holds the edit body, not a draft)
+        // and when there is no open conversation.
+        if state_clone
+            .editing_message_id
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .is_some()
+        {
+            return;
+        }
+        let now = now_millis();
+        let last = state_clone
+            .last_draft_save_millis
+            .lock()
+            .ok()
+            .map_or(0, |guard| *guard);
+        if now.saturating_sub(last) < 500 {
+            return;
+        }
+        if let Ok(mut guard) = state_clone.last_draft_save_millis.lock() {
+            *guard = now;
+        }
+        let Some(conversation_id) = state_clone
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+        else {
+            return;
+        };
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let text = app.get_message_input().to_string();
+        let _ = yzchat_messaging::drafts::save_draft(&state_clone.store, conversation_id, &text);
     });
 
     let weak = app.as_weak();
@@ -8366,6 +9923,341 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
             app.set_reply_context(SharedString::from(""));
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Sticker packs: import / uninstall / send from a pack
+// ---------------------------------------------------------------------------
+
+/// Rows for the sticker picker's pack list: every installed pack
+/// (bundled first, in install order), with a "N stickers" detail
+/// and whether the user may uninstall it (the bundled pack may
+/// not be).
+fn sticker_pack_items(state: &AppState) -> Vec<StickerPackItem> {
+    let Ok(packs) = state.sticker_packs.lock() else {
+        return Vec::new();
+    };
+    packs
+        .list_packs()
+        .into_iter()
+        .map(|pack| {
+            let count = pack.sticker_media_ids.len();
+            StickerPackItem {
+                pack_id: SharedString::from(pack.pack_id.clone()),
+                name: SharedString::from(pack.name),
+                detail: SharedString::from(format!(
+                    "{} sticker{}",
+                    count,
+                    if count == 1 { "" } else { "s" }
+                )),
+                can_uninstall: pack.pack_id != yzchat_media::BUNDLED_PACK_ID,
+            }
+        })
+        .collect()
+}
+
+/// Preview image for one pack sticker, from the media store: a
+/// pack sticker is identified by the BLAKE3 hash of its image
+/// bytes, and a received sticker's media record carries that
+/// hash, so the lookup is by hash. Returns the default (empty)
+/// image when the sticker's bytes are not on this device yet —
+/// the row still lists, and sending it explains why it cannot
+/// go yet.
+fn pack_sticker_image(state: &AppState, media_id: &str) -> (Image, bool) {
+    let Some(media) = state.store.get_media_by_hash(media_id).ok().flatten() else {
+        return (Image::default(), false);
+    };
+    if media.size_bytes > 8 * 1024 * 1024 {
+        return (Image::default(), false);
+    }
+    let Some(path) = media.local_path.as_deref() else {
+        return (Image::default(), false);
+    };
+    let path = Path::new(path);
+    if !path.exists() {
+        return (Image::default(), false);
+    }
+    match load_image_path(path) {
+        Some(image) => {
+            let has_image = image.size().width > 0 && image.size().height > 0;
+            (image, has_image)
+        }
+        None => (Image::default(), false),
+    }
+}
+
+/// Picker rows for stickers: the shipped stickers first, then
+/// every sticker of every user-installed pack (the bundled pack's
+/// stickers are the shipped ones, so they are not listed twice).
+/// Pack rows carry the pack id + media id, so the picker sends
+/// them through `send-pack-sticker` instead of by file name.
+fn sticker_picker_items(state: &AppState) -> Vec<AssetItem> {
+    let mut items = asset_items("stickers", "png");
+    let Ok(packs) = state.sticker_packs.lock() else {
+        return items;
+    };
+    for pack in packs.list_packs() {
+        if pack.pack_id == yzchat_media::BUNDLED_PACK_ID {
+            continue;
+        }
+        for media_id in &pack.sticker_media_ids {
+            let file_name = packs.file_name_for(media_id).unwrap_or(media_id.as_str());
+            let (image, has_image) = pack_sticker_image(state, media_id);
+            items.push(AssetItem {
+                name: SharedString::from(media_id),
+                label: SharedString::from(format!("{}: {file_name}", pack.name)),
+                image,
+                has_image,
+                pack_id: SharedString::from(pack.pack_id.clone()),
+                media_id: SharedString::from(media_id),
+            });
+        }
+    }
+    items
+}
+
+/// Refresh the sticker picker's pack list and sticker rows after
+/// an install / uninstall (and at startup, from the hydrated
+/// packs).
+fn refresh_sticker_packs(app: &AppWindow, state: &AppState) {
+    app.set_sticker_packs(ModelRc::new(VecModel::from(sticker_pack_items(state))));
+    app.set_sticker_names(ModelRc::new(VecModel::from(sticker_picker_items(state))));
+}
+
+/// Rows for the Settings emoji-set manager: every set (built-in
+/// Default first), with a "N emoji" detail, whether the user may
+/// delete it (the built-in set may not be), and whether it is the
+/// set the reaction picker shows.
+fn emoji_set_items(state: &AppState) -> Vec<EmojiSetItem> {
+    let Ok(sets) = yzchat_store::emoji_sets::list_emoji_sets(&state.store) else {
+        return Vec::new();
+    };
+    let active_id = yzchat_store::emoji_sets::active_emoji_set(&state.store)
+        .map_or_else(|_| BUILTIN_EMOJI_SET_ID.to_string(), |set| set.set_id);
+    sets.into_iter()
+        .map(|set| {
+            let count = set.emoji.len();
+            EmojiSetItem {
+                set_id: SharedString::from(set.set_id.clone()),
+                name: SharedString::from(set.name),
+                detail: SharedString::from(format!(
+                    "{} emoji{}",
+                    count,
+                    if count == 1 { "" } else { "s" }
+                )),
+                can_delete: !set.builtin,
+                is_active: set.set_id == active_id,
+            }
+        })
+        .collect()
+}
+
+/// Refresh the Settings emoji-set manager and the reaction
+/// picker's emoji list after a create / rename / delete /
+/// activate (and at startup, from the hydrated sets). The picker
+/// falls back to the built-in six when the store cannot be read,
+/// so a store error never leaves the picker empty.
+fn refresh_emoji_sets(app: &AppWindow, state: &AppState) {
+    app.set_emoji_sets(ModelRc::new(VecModel::from(emoji_set_items(state))));
+    let emoji: Vec<SharedString> = yzchat_store::emoji_sets::picker_emoji(&state.store)
+        .map_or_else(
+            |_| {
+                BUILTIN_EMOJI
+                    .iter()
+                    .map(|emoji| SharedString::from(*emoji))
+                    .collect()
+            },
+            |list| list.into_iter().map(SharedString::from).collect(),
+        );
+    app.set_active_reaction_emoji(ModelRc::new(VecModel::from(emoji)));
+}
+
+/// Open the native file picker to choose a sticker-pack file to
+/// import. Returns `Ok(None)` when the user cancels; see
+/// `local_file_from_picked` for what the returned file is.
+fn pick_sticker_pack_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    run_picker_blocking(|tx| {
+        robius_file_picker::FileDialog::new()
+            .add_filter("Sticker pack", &["json"])
+            .pick_file(move |result| {
+                let _ = tx.send(local_file_from_picked(result));
+            })
+    })
+}
+
+/// Install a sticker pack from its pack-file bytes: parse +
+/// validate the manifest, refuse a pack id that is already
+/// installed, persist the record, then install it in memory.
+/// Returns a status-line message naming the installed pack.
+///
+/// # Errors
+///
+/// Returns an error when the bytes are not UTF-8, the JSON does
+/// not parse or fails validation, the pack is already installed,
+/// or the store cannot persist it. A failure leaves nothing
+/// half-installed: the in-memory install is rolled back out of
+/// the store when it fails.
+fn install_sticker_pack_json(state: &AppState, bytes: &[u8]) -> anyhow::Result<String> {
+    let json = String::from_utf8(bytes.to_vec())
+        .map_err(|_| anyhow::anyhow!("sticker pack file is not UTF-8 text"))?;
+    let manifest = yzchat_media::parse_pack_manifest(&json).map_err(anyhow::Error::msg)?;
+    let already = state
+        .sticker_packs
+        .lock()
+        .is_ok_and(|packs| packs.is_installed(&manifest.pack_id));
+    if already {
+        anyhow::bail!("sticker pack {} is already installed", manifest.pack_id);
+    }
+    let record = yzchat_media::install_pack(&manifest).map_err(anyhow::Error::msg)?;
+    state.store.put_sticker_pack(&record)?;
+    if let Ok(mut packs) = state.sticker_packs.lock() {
+        if let Err(e) = packs.install_manifest(&manifest) {
+            let _ = state.store.delete_sticker_pack(&manifest.pack_id);
+            return Err(anyhow::Error::msg(e));
+        }
+    }
+    Ok(format!(
+        "Installed sticker pack “{}” ({} stickers)",
+        manifest.name,
+        manifest.stickers.len()
+    ))
+}
+
+/// Import a sticker pack from a pack file chosen in the native
+/// file picker. The picker blocks while the user chooses, and
+/// the read + install run on a worker thread; the UI thread only
+/// refreshes on success. Garbage files are rejected with the
+/// validation error, never a crash, and cancelling is silent.
+fn import_sticker_pack(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+    set_busy(weak, "Picking sticker pack…");
+    let weak_for_done = weak.clone();
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || -> anyhow::Result<String> {
+            let local = pick_sticker_pack_file()?;
+            let Some(local) = local else {
+                return Ok(String::new());
+            };
+            // `local` stays alive until the bytes are read; on
+            // Android that is when the staged temp copy is deleted.
+            let bytes = std::fs::read(local.path())?;
+            install_sticker_pack_json(&state_for_work, &bytes)
+        },
+        move |app, result| {
+            clear_busy(&weak_for_done);
+            match result {
+                Ok(message) if !message.is_empty() => {
+                    clear_error(&weak_for_done);
+                    app.set_status_text(SharedString::from(message));
+                    refresh_sticker_packs(app, &state_for_done);
+                }
+                Ok(_) => {}
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            }
+        },
+    );
+}
+
+/// Uninstall an installed sticker pack from the store and the
+/// in-memory registry. The bundled pack is protected and an
+/// unknown id is an error, so this never silently removes the
+/// wrong thing.
+///
+/// # Errors
+///
+/// Returns an error when the pack is the bundled pack, is not
+/// installed, or the store cannot delete it.
+fn uninstall_sticker_pack_from_state(state: &AppState, pack_id: &str) -> anyhow::Result<()> {
+    if pack_id == yzchat_media::BUNDLED_PACK_ID {
+        anyhow::bail!("the bundled yzchat classic pack cannot be uninstalled");
+    }
+    let installed = state
+        .sticker_packs
+        .lock()
+        .map_err(|_| anyhow::anyhow!("sticker pack store is unavailable"))?
+        .is_installed(pack_id);
+    if !installed {
+        anyhow::bail!("sticker pack {pack_id} is not installed");
+    }
+    state.store.delete_sticker_pack(pack_id)?;
+    if let Ok(mut packs) = state.sticker_packs.lock() {
+        let _ = packs.uninstall_user_pack(pack_id);
+    }
+    Ok(())
+}
+
+/// Uninstall a sticker pack from the picker's Uninstall button:
+/// the bundled pack is refused with a clear error, anything else
+/// leaves the store and the picker at once.
+fn uninstall_sticker_pack(weak: &Weak<AppWindow>, state: &Arc<AppState>, pack_id: &str) {
+    match uninstall_sticker_pack_from_state(state, pack_id) {
+        Ok(()) => {
+            clear_error(weak);
+            if let Some(app) = weak.upgrade() {
+                app.set_status_text(SharedString::from(format!(
+                    "Uninstalled sticker pack {pack_id}"
+                )));
+                refresh_sticker_packs(&app, state);
+            }
+        }
+        Err(e) => show_error(weak, &e.to_string()),
+    }
+}
+
+/// Send a sticker from a user-installed pack: the pack must be
+/// installed and contain the sticker, and the sticker's image
+/// bytes must already be on this device (received over P2P — a
+/// pack file is only a manifest, it carries no image bytes).
+/// The send dials the peer once per 64 KiB chunk, so it runs on
+/// a worker thread like `send_asset`; the UI thread only
+/// refreshes on success.
+fn send_pack_sticker(weak: &Weak<AppWindow>, state: &Arc<AppState>, pack_id: &str, media_id: &str) {
+    let pack_id = pack_id.to_string();
+    let media_id = media_id.to_string();
+    let weak_for_done = weak.clone();
+    let state_for_work = state.clone();
+    let state_for_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || -> anyhow::Result<()> {
+            let (file_name, hash) = {
+                let packs = state_for_work
+                    .sticker_packs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("sticker pack store is unavailable"))?;
+                let send = packs
+                    .send_sticker(&pack_id, &media_id)
+                    .map_err(anyhow::Error::msg)?;
+                let file_name = packs
+                    .file_name_for(send.media_id())
+                    .unwrap_or(send.media_id())
+                    .to_string();
+                (file_name, send.media_id().to_string())
+            };
+            let Some(media) = state_for_work.store.get_media_by_hash(&hash).ok().flatten() else {
+                anyhow::bail!(
+                    "sticker image is not on this device yet — ask the sender to send it first"
+                );
+            };
+            let Some(path) = media.local_path.clone() else {
+                anyhow::bail!(
+                    "sticker image is not on this device yet — ask the sender to send it first"
+                );
+            };
+            let bytes = std::fs::read(&path)?;
+            send_media_bytes(&state_for_work, &file_name, &bytes, "sticker", Some(path))
+        },
+        move |app, result| match result {
+            Ok(()) => {
+                clear_error(&weak_for_done);
+                refresh_chats(app, &state_for_done);
+                refresh_messages(app, &state_for_done);
+            }
+            Err(e) => show_error(&weak_for_done, &e.to_string()),
+        },
+    );
 }
 
 /// Wire media picking and sticker / GIF sending callbacks.
@@ -8471,6 +10363,1043 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_send_gif(move |name| {
         send_asset(&weak, &state_clone, "gifs", name.as_str(), "gif");
+    });
+}
+
+/// Wire video-note in-bubble playback and sticker-pack import /
+/// uninstall / send-from-pack callbacks. Split out of
+/// `wire_media_pick` so neither function trips the line limit.
+fn wire_video_note_and_packs(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_play_video_note(move |id| {
+        toggle_video_note_playback(&weak, &state_clone, id.as_str());
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_import_sticker_pack(move || {
+        import_sticker_pack(&weak, &state_clone);
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_uninstall_sticker_pack(move |pack_id| {
+        uninstall_sticker_pack(&weak, &state_clone, pack_id.as_str());
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_send_pack_sticker(move |pack_id, media_id| {
+        send_pack_sticker(&weak, &state_clone, pack_id.as_str(), media_id.as_str());
+    });
+}
+
+/// Conversation id for a chat-list title, or `None` when the
+/// title is not a known chat.
+fn conversation_id_for_chat(state: &AppState, title: &str) -> Option<Uuid> {
+    state
+        .chat_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(title).copied())
+}
+
+/// The open conversation, or `None` when no chat is selected.
+fn open_conversation_id(state: &AppState) -> Option<Uuid> {
+    state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+}
+
+/// One of the group-role actions the Groups page offers.
+#[derive(Clone, Copy)]
+enum GroupRoleAction {
+    Promote,
+    Demote,
+    Transfer,
+}
+
+/// Apply a role change to a group's record (promote / demote /
+/// transfer ownership). Role changes are stored immediately and
+/// propagate to members on the next group-key rotation (the
+/// `GroupKeyFrame` carries the roles); the caller refreshes the
+/// groups list.
+fn apply_group_role(
+    state: &AppState,
+    group_id: Uuid,
+    target: &str,
+    action: GroupRoleAction,
+) -> anyhow::Result<()> {
+    let mut record = state
+        .store
+        .get_group_record(&group_id.to_string())
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("no group record for {group_id}"))?;
+    match action {
+        GroupRoleAction::Promote => {
+            yzchat_messaging::roles::promote(&mut record, &state.local_peer_id, target)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        GroupRoleAction::Demote => {
+            yzchat_messaging::roles::demote(&mut record, &state.local_peer_id, target)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        GroupRoleAction::Transfer => {
+            yzchat_messaging::roles::transfer_ownership(&mut record, &state.local_peer_id, target)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
+    state.store.put_group_record(&record)?;
+    Ok(())
+}
+
+/// Convert a group to a channel (or back): flip the channel flag
+/// on the record and the conversation kind, so the role list and
+/// the chat list agree.
+fn convert_group_kind(state: &AppState, group_id: Uuid, to_channel: bool) -> anyhow::Result<()> {
+    let mut record = state
+        .store
+        .get_group_record(&group_id.to_string())
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("no group record for {group_id}"))?;
+    if to_channel {
+        yzchat_messaging::channels::convert_to_channel(&mut record, &state.local_peer_id)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    } else {
+        yzchat_messaging::channels::convert_to_group(&mut record, &state.local_peer_id)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    state.store.put_group_record(&record)?;
+    if let Some(mut conversation) = conversation_record(state, group_id) {
+        conversation.kind = if to_channel {
+            "channel".to_string()
+        } else {
+            "group".to_string()
+        };
+        state.store.put_conversation(&conversation)?;
+    }
+    Ok(())
+}
+
+/// Wire the Telegram-round callbacks: message edit / forward /
+/// pin / schedule, folders + archive, global DHT search,
+/// disappearing timers, live location, video notes, channels and
+/// group roles, and GIF saving. Each handler is small and
+/// synchronous; anything that dials a peer runs through the
+/// existing node-task paths (`fan_out_envelope`, the offline
+/// queue) instead of blocking the UI thread.
+fn wire_telegram_features(app: &AppWindow, state: &Arc<AppState>) {
+    wire_telegram_message_edit(app, state);
+    wire_telegram_message_delete(app, state);
+    wire_telegram_forward(app, state);
+    wire_telegram_polls(app, state);
+    wire_telegram_pins(app, state);
+    wire_telegram_schedule(app, state);
+    wire_telegram_folders(app, state);
+    wire_telegram_search(app, state);
+    wire_telegram_disappearing(app, state);
+    wire_telegram_location(app, state);
+    wire_telegram_video_notes(app, state);
+    wire_telegram_groups(app, state);
+    wire_telegram_roles(app, state);
+    wire_telegram_gifs(app, state);
+}
+
+fn wire_telegram_message_edit(app: &AppWindow, state: &Arc<AppState>) {
+    // -- message edit -------------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_edit_message(move |id| {
+        let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid message id for edit");
+            return;
+        };
+        let Ok(Some(record)) = state_clone.store.get_message(&message_id.to_string()) else {
+            show_error(&weak, "unknown message");
+            return;
+        };
+        if record.sender_id != state_clone.local_peer_id {
+            show_error(&weak, "only your own messages can be edited");
+            return;
+        }
+        if !matches!(record.kind.as_str(), "text" | "reply") {
+            show_error(&weak, "only text messages can be edited");
+            return;
+        }
+        if let Ok(mut editing) = state_clone.editing_message_id.lock() {
+            *editing = Some(message_id.to_string());
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_editing_message(true);
+            app.set_message_input(SharedString::from(record.body));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_cancel_edit(move || {
+        if let Ok(mut editing) = state_clone.editing_message_id.lock() {
+            *editing = None;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_editing_message(false);
+        }
+    });
+}
+
+fn wire_telegram_message_delete(app: &AppWindow, state: &Arc<AppState>) {
+    // -- message delete-for-everyone ----------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_message(move |id| {
+        let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid message id for delete");
+            return;
+        };
+        let Ok(Some(record)) = state_clone.store.get_message(&message_id.to_string()) else {
+            show_error(&weak, "unknown message");
+            return;
+        };
+        if record.sender_id != state_clone.local_peer_id {
+            show_error(&weak, "only your own messages can be deleted");
+            return;
+        }
+        if yzchat_messaging::delete::is_deleted(&record) {
+            show_error(&weak, "this message was already deleted");
+            return;
+        }
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "no conversation open");
+            return;
+        };
+        match send_message_delete(&state_clone, conversation_id, id.as_str()) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_polls(app: &AppWindow, state: &Arc<AppState>) {
+    // -- polls --------------------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_create_poll(move |question, option_1, option_2, option_3, option_4| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let options = vec![
+            option_1.to_string(),
+            option_2.to_string(),
+            option_3.to_string(),
+            option_4.to_string(),
+        ];
+        match send_poll_create(&state_clone, conversation_id, question.as_str(), &options) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_vote_in_poll(move |id, option_index| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let Ok(poll_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid poll id");
+            return;
+        };
+        let Ok(option_index) = usize::try_from(option_index) else {
+            show_error(&weak, "invalid poll option");
+            return;
+        };
+        match send_poll_vote(&state_clone, conversation_id, poll_id, option_index) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_close_poll(move |id| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let Ok(poll_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid poll id");
+            return;
+        };
+        match send_poll_close(&state_clone, conversation_id, poll_id) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
+    // -- message forward ----------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_forward_message(move |id| {
+        if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
+            *forwarding = Some(id.to_string());
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_forward_pick_for(SharedString::from(id.as_str()));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_cancel_forward(move || {
+        if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
+            *forwarding = None;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_forward_pick_for(SharedString::from(""));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_forward_to_chat(move |message_id, chat_name| {
+        let Ok(id) = Uuid::parse_str(message_id.as_str()) else {
+            show_error(&weak, "invalid message id for forward");
+            return;
+        };
+        let Some(target) = conversation_id_for_chat(&state_clone, chat_name.as_str()) else {
+            show_error(&weak, "unknown chat to forward to");
+            return;
+        };
+        // The forwarded message is stored Queued; the node
+        // task's offline flush sends it when the peer is
+        // reachable, exactly like any other queued message.
+        match yzchat_messaging::forward::forward_message(
+            &state_clone.store,
+            &state_clone.local_peer_id,
+            id,
+            target,
+        ) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
+                    *forwarding = None;
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.set_forward_pick_for(SharedString::from(""));
+                    refresh_chats(&app, &state_clone);
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_pins(app: &AppWindow, state: &Arc<AppState>) {
+    // -- pins -----------------------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pin_message(move |id| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid message id for pin");
+            return;
+        };
+        let result = (|| -> anyhow::Result<()> {
+            let pinned = yzchat_messaging::pins::pinned_ids(&state_clone.store, conversation_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if pinned.contains(&message_id.to_string()) {
+                yzchat_messaging::pins::unpin_message(
+                    &state_clone.store,
+                    conversation_id,
+                    message_id,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            } else {
+                yzchat_messaging::pins::pin_message(
+                    &state_clone.store,
+                    conversation_id,
+                    message_id,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            let frame =
+                yzchat_messaging::pins::current_pin_state(&state_clone.store, conversation_id)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let envelope = yzchat_messaging::envelope::Envelope::for_pin_state(
+                state_clone.local_peer_id.clone(),
+                frame,
+            );
+            fan_out_envelope(&state_clone, conversation_id, &envelope);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
+    // -- scheduled messages ---------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_schedule_message(move |minutes| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let text = weak
+            .upgrade()
+            .map_or_else(String::new, |app| app.get_message_input().to_string());
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            show_error(&weak, "type a message first, then schedule it");
+            return;
+        }
+        let minutes: u64 = minutes.trim().parse().unwrap_or(60).clamp(1, 525_600);
+        let reply_to = state_clone.reply_to.lock().ok().and_then(|guard| *guard);
+        match yzchat_messaging::schedule::schedule_message(
+            &state_clone.store,
+            conversation_id,
+            "text",
+            &text,
+            None,
+            reply_to,
+            now_millis().saturating_add(minutes.saturating_mul(60_000)),
+        ) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Ok(mut guard) = state_clone.reply_to.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut context) = state_clone.reply_context.lock() {
+                    context.clear();
+                }
+                if let Some(app) = weak.upgrade() {
+                    app.set_message_input(SharedString::from(""));
+                    app.set_reply_context(SharedString::from(""));
+                    let _ =
+                        yzchat_messaging::drafts::clear_draft(&state_clone.store, conversation_id);
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_cancel_scheduled(move |id| {
+        match yzchat_messaging::schedule::cancel_scheduled(&state_clone.store, id.as_str()) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
+    // -- folders + archive ----------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_folder_filter(move |name| {
+        if let Some(app) = weak.upgrade() {
+            app.set_folder_filter(SharedString::from(name.as_str()));
+            refresh_chats(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_move_chat_to_folder(move |chat_name, folder| {
+        let Some(id) = conversation_id_for_chat(&state_clone, chat_name.as_str()) else {
+            show_error(&weak, "unknown chat to move");
+            return;
+        };
+        let folder = folder.trim();
+        let result = if folder.is_empty() {
+            yzchat_messaging::folders::move_conversation(&state_clone.store, &id.to_string(), None)
+        } else {
+            match yzchat_messaging::folders::validate_folder_name(folder) {
+                Ok(validated) => yzchat_messaging::folders::move_conversation(
+                    &state_clone.store,
+                    &id.to_string(),
+                    Some(&validated),
+                ),
+                Err(e) => {
+                    show_error(&weak, &e.to_string());
+                    return;
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_archive_chat(move |chat_name| {
+        let Some(id) = conversation_id_for_chat(&state_clone, chat_name.as_str()) else {
+            show_error(&weak, "unknown chat to archive");
+            return;
+        };
+        let Some(record) = conversation_record(&state_clone, id) else {
+            show_error(&weak, "unknown chat to archive");
+            return;
+        };
+        match yzchat_messaging::folders::archive_conversation(
+            &state_clone.store,
+            &id.to_string(),
+            !record.archived,
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_search(app: &AppWindow, state: &Arc<AppState>) {
+    // -- global DHT search ----------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_search_peer(move |text| {
+        let Some(peer_id) = yzchat_p2p::parse_endpoint_id(text.as_str()) else {
+            if let Some(app) = weak.upgrade() {
+                app.set_peer_search_status(SharedString::from(
+                    "not a valid endpoint ID — paste the 64-hex-character ID",
+                ));
+                app.set_peer_search_result(SharedString::from(""));
+                app.set_peer_search_invite(SharedString::from(""));
+            }
+            return;
+        };
+        let Some(dht) = state_clone.dht.lock().ok().and_then(|guard| guard.clone()) else {
+            if let Some(app) = weak.upgrade() {
+                app.set_peer_search_status(SharedString::from(
+                    "DHT discovery is off — turn it on in Settings first",
+                ));
+                app.set_peer_search_result(SharedString::from(""));
+                app.set_peer_search_invite(SharedString::from(""));
+            }
+            return;
+        };
+        if let Some(app) = weak.upgrade() {
+            app.set_peer_search_status(SharedString::from("Searching the DHT…"));
+        }
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        std::thread::spawn(move || {
+            let found = state_for_done
+                .runtime
+                .block_on(yzchat_p2p::search_by_endpoint_id(&dht, peer_id));
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(app) = weak_for_done.upgrade() else {
+                    return;
+                };
+                if let Some(result) = found {
+                    let invite = yzchat_p2p::KnownPeerCache::format_invite_with_push(
+                        &result.addr,
+                        None,
+                        result.push_endpoint.as_ref(),
+                    );
+                    let id_str = result.endpoint_id.to_string();
+                    let short = &id_str[..8.min(id_str.len())];
+                    app.set_peer_search_status(SharedString::from(format!("Found peer {short}…")));
+                    app.set_peer_search_result(SharedString::from(id_str));
+                    app.set_peer_search_invite(SharedString::from(invite));
+                } else {
+                    app.set_peer_search_status(SharedString::from(
+                        "No peer with that ID on the DHT",
+                    ));
+                    app.set_peer_search_result(SharedString::from(""));
+                    app.set_peer_search_invite(SharedString::from(""));
+                }
+            });
+        });
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_found_peer(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let invite = app.get_peer_search_invite().to_string();
+        if invite.is_empty() {
+            return;
+        }
+        // `add_contact` starts the handshake (blocking dial), so
+        // it runs on a worker thread like the Contacts form.
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || add_contact(&state_for_work, &invite, ""),
+            move |app, result| match result {
+                Ok(()) => {
+                    clear_error(&weak_for_done);
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
+                }
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            },
+        );
+    });
+}
+
+fn wire_telegram_disappearing(app: &AppWindow, state: &Arc<AppState>) {
+    // -- disappearing messages ------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_disappearing_timer(move |secs| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let timer = u64::try_from(secs).ok();
+        match yzchat_messaging::disappearing::set_timer(
+            &state_clone.store,
+            &conversation_id.to_string(),
+            timer,
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+/// Plain-language status line for a failed GPS fix request, for
+/// the location panel. Every failure falls back to manual entry;
+/// none of these messages promises a coordinate.
+fn gps_fix_error_message(error: yzchat_messaging::location::LocationFixError) -> &'static str {
+    use yzchat_messaging::location::LocationFixError;
+    match error {
+        LocationFixError::NoPermission => {
+            "Location permission is off — allow Location for yzchat in Android Settings, then tap “Use my location” again."
+        }
+        LocationFixError::LocationDisabled => {
+            "Location is off — turn on Location in Android Settings, then tap “Use my location” again."
+        }
+        LocationFixError::Timeout => {
+            "No GPS fix in 20 s — move somewhere with a clear view of the sky and try again, or paste coordinates instead."
+        }
+        LocationFixError::NoFix => {
+            "Could not get a location fix — try again, or paste coordinates instead."
+        }
+        LocationFixError::Unavailable => {
+            "GPS is not available on this device — paste coordinates instead; they will be shared as manual, never as GPS."
+        }
+    }
+}
+
+/// "Use my location": fetch one real GPS fix (Android) and fill
+/// the fields with it. The fix runs on a worker thread — the
+/// helper blocks up to the timeout — and the UI thread stays
+/// free. Desktop has no GPS source: the request fails with
+/// Unavailable and the status line says so, honestly.
+fn wire_location_gps_fix(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_request_gps_fix(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        // Android only: the location permission is requested on
+        // demand, not at startup. When it is not granted yet, ask
+        // for it and tell the user to tap again after allowing
+        // it — the dialog's result is not forwarded to Rust, so
+        // there is nothing to wait on here.
+        #[cfg(target_os = "android")]
+        {
+            if !crate::android::location_permission_granted() {
+                crate::android::request_location_permission();
+                app.set_location_status(SharedString::from(
+                    "Location permission requested — allow Location for yzchat, then tap “Use my location” again.",
+                ));
+                return;
+            }
+        }
+        app.set_location_status(SharedString::from("Getting GPS fix…"));
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || crate::android::request_gps_fix(crate::android::GPS_FIX_TIMEOUT_MILLIS),
+            move |app, result| {
+                match result {
+                    Ok(fix) => {
+                        if let Ok(mut pending) = state_for_done.pending_location_fix.lock() {
+                            *pending = Some(fix);
+                        }
+                        app.set_location_lat(SharedString::from(format!("{:.6}", fix.lat)));
+                        app.set_location_lon(SharedString::from(format!("{:.6}", fix.lon)));
+                        app.set_location_status(SharedString::from(format!(
+                            "{} fix ±{:.0} m — tap a duration below to share it, or edit the coordinates to share them as manual instead.",
+                            fix.source_label(),
+                            fix.accuracy_meters
+                        )));
+                        clear_error(&weak_for_done);
+                    }
+                    Err(error) => {
+                        app.set_location_status(SharedString::from(gps_fix_error_message(error)));
+                    }
+                }
+            },
+        );
+    });
+}
+
+fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
+    // -- live location ----------------------------------------------------
+    wire_location_gps_fix(app, state);
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_share_live_location(move |duration_secs| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let Ok(lat) = app.get_location_lat().trim().parse::<f64>() else {
+            show_error(&weak, "enter a latitude, e.g. 23.8103");
+            return;
+        };
+        let Ok(lon) = app.get_location_lon().trim().parse::<f64>() else {
+            show_error(&weak, "enter a longitude, e.g. 90.4125");
+            return;
+        };
+        // A stored GPS fix applies only when the fields still
+        // hold its coordinates: editing the fields after a fix
+        // falls back to manual, so a fix can never silently
+        // become a different position. Manual coordinates carry
+        // no measured accuracy: record the maximum, so receivers
+        // never mistake them for a GPS fix.
+        let pending_fix = state_clone
+            .pending_location_fix
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .filter(|fix| fix.matches(lat, lon));
+        let share = match pending_fix {
+            Some(fix) => LiveLocationShare::start_share_from_fix(
+                conversation_id,
+                state_clone.local_peer_id.clone(),
+                fix,
+                u64::try_from(duration_secs).unwrap_or(0),
+                now_millis(),
+            ),
+            None => LiveLocationShare::start_share(
+                conversation_id,
+                state_clone.local_peer_id.clone(),
+                lat,
+                lon,
+                yzchat_messaging::MAX_LOCATION_ACCURACY_METERS,
+                u64::try_from(duration_secs).unwrap_or(0),
+                now_millis(),
+            ),
+        };
+        let share = match share {
+            Ok(share) => share,
+            Err(e) => {
+                show_error(&weak, &e.to_string());
+                return;
+            }
+        };
+        // The fix is single-use: a later share re-checks the
+        // fields against a fresh fix instead of reusing this one.
+        if let Ok(mut pending) = state_clone.pending_location_fix.lock() {
+            *pending = None;
+        }
+        app.set_location_status(SharedString::from(""));
+        let Ok((kind, payload)) = share.to_frame_payload() else {
+            show_error(&weak, "could not encode live location");
+            return;
+        };
+        let envelope = yzchat_messaging::envelope::Envelope::for_custom(
+            state_clone.local_peer_id.clone(),
+            conversation_id,
+            yzchat_messaging::envelope::CustomFrame {
+                kind,
+                payload_json: payload,
+            },
+        );
+        fan_out_envelope(&state_clone, conversation_id, &envelope);
+        if let Ok(mut tracker) = state_clone.location_tracker.lock() {
+            tracker.start(share);
+        }
+        clear_error(&weak);
+        refresh_messages(&app, &state_clone);
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_stop_live_location(move |share_id| {
+        let Ok(id) = Uuid::parse_str(share_id.as_str()) else {
+            show_error(&weak, "invalid share id");
+            return;
+        };
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            return;
+        };
+        if let Ok(mut tracker) = state_clone.location_tracker.lock() {
+            tracker.stop(id);
+        }
+        let payload = serde_json::json!({ "share_id": id.to_string() }).to_string();
+        let envelope = yzchat_messaging::envelope::Envelope::for_custom(
+            state_clone.local_peer_id.clone(),
+            conversation_id,
+            yzchat_messaging::envelope::CustomFrame {
+                kind: "live_location_stop".to_string(),
+                payload_json: payload,
+            },
+        );
+        fan_out_envelope(&state_clone, conversation_id, &envelope);
+        if let Some(app) = weak.upgrade() {
+            refresh_messages(&app, &state_clone);
+        }
+    });
+}
+
+fn wire_telegram_video_notes(app: &AppWindow, state: &Arc<AppState>) {
+    // -- video notes ------------------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_video_note(move || {
+        toggle_video_note_record(&weak, &state_clone);
+    });
+}
+
+fn wire_telegram_groups(app: &AppWindow, state: &Arc<AppState>) {
+    // -- channels + group roles -------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_create_channel(move |name| {
+        let members: Vec<String> = state_clone
+            .group_draft_members
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        // Like `create_group`: key distribution blocks on each
+        // dial, so this runs on a worker thread.
+        let name = name.to_string();
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let state_for_work = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || create_channel(&state_for_work, name.as_str(), members),
+            move |app, result| match result {
+                Ok(conversation) => {
+                    clear_error(&weak_for_done);
+                    if let Ok(mut draft) = state_for_done.group_draft_members.lock() {
+                        draft.clear();
+                    }
+                    if let Ok(mut draft_id) = state_for_done.group_draft_id.lock() {
+                        *draft_id = None;
+                    }
+                    app.set_group_name_input(SharedString::from(""));
+                    app.set_group_editing_id(SharedString::from(""));
+                    app.set_current_chat(SharedString::from(conversation.title));
+                    refresh_chats(app, &state_for_done);
+                    refresh_messages(app, &state_for_done);
+                    refresh_groups(app, &state_for_done);
+                }
+                Err(e) => show_error(&weak_for_done, &e.to_string()),
+            },
+        );
+    });
+}
+
+fn wire_telegram_roles(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_promote_member(move |group_id, peer_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        match apply_group_role(&state_clone, id, peer_id.as_str(), GroupRoleAction::Promote) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_demote_member(move |group_id, peer_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        match apply_group_role(&state_clone, id, peer_id.as_str(), GroupRoleAction::Demote) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_transfer_ownership(move |group_id, peer_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        match apply_group_role(
+            &state_clone,
+            id,
+            peer_id.as_str(),
+            GroupRoleAction::Transfer,
+        ) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_convert_to_channel(move |group_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        match convert_group_kind(&state_clone, id, true) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_convert_to_group(move |group_id| {
+        let Ok(id) = Uuid::parse_str(group_id.as_str()) else {
+            show_error(&weak, "invalid group id");
+            return;
+        };
+        match convert_group_kind(&state_clone, id, false) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_chats(&app, &state_clone);
+                    refresh_groups(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+}
+
+fn wire_telegram_gifs(app: &AppWindow, state: &Arc<AppState>) {
+    // -- save a GIF ---------------------------------------------------------
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_save_gif(move |name| {
+        let Some(entry) = bundled_gifs()
+            .into_iter()
+            .find(|gif| gif.file_name == name.as_str())
+        else {
+            show_error(&weak, "unknown GIF");
+            return;
+        };
+        let path = state_clone.data_dir.join(yzchat_media::SAVED_GIFS_FILE);
+        match yzchat_media::GifCollection::load(&path).and_then(|mut collection| {
+            collection.add(&entry.media_id, &entry.tags)?;
+            collection.save()
+        }) {
+            Ok(()) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_status_text(SharedString::from(format!(
+                        "Saved GIF {}",
+                        entry.file_name
+                    )));
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
     });
 }
 
@@ -8721,8 +11650,9 @@ fn send_asset(weak: &Weak<AppWindow>, state: &Arc<AppState>, subdir: &str, name:
 // Voice notes: record (microphone -> Opus) and playback
 // ---------------------------------------------------------------------------
 
-/// Maximum voice-note length: 2 minutes.
-const MAX_VOICE_SECONDS: u64 = 120;
+/// Maximum voice-note length: 10 minutes (Telegram parity;
+/// the old 2-minute cap cut real voice messages short).
+const MAX_VOICE_SECONDS: u64 = 600;
 
 /// Start recording a voice note in the current chat, or stop the
 /// recording in progress and send it. This is the Voice button's
@@ -8787,7 +11717,7 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     }
     if let Some(app) = weak.upgrade() {
         app.set_voice_recording(true);
-        app.set_voice_recording_text(SharedString::from("Recording… 0:00 / 2:00"));
+        app.set_voice_recording_text(SharedString::from("Recording… 0:00 / 10:00"));
         app.set_busy_text(SharedString::from(
             "Recording voice note — tap Voice again to stop & send",
         ));
@@ -8827,12 +11757,22 @@ fn record_voice_note(
         }
     };
     let mut packets: Vec<Vec<u8>> = Vec::new();
+    // One peak byte per 20 ms frame; five frames collapse into
+    // one 100 ms waveform bucket at the end (see
+    // `write_voice_waveform_sidecar`).
+    let mut frame_peaks: Vec<u8> = Vec::new();
     while !stop.load(Ordering::SeqCst)
         && now_millis().saturating_sub(started) < MAX_VOICE_SECONDS * 1000
     {
         match device.capture_frame() {
             Ok(frame) => {
                 let frame48 = resample_pcm_i16(&frame, rate_in, 48_000, channels_in);
+                let peak = frame48
+                    .iter()
+                    .map(|sample| sample.unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                frame_peaks.push(u8::try_from(u32::from(peak) * 255 / 32_768).unwrap_or(u8::MAX));
                 // Opus wants exactly 20 ms per channel (960 samples
                 // at 48 kHz); a resampled frame can be a sample or
                 // two short, so pad with silence rather than
@@ -8857,6 +11797,10 @@ fn record_voice_note(
             }
         }
     }
+    let waveform: Vec<u8> = frame_peaks
+        .chunks(5)
+        .map(|frames| *frames.iter().max().unwrap_or(&0))
+        .collect();
     let channels_out: u8 = if channels_in == 1 { 1 } else { 2 };
     if packets.is_empty() {
         finish_recording_ui(state, weak, "voice note was empty — nothing sent");
@@ -8874,6 +11818,17 @@ fn record_voice_note(
     };
     match send_media_bytes(state, &name, &bytes, "voice", stored_path) {
         Ok(()) => {
+            // Waveform sidecar: the message row was just stored,
+            // so find its media id and persist the peaks under it
+            // for `voice_waveform_for` to render.
+            if let Some(conversation_id) = state
+                .current_conversation
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+            {
+                write_voice_waveform_sidecar(state, conversation_id, &name, &waveform);
+            }
             if let Ok(mut guard) = state.voice_recording.lock() {
                 *guard = None;
             }
@@ -8906,6 +11861,187 @@ fn finish_recording_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>, message: &
         if let Some(app) = weak.upgrade() {
             app.set_voice_recording(false);
             app.set_voice_recording_text(SharedString::from(""));
+        }
+        show_error(&weak, &message);
+    });
+}
+
+/// Start recording a video note in the current chat, or stop the
+/// recording in progress and send it. Mirrors the Voice button:
+/// tap once to record from the camera (square VP8, 60 s cap),
+/// tap again to stop and send the note as a video-note message.
+///
+/// # Errors
+///
+/// Starting fails with no chat selected or no camera; stopping
+/// never fails (the capture thread finishes and sends on its own).
+pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+    if state
+        .video_note_recording
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|recording| Arc::clone(&recording.stop)))
+        .is_some()
+    {
+        // Stop: the capture thread sees the flag, encodes what it
+        // has and sends the note.
+        if let Ok(guard) = state.video_note_recording.lock() {
+            if let Some(recording) = guard.as_ref() {
+                recording.stop.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_video_note_recording(false);
+            app.set_video_note_recording_text(SharedString::from(""));
+            app.set_busy_text(SharedString::from("Finishing video note…"));
+        }
+        return;
+    }
+    if state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_none()
+    {
+        show_error(weak, "select a chat first, then record a video note");
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.video_note_recording.lock() {
+        *guard = Some(VideoRecording {
+            stop: Arc::clone(&stop),
+            started_millis: now_millis(),
+        });
+    }
+    if let Some(app) = weak.upgrade() {
+        app.set_video_note_recording(true);
+        app.set_video_note_recording_text(SharedString::from("Recording video note… 0:00 / 1:00"));
+        app.set_busy_text(SharedString::from(
+            "Recording video note — tap Note again to stop & send",
+        ));
+    }
+    let state_clone = state.clone();
+    let weak_clone = weak.clone();
+    std::thread::spawn(move || {
+        record_video_note(&state_clone, &weak_clone, stop);
+    });
+}
+
+/// Capture thread for one video note: drive the camera through
+/// `VideoNoteRecorder` (square-cropped VP8, 60 s cap) until the
+/// stop flag is set, then send the finished note as a `video_note`
+/// media message in the (then-current) chat.
+//
+// The stop flag is moved into the spawned thread, so passing the
+// `Arc` by value is the point, not a needless copy.
+#[allow(clippy::needless_pass_by_value)]
+fn record_video_note(state: &Arc<AppState>, weak: &Weak<AppWindow>, stop: Arc<AtomicBool>) {
+    let capture = match create_camera_back() {
+        Ok(capture) => capture,
+        Err(e) => {
+            finish_video_note_recording_ui(
+                state,
+                weak,
+                &format!("no camera available for video notes: {e}"),
+            );
+            return;
+        }
+    };
+    let mut recorder = match VideoNoteRecorder::new(capture) {
+        Ok(recorder) => recorder,
+        Err(e) => {
+            finish_video_note_recording_ui(
+                state,
+                weak,
+                &format!("video note recorder failed: {e}"),
+            );
+            return;
+        }
+    };
+    let started = now_millis();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if now_millis().saturating_sub(started) > (yzchat_media::VIDEO_NOTE_MAX_SECONDS + 5) * 1000
+        {
+            break;
+        }
+        match recorder.record_frame() {
+            Ok(true) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(false) => break,
+            Err(e) => {
+                warn!("video note capture stopped: {e}");
+                break;
+            }
+        }
+    }
+    match recorder.finish() {
+        Ok(note) => {
+            let bytes = note.to_bytes();
+            let name = note.file_name();
+            let dir = state.data_dir.join("video-notes");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(&name);
+            let stored_path = if std::fs::write(&path, &bytes).is_ok() {
+                Some(path.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            match send_media_bytes(
+                state,
+                &name,
+                &bytes,
+                yzchat_media::VIDEO_NOTE_KIND,
+                stored_path,
+            ) {
+                Ok(()) => {
+                    if let Ok(mut guard) = state.video_note_recording.lock() {
+                        *guard = None;
+                    }
+                    let weak = weak.clone();
+                    let state_clone = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        clear_busy(&weak);
+                        if let Some(app) = weak.upgrade() {
+                            app.set_video_note_recording(false);
+                            app.set_video_note_recording_text(SharedString::from(""));
+                            refresh_chats(&app, &state_clone);
+                            refresh_messages(&app, &state_clone);
+                        }
+                    });
+                }
+                Err(e) => finish_video_note_recording_ui(
+                    state,
+                    weak,
+                    &format!("could not send video note: {e}"),
+                ),
+            }
+        }
+        Err(e) => {
+            finish_video_note_recording_ui(
+                state,
+                weak,
+                &format!("video note encoding failed: {e}"),
+            );
+        }
+    }
+}
+
+/// Clear the video-note recording state and report a recording
+/// failure (or an empty note) on the UI thread.
+fn finish_video_note_recording_ui(state: &AppState, weak: &Weak<AppWindow>, message: &str) {
+    if let Ok(mut guard) = state.video_note_recording.lock() {
+        *guard = None;
+    }
+    let weak = weak.clone();
+    let message = message.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        clear_busy(&weak);
+        if let Some(app) = weak.upgrade() {
+            app.set_video_note_recording(false);
+            app.set_video_note_recording_text(SharedString::from(""));
         }
         show_error(&weak, &message);
     });
@@ -9039,6 +12175,277 @@ fn play_voice_bytes(
             show_error(&weak, &e.to_string());
         }
         let _ = message_id;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Video notes: in-bubble playback
+// ---------------------------------------------------------------------------
+
+/// Normalize a decoded video-note frame to RGBA8888: desktop
+/// frames are I420 (converted with the media crate's helper),
+/// Android frames are already RGBA. Returns `None` for an
+/// unexpected pixel format or a frame whose bytes do not match
+/// its dimensions.
+fn video_frame_to_rgba(frame: &VideoFrame) -> Option<VideoFrame> {
+    if frame.format == "RGBA" {
+        let width = usize::try_from(frame.width).ok()?;
+        let height = usize::try_from(frame.height).ok()?;
+        if width == 0 || height == 0 || frame.data.len() != width * height * 4 {
+            return None;
+        }
+        Some(frame.clone())
+    } else if frame.format == "I420" {
+        i420_to_rgba_frame(frame)
+    } else {
+        None
+    }
+}
+
+/// Convert a decoded video-note frame to a Slint image. Call
+/// only on the UI thread: `slint::Image` is not `Send`, so it
+/// must never be built on a worker thread or stored in
+/// `AppState` — the picture travels between threads as a
+/// [`VideoFrame`] and is turned into an image here.
+fn video_frame_to_image(frame: &VideoFrame) -> Option<Image> {
+    let rgba = video_frame_to_rgba(frame)?;
+    let buffer =
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba.data, rgba.width, rgba.height);
+    Some(Image::from_rgba8(buffer))
+}
+
+/// First-frame thumbnail of a video-note message, cached by
+/// media id: decodes the keyframe once and reuses it on later
+/// refreshes, so the bubble shows a still before playback.
+/// Returns the default (empty) image when the note has no media,
+/// no saved file, or does not decode.
+fn video_note_thumbnail(state: &AppState, record: &MessageRecord) -> Image {
+    let Some(media_id) = record.media_id.as_deref() else {
+        return Image::default();
+    };
+    if let Ok(guard) = state.video_note_thumbs.lock() {
+        if let Some(frame) = guard.get(media_id) {
+            return video_frame_to_image(frame).unwrap_or_default();
+        }
+    }
+    let frame = (|| {
+        let media = state.store.get_media(media_id).ok().flatten()?;
+        let path = media.local_path.as_deref()?;
+        let bytes = std::fs::read(path).ok()?;
+        let mut player = VideoNotePlayer::from_bytes(&bytes).ok()?;
+        let frame = player.decode_next().ok().flatten()?;
+        video_frame_to_rgba(&frame)
+    })();
+    let Some(frame) = frame else {
+        return Image::default();
+    };
+    if let Ok(mut guard) = state.video_note_thumbs.lock() {
+        guard.insert(media_id.to_string(), frame.clone());
+    }
+    video_frame_to_image(&frame).unwrap_or_default()
+}
+
+/// Player fields for one message row: playing flag, current
+/// picture (the live frame while playing, else the first-frame
+/// thumbnail), and progress. Non-video-note rows get the idle
+/// defaults (not playing, no image, progress -1).
+fn video_note_ui_state(
+    state: &AppState,
+    record: &MessageRecord,
+    playing_id: Option<&str>,
+) -> (bool, Image, bool, f32) {
+    if record.kind != "video_note" {
+        return (false, Image::default(), false, -1.0);
+    }
+    let playing = playing_id == Some(record.id.as_str());
+    if let Ok(guard) = state.video_note_frame.lock() {
+        if let Some(current) = guard.as_ref() {
+            if current.message_id == record.id {
+                let image = video_frame_to_image(&current.frame).unwrap_or_default();
+                let has_image = image.size().width > 0 && image.size().height > 0;
+                return (playing, image, has_image, current.progress);
+            }
+        }
+    }
+    let thumbnail = video_note_thumbnail(state, record);
+    let has_image = thumbnail.size().width > 0 && thumbnail.size().height > 0;
+    (
+        playing,
+        thumbnail,
+        has_image,
+        if playing { 0.0 } else { -1.0 },
+    )
+}
+
+/// Update one message row in place (play/pause icon, current
+/// frame, progress) without rebuilding the whole message list:
+/// the playback thread pushes a frame about 30 times a second,
+/// and a full `refresh_messages` per frame would re-read every
+/// preview image. A no-op when the row is not on screen (the
+/// model was rebuilt, or the chat changed).
+fn update_video_note_row(
+    app: &AppWindow,
+    message_id: &str,
+    image: Option<Image>,
+    progress: f32,
+    playing: bool,
+) {
+    let model = app.get_messages();
+    for row in 0..model.row_count() {
+        let Some(mut item) = model.row_data(row) else {
+            continue;
+        };
+        if item.id.as_str() != message_id {
+            continue;
+        }
+        if let Some(image) = image {
+            item.video_note_image = image;
+            item.video_note_has_image = true;
+        }
+        item.video_note_progress = progress;
+        item.video_note_playing = playing;
+        model.set_row_data(row, item);
+        return;
+    }
+}
+
+/// Play a video-note message in its bubble (tap again to stop).
+/// Tapping another note stops the one playing first, so only one
+/// note ever plays at a time. Anything that is not a decodable
+/// video note is reported honestly — the file is still saved on
+/// disk and can be opened externally.
+pub fn toggle_video_note_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, message_id: &str) {
+    if let Ok(guard) = state.video_note_playing.lock() {
+        if let Some(playing) = guard.as_ref() {
+            playing.stop.store(true, Ordering::SeqCst);
+            if playing.message_id == message_id {
+                return;
+            }
+        }
+    }
+    let Ok(Some(message)) = state.store.get_message(message_id) else {
+        show_error(weak, "video note not found");
+        return;
+    };
+    let Some(media_id) = message.media_id.clone() else {
+        show_error(weak, "video note has no video attached");
+        return;
+    };
+    let Ok(Some(media)) = state.store.get_media(&media_id) else {
+        show_error(weak, "video note is missing from the store");
+        return;
+    };
+    let Some(path) = media.local_path.clone() else {
+        show_error(weak, "video note is not saved on this device yet");
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            show_error(weak, &format!("could not read video note: {e}"));
+            return;
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.video_note_playing.lock() {
+        *guard = Some(VideoNotePlayback {
+            stop: Arc::clone(&stop),
+            message_id: message_id.to_string(),
+        });
+    }
+    if let Some(app) = weak.upgrade() {
+        refresh_messages(&app, state);
+    }
+    let state_clone = state.clone();
+    let weak_clone = weak.clone();
+    let message_id = message_id.to_string();
+    std::thread::spawn(move || {
+        play_video_note_bytes(&state_clone, &weak_clone, &message_id, &bytes, stop);
+    });
+}
+
+/// Playback thread: decode the note's VP8 frames in order and
+/// push each picture to the UI at the note's frame rate. The wire
+/// format is untouched — the stored framed bytes are decoded
+/// as-is, never re-encoded.
+//
+// The stop flag is moved into the spawned thread, so passing the
+// `Arc` by value is the point, not a needless copy.
+#[allow(clippy::needless_pass_by_value)]
+fn play_video_note_bytes(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    message_id: &str,
+    bytes: &[u8],
+    stop: Arc<AtomicBool>,
+) {
+    let result = (|| -> anyhow::Result<()> {
+        let mut player = VideoNotePlayerState::from_bytes(bytes)
+            .map_err(|e| anyhow::anyhow!("could not play this video note: {e}"))?;
+        player.play();
+        let frame_interval = Duration::from_millis(1000 / u64::from(player.fps().max(1)));
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let Some(frame) = player
+                .advance()
+                .map_err(|e| anyhow::anyhow!("video-note decode failed: {e}"))?
+            else {
+                // End of the note (advance stops playing there).
+                return Ok(());
+            };
+            let Some(rgba) = video_frame_to_rgba(&frame) else {
+                continue;
+            };
+            let progress = player.progress();
+            if let Ok(mut guard) = state.video_note_frame.lock() {
+                *guard = Some(VideoNoteFrameState {
+                    message_id: message_id.to_string(),
+                    frame: rgba.clone(),
+                    progress,
+                });
+            }
+            let weak_for_frame = weak.clone();
+            let message_id_for_frame = message_id.to_string();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak_for_frame.upgrade() {
+                    // Built here, on the UI thread: `Image` is
+                    // not `Send`.
+                    let image = video_frame_to_image(&rgba);
+                    update_video_note_row(&app, &message_id_for_frame, image, progress, true);
+                }
+            });
+            std::thread::sleep(frame_interval);
+        }
+    })();
+    // Clear only this note's playback state: another note may
+    // already have started while this thread was winding down.
+    if let Ok(mut guard) = state.video_note_playing.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|playing| playing.message_id == message_id)
+        {
+            *guard = None;
+        }
+    }
+    if let Ok(mut guard) = state.video_note_frame.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|frame| frame.message_id == message_id)
+        {
+            *guard = None;
+        }
+    }
+    let weak = weak.clone();
+    let state_clone = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_messages(&app, &state_clone);
+        }
+        if let Err(e) = result {
+            show_error(&weak, &e.to_string());
+        }
     });
 }
 
@@ -9834,8 +13241,175 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Parse a stored `#RRGGBB` accent string. Any malformed value
+/// falls back to relay teal — a bad stored string must never break
+/// startup.
+fn parse_accent_color(stored: &str) -> slint::Color {
+    let hex = stored.strip_prefix('#').unwrap_or(stored);
+    if hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return slint::Color::from_rgb_u8(r, g, b);
+        }
+    }
+    slint::Color::from_rgb_u8(0x2D, 0xD4, 0xA7)
+}
+
+/// Wire the theme + accent pickers (Appearance, Settings):
+/// they persist immediately, never as part of `save-settings`.
+fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
+    // Theme + accent (Appearance, Settings): the Slint picker
+    // fires these on tap and they persist immediately — never
+    // part of `save-settings`, so a theme change never waits for
+    // Save and never gets lost by a later Save of other settings.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_theme_changed(move |dark| {
+        let Ok(mut settings) = state_clone.store.settings() else {
+            return;
+        };
+        settings.theme = if dark {
+            "dark".to_string()
+        } else {
+            "light".to_string()
+        };
+        if let Err(e) = state_clone.store.put_settings(&settings) {
+            warn!("failed to save theme: {e}");
+            if let Some(app) = weak.upgrade() {
+                app.set_settings_status(SharedString::from(
+                    "Theme changed, but it could not be saved — it will reset on restart.",
+                ));
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_accent_changed(move |color| {
+        let Ok(mut settings) = state_clone.store.settings() else {
+            return;
+        };
+        settings.accent = format!(
+            "#{:02X}{:02X}{:02X}",
+            color.red(),
+            color.green(),
+            color.blue()
+        );
+        if let Err(e) = state_clone.store.put_settings(&settings) {
+            warn!("failed to save accent: {e}");
+            if let Some(app) = weak.upgrade() {
+                app.set_settings_status(SharedString::from(
+                    "Accent changed, but it could not be saved — it will reset on restart.",
+                ));
+            }
+        }
+    });
+}
+
+/// Wire the custom reaction emoji sets (Settings → Reaction
+/// emoji sets): create / rename / delete / choose the active
+/// set. Like theme + accent, these persist immediately — never
+/// part of `save-settings`, so a set change never waits for Save
+/// and never gets lost by a later Save of other settings.
+/// Failures surface in the manager's own error line
+/// (`emoji-set-error`), not the global error line.
+fn wire_emoji_sets(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_create_emoji_set(move |name, emoji| {
+        match yzchat_store::emoji_sets::create_emoji_set(
+            &state_clone.store,
+            name.as_str(),
+            emoji.as_str(),
+        ) {
+            Ok(_) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(""));
+                    app.set_new_emoji_set_name(SharedString::from(""));
+                    app.set_new_emoji_set_emoji(SharedString::from(""));
+                    refresh_emoji_sets(&app, &state_clone);
+                }
+            }
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(e.to_string()));
+                }
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_rename_emoji_set(
+        move |set_id, new_name| match yzchat_store::emoji_sets::rename_emoji_set(
+            &state_clone.store,
+            set_id.as_str(),
+            new_name.as_str(),
+        ) {
+            Ok(_) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(""));
+                    app.set_rename_emoji_set_id(SharedString::from(""));
+                    app.set_rename_emoji_set_name(SharedString::from(""));
+                    refresh_emoji_sets(&app, &state_clone);
+                }
+            }
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(e.to_string()));
+                }
+            }
+        },
+    );
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_emoji_set(move |set_id| {
+        match yzchat_store::emoji_sets::delete_emoji_set(&state_clone.store, set_id.as_str()) {
+            Ok(()) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(""));
+                    refresh_emoji_sets(&app, &state_clone);
+                }
+            }
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(e.to_string()));
+                }
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_active_emoji_set(
+        move |set_id| match yzchat_store::emoji_sets::set_active_emoji_set(
+            &state_clone.store,
+            set_id.as_str(),
+        ) {
+            Ok(()) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(""));
+                    refresh_emoji_sets(&app, &state_clone);
+                }
+            }
+            Err(e) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_emoji_set_error(SharedString::from(e.to_string()));
+                }
+            }
+        },
+    );
+}
+
 fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     app.set_store_passphrase_protected(store_is_passphrase_protected(&state.data_dir));
+    wire_theme_settings(app, state);
+    wire_emoji_sets(app, state);
+
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_save_settings(
@@ -10414,6 +13988,42 @@ pub fn run_app() -> anyhow::Result<()> {
 /// a window that is already running. Nothing here can fail: the
 /// fallible setup (store, identity, node) already happened in
 /// `startup` / `startup_with_key`.
+/// Sticker packs at startup: the bundled pack is installed
+/// (again — on restart it is already there) and any
+/// user-installed packs are hydrated from the store into the
+/// in-memory pack store. The bundled record is persisted
+/// once, so it survives a restart even if the in-memory
+/// install is ever skipped.
+fn hydrate_sticker_packs(state: &AppState) {
+    // Sticker packs: the bundled pack is installed (again, on
+    // restart it is already there) and any user-installed packs
+    // are hydrated from the store into the in-memory pack store.
+    // The bundled record is persisted once, so it survives a
+    // restart even if the in-memory install is ever skipped.
+    {
+        if let Ok(mut packs) = state.sticker_packs.lock() {
+            let _ = packs.install_bundled();
+            if let Ok(stored) = state.store.list_sticker_packs() {
+                for record in stored {
+                    let _ = packs.install(record);
+                }
+            }
+        }
+        if state
+            .store
+            .get_sticker_pack(yzchat_media::BUNDLED_PACK_ID)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            if let Ok(bundled) = yzchat_media::install_pack(&yzchat_media::bundled_pack_manifest())
+            {
+                let _ = state.store.put_sticker_pack(&bundled);
+            }
+        }
+    }
+}
+
 fn init_app(app: &AppWindow, startup: Startup) {
     let state = startup.state;
     app.set_my_fingerprint(SharedString::from(state.fingerprint.clone()));
@@ -10429,6 +14039,21 @@ fn init_app(app: &AppWindow, startup: Startup) {
         );
     }
     app.set_display_name(SharedString::from(startup.settings.display_name.clone()));
+    // Theme + accent restore (Appearance, Settings): dark is the
+    // default; anything other than "light" restores dark, so an
+    // old or corrupt stored value stays dark. A malformed accent
+    // falls back to relay teal inside `parse_accent_color`.
+    app.set_theme_dark(startup.settings.theme != "light");
+    app.set_accent_color(parse_accent_color(&startup.settings.accent));
+    // Saved Messages always exists: the self-chat entry is pinned
+    // at the top of the chat list from the first launch.
+    if let Err(e) =
+        yzchat_messaging::saved::ensure_saved_conversation(&state.store, &state.local_peer_id)
+    {
+        warn!("could not ensure Saved Messages: {e}");
+    }
+    hydrate_sticker_packs(&state);
+
     app.set_read_receipts(startup.settings.read_receipts);
     app.set_typing_indicators(startup.settings.typing_indicators);
     app.set_max_video_quality(SharedString::from(
@@ -10461,7 +14086,8 @@ fn init_app(app: &AppWindow, startup: Startup) {
         )
         .unwrap_or_default(),
     ));
-    app.set_sticker_names(ModelRc::new(VecModel::from(asset_items("stickers", "png"))));
+    refresh_sticker_packs(app, &state);
+    refresh_emoji_sets(app, &state);
     app.set_gif_names(ModelRc::new(VecModel::from(asset_items("gifs", "gif"))));
     // Platform capabilities the UI gates buttons on: Android
     // cannot open files in another app or restart itself in place.
@@ -10480,6 +14106,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     wire_profile(app, &state);
     wire_settings(app, &state);
     wire_groups(app, &state);
+    wire_telegram_features(app, &state);
     // Hand the node to its background task: it owns the node,
     // polls for incoming frames, and serves send requests from
     // the UI. Sessions for already-known peers are established
@@ -11143,6 +14770,11 @@ mod tests {
                 last_message_millis: 2,
                 unread_count: 0,
                 muted: false,
+                folder: None,
+                archived: false,
+                disappearing_timer_secs: None,
+                is_saved_messages: false,
+                pinned_message_ids: Vec::new(),
             })
             .unwrap();
         store
@@ -11156,6 +14788,9 @@ mod tests {
                 media_id: None,
                 sent_millis: 3,
                 status: "delivered".into(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             })
             .unwrap();
         let path = dir.path().join("backup.yzbak");
@@ -11347,6 +14982,263 @@ mod tests {
         for item in asset_items("stickers", "png") {
             assert!(item.has_image, "sticker {} has no preview image", item.name);
         }
+    }
+
+    /// A small two-sticker pack file, for the import tests.
+    fn test_pack_json() -> String {
+        r#"{"pack_id":"test-pack","name":"Test Pack","author":"tester","stickers":[{"media_id":"aaa","file_name":"a.png","mime_type":"image/png"},{"media_id":"bbb","file_name":"b.png"}]}"#
+            .to_string()
+    }
+
+    #[test]
+    fn sticker_pack_import_validates_and_persists() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // Garbage is rejected with a clear error, never a crash:
+        // not JSON, not UTF-8, and a manifest that fails
+        // validation (no stickers).
+        assert!(install_sticker_pack_json(&state, b"{not json").is_err());
+        assert!(install_sticker_pack_json(&state, &[0xff, 0xfe, 0xfd]).is_err());
+        assert!(install_sticker_pack_json(
+            &state,
+            br#"{"pack_id":"empty-pack","name":"Empty","stickers":[]}"#
+        )
+        .is_err());
+        // A good pack installs into memory and the store.
+        let message = install_sticker_pack_json(&state, test_pack_json().as_bytes()).unwrap();
+        assert!(message.contains("Test Pack"), "{message}");
+        assert!(message.contains("2 stickers"), "{message}");
+        assert!(state
+            .sticker_packs
+            .lock()
+            .unwrap()
+            .is_installed("test-pack"));
+        assert_eq!(
+            state.store.list_sticker_packs().unwrap().len(),
+            1,
+            "the installed pack must survive a restart via the store"
+        );
+        assert_eq!(
+            state
+                .store
+                .get_sticker_pack("test-pack")
+                .unwrap()
+                .unwrap()
+                .sticker_media_ids,
+            vec!["aaa", "bbb"]
+        );
+        // Installing the same pack again is an error, never a
+        // silent overwrite.
+        assert!(install_sticker_pack_json(&state, test_pack_json().as_bytes()).is_err());
+        assert_eq!(state.store.list_sticker_packs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sticker_pack_uninstall_protects_bundled() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // The bundled pack is installed (memory + store), like
+        // `hydrate_sticker_packs` does at startup.
+        state
+            .sticker_packs
+            .lock()
+            .unwrap()
+            .install_bundled()
+            .unwrap();
+        state
+            .store
+            .put_sticker_pack(&yzchat_media::bundled_pack())
+            .unwrap();
+        // The bundled pack cannot be uninstalled: it stays in
+        // memory and in the store.
+        assert!(uninstall_sticker_pack_from_state(&state, yzchat_media::BUNDLED_PACK_ID).is_err());
+        assert!(state
+            .sticker_packs
+            .lock()
+            .unwrap()
+            .is_installed(yzchat_media::BUNDLED_PACK_ID));
+        assert!(state
+            .store
+            .get_sticker_pack(yzchat_media::BUNDLED_PACK_ID)
+            .unwrap()
+            .is_some());
+        // An unknown pack cannot be uninstalled either.
+        assert!(uninstall_sticker_pack_from_state(&state, "no-such-pack").is_err());
+        // A user-installed pack uninstalls from memory and the
+        // store at once.
+        install_sticker_pack_json(&state, test_pack_json().as_bytes()).unwrap();
+        assert_eq!(state.store.list_sticker_packs().unwrap().len(), 2);
+        uninstall_sticker_pack_from_state(&state, "test-pack").unwrap();
+        assert!(!state
+            .sticker_packs
+            .lock()
+            .unwrap()
+            .is_installed("test-pack"));
+        assert!(state.store.get_sticker_pack("test-pack").unwrap().is_none());
+        assert_eq!(state.store.list_sticker_packs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sticker_picker_lists_pack_stickers_and_marks_bundled() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        state
+            .sticker_packs
+            .lock()
+            .unwrap()
+            .install_bundled()
+            .unwrap();
+        install_sticker_pack_json(&state, test_pack_json().as_bytes()).unwrap();
+        // The pack list shows both packs; only the user pack can
+        // be uninstalled.
+        let packs = sticker_pack_items(&state);
+        assert_eq!(packs.len(), 2);
+        let bundled = packs
+            .iter()
+            .find(|pack| pack.pack_id == yzchat_media::BUNDLED_PACK_ID)
+            .unwrap();
+        assert!(!bundled.can_uninstall);
+        assert_eq!(bundled.detail, "8 stickers");
+        let user = packs
+            .iter()
+            .find(|pack| pack.pack_id == "test-pack")
+            .unwrap();
+        assert!(user.can_uninstall);
+        assert_eq!(user.detail, "2 stickers");
+        // The picker rows keep the shipped stickers and add the
+        // pack's two, tagged with pack id + media id; their bytes
+        // are not on this device, so they have no preview image
+        // yet but still list.
+        let items = sticker_picker_items(&state);
+        assert!(items.len() >= 10);
+        let pack_rows: Vec<&AssetItem> = items
+            .iter()
+            .filter(|item| item.pack_id == "test-pack")
+            .collect();
+        assert_eq!(pack_rows.len(), 2);
+        assert_eq!(pack_rows[0].media_id, "aaa");
+        assert_eq!(pack_rows[1].media_id, "bbb");
+        assert!(!pack_rows[0].has_image);
+        assert!(items.iter().any(|item| item.pack_id.is_empty()));
+    }
+
+    #[test]
+    fn pack_sticker_image_resolves_received_bytes_by_hash() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // A sticker received over P2P: its media record is keyed
+        // by a fresh id, but carries the pack sticker's BLAKE3
+        // hash — the picker finds it through the hash.
+        let bytes = asset_bytes("stickers", "smile.png").unwrap();
+        let path = dir.path().join("smile.png");
+        std::fs::write(&path, &bytes).unwrap();
+        state
+            .store
+            .put_media(&MediaRecord {
+                id: "some-uuid".into(),
+                kind: "sticker".into(),
+                file_name: Some("smile.png".into()),
+                mime_type: Some("image/png".into()),
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                blake3_hex: "aaa".into(),
+                local_path: Some(path.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let (image, has_image) = pack_sticker_image(&state, "aaa");
+        assert!(has_image);
+        assert!(image.size().width > 0 && image.size().height > 0);
+        // A sticker whose bytes never arrived has no preview.
+        assert!(!pack_sticker_image(&state, "bbb").1);
+    }
+
+    #[test]
+    fn video_frame_to_rgba_guards_shape() {
+        // A well-formed RGBA frame passes through unchanged.
+        let frame = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "RGBA".to_string(),
+            data: vec![9u8; 16],
+        };
+        let rgba = video_frame_to_rgba(&frame).unwrap();
+        assert_eq!((rgba.width, rgba.height), (2, 2));
+        assert_eq!(rgba.format, "RGBA");
+        assert_eq!(rgba.data, vec![9u8; 16]);
+        // Bytes that do not match the dimensions are rejected,
+        // never reinterpreted.
+        let short = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "RGBA".to_string(),
+            data: vec![9u8; 15],
+        };
+        assert!(video_frame_to_rgba(&short).is_none());
+        let zero = VideoFrame {
+            width: 0,
+            height: 2,
+            format: "RGBA".to_string(),
+            data: Vec::new(),
+        };
+        assert!(video_frame_to_rgba(&zero).is_none());
+        // Unknown pixel formats and short I420 frames are out.
+        let other = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "NV12".to_string(),
+            data: vec![0u8; 24],
+        };
+        assert!(video_frame_to_rgba(&other).is_none());
+        let short_i420 = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "I420".to_string(),
+            data: vec![0u8; 5],
+        };
+        assert!(video_frame_to_rgba(&short_i420).is_none());
+        // A well-formed I420 frame converts to RGBA.
+        let i420 = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "I420".to_string(),
+            data: vec![128u8; 6],
+        };
+        let rgba = video_frame_to_rgba(&i420).unwrap();
+        assert_eq!((rgba.width, rgba.height), (2, 2));
+        assert_eq!(rgba.format, "RGBA");
+        assert_eq!(rgba.data.len(), 16);
+    }
+
+    #[test]
+    fn video_note_ui_state_idle_defaults() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let record = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            conversation_id: Uuid::now_v7().to_string(),
+            sender_id: "local-peer".to_string(),
+            kind: "text".to_string(),
+            body: "hi".to_string(),
+            reply_to: None,
+            media_id: None,
+            sent_millis: now_millis(),
+            status: "sent".to_string(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
+        };
+        // A text message is never a player row.
+        let (playing, _, has_image, progress) = video_note_ui_state(&state, &record, None);
+        assert!(!playing);
+        assert!(!has_image);
+        assert_eq!(progress, -1.0);
+        // A video-note message with no media yet shows the same
+        // idle defaults (no thumbnail, no progress bar).
+        let mut note = record.clone();
+        note.kind = "video_note".to_string();
+        let (playing, _, has_image, progress) = video_note_ui_state(&state, &note, None);
+        assert!(!playing);
+        assert!(!has_image);
+        assert_eq!(progress, -1.0);
     }
 
     #[test]
@@ -11571,6 +15463,9 @@ mod tests {
             sender: id_a.clone(),
             title: "Team".to_string(),
             members: vec![id_a.clone(), id_b.clone()],
+            is_channel: false,
+            owner_id: Some(id_a.clone()),
+            admins: vec![id_a.clone()],
         };
         assert!(handle_group_key_frame(&state_b, &peer_a, &key_frame));
         // Alice sends a group text; her own copy is persisted, and
@@ -11698,6 +15593,11 @@ mod tests {
                 last_message_millis: 0,
                 unread_count: 0,
                 muted: false,
+                folder: None,
+                archived: false,
+                disappearing_timer_secs: None,
+                is_saved_messages: false,
+                pinned_message_ids: Vec::new(),
             })
             .unwrap();
         for (body, sender) in [
@@ -11716,6 +15616,9 @@ mod tests {
                     media_id: None,
                     sent_millis: now_millis(),
                     status: "sent".to_string(),
+                    edited_millis: None,
+                    forwarded_from: None,
+                    expires_at_millis: None,
                 })
                 .unwrap();
         }
@@ -11798,6 +15701,20 @@ mod tests {
             last_retry_flush_millis: Mutex::new(0),
             last_mdns_check_millis: Mutex::new(0),
             last_mdns_status_check_millis: Mutex::new(0),
+            location_tracker: Mutex::new(yzchat_messaging::location::LiveLocationTracker::new()),
+            pending_location_fix: Mutex::new(None),
+            last_scheduled_flush_millis: Mutex::new(0),
+            last_disappearing_sweep_millis: Mutex::new(0),
+            editing_message_id: Mutex::new(None),
+            forwarding_message_id: Mutex::new(None),
+            last_draft_save_millis: Mutex::new(0),
+            downloads: Mutex::new(HashMap::new()),
+            sticker_packs: Mutex::new(yzchat_media::StickerPackStore::new()),
+            dht: Mutex::new(None),
+            video_note_recording: Mutex::new(None),
+            video_note_playing: Mutex::new(None),
+            video_note_frame: Mutex::new(None),
+            video_note_thumbs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -11818,6 +15735,9 @@ mod tests {
                 media_id: None,
                 sent_millis: now_millis(),
                 status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             })
             .unwrap();
         toggle_reaction(&state, message_id, "♥").unwrap();
@@ -11992,6 +15912,9 @@ mod tests {
                 media_id: None,
                 sent_millis: now_millis(),
                 status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             })
             .unwrap();
         toggle_reaction(&state, message_id, "♥").unwrap();
@@ -12033,6 +15956,105 @@ mod tests {
     }
 
     #[test]
+    fn emoji_set_items_mark_active_set_and_protect_builtin() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // Fresh state: only the built-in set, active, never
+        // deletable.
+        let items = emoji_set_items(&state);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name.to_string(), "Default");
+        assert_eq!(items[0].detail.to_string(), "6 emojis");
+        assert!(!items[0].can_delete);
+        assert!(items[0].is_active);
+        // A custom set lists after the built-in one, deletable,
+        // and activating it flips the active mark (and the picker
+        // list) to the custom set.
+        let party =
+            yzchat_store::emoji_sets::create_emoji_set(&state.store, "Party", "🔥 🎉").unwrap();
+        yzchat_store::emoji_sets::set_active_emoji_set(&state.store, &party.set_id).unwrap();
+        let items = emoji_set_items(&state);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name.to_string(), "Default");
+        assert!(!items[0].is_active);
+        assert_eq!(items[1].name.to_string(), "Party");
+        assert_eq!(items[1].detail.to_string(), "2 emojis");
+        assert!(items[1].can_delete);
+        assert!(items[1].is_active);
+        assert_eq!(
+            yzchat_store::emoji_sets::picker_emoji(&state.store).unwrap(),
+            vec!["🔥", "🎉"]
+        );
+        // Deleting the active custom set falls the picker back to
+        // the built-in six and the manager shows Default active
+        // again.
+        yzchat_store::emoji_sets::delete_emoji_set(&state.store, &party.set_id).unwrap();
+        let items = emoji_set_items(&state);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_active);
+        assert_eq!(
+            yzchat_store::emoji_sets::picker_emoji(&state.store).unwrap(),
+            BUILTIN_EMOJI
+        );
+    }
+
+    #[test]
+    fn reaction_from_custom_emoji_set_uses_unchanged_toggle_path() {
+        // A reaction sent from a custom emoji set goes through
+        // the existing `toggle_reaction` path unchanged: the
+        // emoji rides the same ReactionFrame / pending-reaction
+        // queue as a built-in emoji.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_secret = iroh::SecretKey::generate();
+        let peer_id = peer_secret.public().to_string();
+        let conversation = state
+            .session
+            .create_direct_conversation(&peer_id, "Bob")
+            .unwrap();
+        let message_id = Uuid::now_v7();
+        state
+            .store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: conversation.id.to_string(),
+                sender_id: "local-peer".to_string(),
+                kind: "text".to_string(),
+                body: "hi".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        // The custom set's emoji, picked from the active set.
+        let party =
+            yzchat_store::emoji_sets::create_emoji_set(&state.store, "Party", "🔥 🎉").unwrap();
+        yzchat_store::emoji_sets::set_active_emoji_set(&state.store, &party.set_id).unwrap();
+        let picked = yzchat_store::emoji_sets::picker_emoji(&state.store).unwrap();
+        assert_eq!(picked, vec!["🔥", "🎉"]);
+        toggle_reaction(&state, message_id, &picked[0]).unwrap();
+        let pending = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "🔥")
+            .unwrap()
+            .expect("custom-set reaction must queue for delivery");
+        assert_eq!(pending.emoji, "🔥");
+        assert!(pending.added);
+        // Toggling the same custom emoji again removes it.
+        toggle_reaction(&state, message_id, "🔥").unwrap();
+        let pending = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), "🔥")
+            .unwrap()
+            .expect("pending row must survive the second toggle");
+        assert!(!pending.added);
+    }
+
+    #[test]
     fn chunked_media_receive_finalizes() {
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -12046,9 +16068,13 @@ mod tests {
         let conversation_id = Uuid::now_v7();
         let peer_secret = iroh::SecretKey::generate();
         let peer = peer_secret.public();
-        // Chunks arrive out of order, before the header.
+        // Chunks arrive out of order, before the header. The
+        // first chunk records download progress (a refresh is
+        // requested); the rest are throttled until finalize.
+        let mut first = true;
         for chunk in chunks.into_iter().rev() {
-            assert!(!handle_chunk_frame(&state, &peer, chunk));
+            assert_eq!(handle_chunk_frame(&state, &peer, chunk), first);
+            first = false;
         }
         // Header arrives last: attach it to the buffered transfer.
         {
@@ -12082,6 +16108,88 @@ mod tests {
             .unwrap();
         assert_eq!(media.len(), 1);
         assert_eq!(media[0].blake3_hex, hash);
+    }
+
+    #[test]
+    fn download_placeholder_shows_progress_then_finalizes_in_place() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let data: Vec<u8> = (0..150_000)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let hash = yzchat_crypto::blake3_hex(&data);
+        let chunks = FileTransfer::chunk(&data);
+        let transfer_id = chunks[0].transfer_id;
+        let total = chunks[0].total;
+        let conversation_id = Uuid::now_v7();
+        let peer = iroh::SecretKey::generate().public();
+        let header = FileHeader {
+            kind: "file-header".to_string(),
+            transfer_id,
+            file_name: "test.bin".to_string(),
+            media_kind: "file".to_string(),
+            conversation_id: conversation_id.to_string(),
+            size_bytes: u64::try_from(data.len()).unwrap(),
+            total_chunks: total,
+            blake3_hex: hash.clone(),
+        };
+        // Header first: the in-progress row appears immediately.
+        ensure_download_placeholder(&state, &peer, &header);
+        let messages = state
+            .store
+            .list_messages_for(&conversation_id.to_string())
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, transfer_id.to_string());
+        assert_eq!(messages[0].kind, "file");
+        assert_eq!(messages[0].status, "queued");
+        assert!(messages[0].media_id.is_none());
+        // First chunk: progress is recorded and a refresh is
+        // requested (the progress bar animates).
+        let first = chunks[0].clone();
+        assert!(handle_chunk_frame(&state, &peer, first));
+        let progress = download_progress_for(&state, &transfer_id.to_string());
+        assert!(
+            progress > 0.0 && progress < 1.0,
+            "progress after one of three chunks: {progress}"
+        );
+        // Remaining chunks: throttled (no refresh) until finalize.
+        for chunk in chunks.into_iter().skip(1) {
+            assert!(!handle_chunk_frame(&state, &peer, chunk));
+        }
+        // Header attaches to the buffered transfer (as the real
+        // header branch does) and the transfer finalizes.
+        {
+            let mut guard = state.reassemblers.lock().unwrap();
+            let entry = guard.get_mut(&transfer_id).unwrap();
+            entry.1 = Some(header);
+        }
+        assert!(try_finalize_transfer(&state, &peer, transfer_id));
+        // Same row, updated in place: delivered, media attached,
+        // and the progress entry is gone.
+        let messages = state
+            .store
+            .list_messages_for(&conversation_id.to_string())
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, transfer_id.to_string());
+        assert_eq!(messages[0].status, "delivered");
+        assert!(messages[0].media_id.is_some());
+        assert_eq!(
+            download_progress_for(&state, &transfer_id.to_string()),
+            -1.0
+        );
+    }
+
+    #[test]
+    fn disappearing_timer_labels() {
+        assert_eq!(disappearing_timer_label(None), "Off");
+        assert_eq!(disappearing_timer_label(Some(5)), "5s");
+        assert_eq!(disappearing_timer_label(Some(60)), "1m");
+        assert_eq!(disappearing_timer_label(Some(3600)), "1h");
+        assert_eq!(disappearing_timer_label(Some(86_400)), "1d");
+        assert_eq!(disappearing_timer_label(Some(604_800)), "1wk");
+        assert_eq!(disappearing_timer_label(Some(42)), "42s");
     }
 
     #[test]
@@ -12832,6 +16940,11 @@ mod tests {
                 last_message_millis: 0,
                 unread_count: 0,
                 muted: false,
+                folder: None,
+                archived: false,
+                disappearing_timer_secs: None,
+                is_saved_messages: false,
+                pinned_message_ids: Vec::new(),
             })
             .unwrap();
         // Not the open chat: incoming messages bump the count.
@@ -12889,6 +17002,11 @@ mod tests {
                 last_message_millis: 0,
                 unread_count: 0,
                 muted: false,
+                folder: None,
+                archived: false,
+                disappearing_timer_secs: None,
+                is_saved_messages: false,
+                pinned_message_ids: Vec::new(),
             })
             .unwrap();
         let quoted_id = Uuid::now_v7();
@@ -12904,6 +17022,9 @@ mod tests {
                 media_id: None,
                 sent_millis: now_millis(),
                 status: "delivered".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             })
             .unwrap();
         // The quote shows the contact name and a snippet — never
@@ -12957,6 +17078,9 @@ mod tests {
                 media_id: None,
                 sent_millis: 0,
                 status: "sent".into(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             }),
             "🖼 photo.png"
         );

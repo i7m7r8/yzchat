@@ -14,6 +14,7 @@ crates/yzchat-app/android/
 ├── make_icon.py               # regenerates res/ from assets/stickers/rocket.png
 ├── java/org/yzchat/           # Java sources cargo-apk2 compiles into DEX
 │   ├── CallService.java       # foreground service for active calls
+│   ├── GpsFixHelper.java      # real GPS fix for live location sharing
 │   └── ScreenCaptureActivity.java  # MediaProjection permission flow + frames
 └── res/
     └── mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/
@@ -205,6 +206,18 @@ are compiled into DEX by cargo-apk2 (`java_sources =
   Rust registers with `register_native_methods` — the three byte
   arrays are the Y, U, V planes tightly packed (I420 layout), so
   Rust converts them with `yzchat_media::yuv420_to_rgba`.
+- `GpsFixHelper.java` — the real GPS fix for live location
+  sharing. Called from Rust (`request_gps_fix` in
+  `src/android.rs`): it takes a fresh last-known GPS fix when one
+  exists, otherwise registers a `LocationListener` and waits up
+  to the timeout for a live fix, preferring GPS over the network
+  provider and reporting which one produced the fix (with the
+  receiver's accuracy). It returns `null` when there is no usable
+  fix — location off, permission missing, or timeout — so Rust
+  shows an error and falls back to manual entry instead of
+  inventing a coordinate. Needs `ACCESS_FINE_LOCATION` /
+  `ACCESS_COARSE_LOCATION`, requested on demand when the user
+  taps "Use my location", never at startup.
 
 Both classes are `exported="false"`: only this app uses them. The
 Java cannot be compiled on a machine without a JDK (there is none
@@ -227,6 +240,12 @@ Declared in `AndroidManifest.xml` and mirrored in
   `READ_EXTERNAL_STORAGE` capped at API 32 as the pre-33 companion
   (only requested on API 32 and below — see
   `runtime_permissions_for_sdk` in `src/android.rs`).
+- Location, on demand only (not at startup):
+  `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` for the live
+  location GPS fix (`request_gps_fix` in `src/android.rs`,
+  `GpsFixHelper.java`). Requested when the user taps "Use my
+  location"; a denial only disables that button, and the
+  manual/paste path keeps working.
 
 The foreground call service is started from Rust for active calls
 (`start_call_service` / `stop_call_service`); the Wi-Fi multicast
@@ -331,3 +350,14 @@ runtime grants first (`call_permissions_granted`).
   `android-apk` job (aarch64, artifact `yzchat-android-apk`) and
   the `android-apk-armv7` job (armv7, artifact
   `yzchat-android-apk-armv7`). x86_64 (emulator) is still not built.
+- **Live location GPS fix.** The fix itself is real
+  (`LocationManager` via `GpsFixHelper.java`, Rust JNI call
+  shapes type-checked against the jni 0.22.4 source in a scratch
+  crate), and the source/accuracy labelling is unit-tested — but
+  no part of it has run on a device: the Java compiles only in
+  CI, the JNI path needs a real Android activity, and a live fix
+  needs a device with GPS on and a sky view. Until a device run
+  proves it, the button may surface "No GPS fix in 20 s" on
+  real phones for reasons the host tests cannot see (e.g. the
+  main-looper listener never firing). The manual path is the
+  proven fallback, and the UI never presents it as GPS.

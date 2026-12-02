@@ -7,8 +7,9 @@ use serde::{de::DeserializeOwned, Serialize};
 use yzchat_crypto::aead::{decrypt, derive_key, encrypt};
 
 use crate::records::{
-    ContactRecord, ConversationRecord, MediaRecord, MessageRecord, PendingGroupDeliveryRecord,
-    PendingReactionRecord, ReactionRecord, SettingsRecord,
+    ContactRecord, ConversationRecord, DraftRecord, EmojiSetRecord, GroupRecord, MediaRecord,
+    MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, ReactionRecord,
+    ScheduledMessageRecord, SettingsRecord, StickerPackRecord,
 };
 use crate::Result;
 
@@ -26,10 +27,24 @@ const PENDING_REACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("pe
 /// queue, see [`PendingGroupDeliveryRecord`]).
 const PENDING_GROUP_DELIVERIES: TableDefinition<&str, &[u8]> =
     TableDefinition::new("pending_group_deliveries");
+/// Messages scheduled to send later (see
+/// [`ScheduledMessageRecord`]).
+const SCHEDULED_MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("scheduled_messages");
+/// Unsent per-conversation drafts (see [`DraftRecord`]).
+const DRAFTS: TableDefinition<&str, &[u8]> = TableDefinition::new("drafts");
+/// Installed sticker packs (see [`StickerPackRecord`]).
+const STICKER_PACKS: TableDefinition<&str, &[u8]> = TableDefinition::new("sticker_packs");
+/// Polls (see [`PollRecord`]): question, options, ballots and
+/// closed flag for one poll message, keyed by poll id (= the
+/// poll message id).
+const POLLS: TableDefinition<&str, &[u8]> = TableDefinition::new("polls");
+/// Custom reaction emoji sets (see [`EmojiSetRecord`]), keyed by
+/// set id (`"builtin"` for the built-in set).
+const EMOJI_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("emoji_sets");
 /// The value tables (AEAD-encrypted records) re-encrypted by
 /// [`Store::rekey`]. Index tables hold only plaintext ids, so they
 /// are not in this list.
-const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 9] = [
+const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 14] = [
     CONTACTS,
     CONVERSATIONS,
     MESSAGES,
@@ -39,6 +54,11 @@ const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 9] = [
     REACTIONS,
     PENDING_REACTIONS,
     PENDING_GROUP_DELIVERIES,
+    SCHEDULED_MESSAGES,
+    DRAFTS,
+    STICKER_PACKS,
+    POLLS,
+    EMOJI_SETS,
 ];
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
@@ -164,6 +184,11 @@ impl Store {
             let _ = txn.open_table(REACTIONS)?;
             let _ = txn.open_table(PENDING_REACTIONS)?;
             let _ = txn.open_table(PENDING_GROUP_DELIVERIES)?;
+            let _ = txn.open_table(SCHEDULED_MESSAGES)?;
+            let _ = txn.open_table(DRAFTS)?;
+            let _ = txn.open_table(STICKER_PACKS)?;
+            let _ = txn.open_table(POLLS)?;
+            let _ = txn.open_table(EMOJI_SETS)?;
             let _ = txn.open_table(MSG_BY_CONV)?;
             let _ = txn.open_table(WORD_INDEX)?;
             let _ = txn.open_table(MEDIA_BY_CONV)?;
@@ -503,6 +528,46 @@ impl Store {
         self.remove(CONVERSATIONS, conversation_id)
     }
 
+    /// Store (or update) a group / channel record, keyed by its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_group_record(&self, group: &GroupRecord) -> Result<()> {
+        self.put(GROUPS, &group.id, group)
+    }
+
+    /// The group / channel record with `id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_group_record(&self, id: &str) -> Result<Option<GroupRecord>> {
+        self.get(GROUPS, id)
+    }
+
+    /// All group / channel records, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_group_records(&self) -> Result<Vec<GroupRecord>> {
+        let mut groups: Vec<GroupRecord> = self.list(GROUPS)?;
+        groups.sort_by_key(|record| (record.created_millis, record.id.clone()));
+        Ok(groups)
+    }
+
+    /// Delete a group / channel record by id. Its conversation
+    /// record (if any) is left alone — the UI deletes that
+    /// separately when the user leaves or deletes the group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_group_record(&self, id: &str) -> Result<()> {
+        self.remove(GROUPS, id)
+    }
+
     /// Store a message, maintaining the conversation, word and media
     /// indexes. Re-storing an existing message replaces its index
     /// entries (old words / media links are removed).
@@ -544,6 +609,32 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn get_message(&self, id: &str) -> Result<Option<MessageRecord>> {
         self.get(MESSAGES, id)
+    }
+
+    /// Delete a message by id, removing its search-word and media
+    /// index entries in the same write transaction. Returns `true`
+    /// when a message was deleted, `false` when there was nothing
+    /// with that id. Used by the disappearing-message sweep (and
+    /// delete-for-everyone): the message itself is gone, and the
+    /// search index can no longer find it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_message(&self, id: &str) -> Result<bool> {
+        let guard = self.lock_key();
+        let old = self.get_with_key::<MessageRecord>(MESSAGES, id, &guard)?;
+        let Some(old) = old else {
+            return Ok(false);
+        };
+        let txn = self.db.begin_write()?;
+        {
+            Self::remove_message_indexes(&txn, &old)?;
+            let mut t = txn.open_table(MESSAGES)?;
+            t.remove(id)?;
+        }
+        txn.commit()?;
+        Ok(true)
     }
 
     /// List all messages.
@@ -741,6 +832,22 @@ impl Store {
         self.get(MEDIA, id)
     }
 
+    /// Get a media record by its content hash: sticker packs
+    /// identify stickers by the BLAKE3 hash of their image bytes,
+    /// while media records are keyed by a fresh id, so a pack
+    /// sticker received over P2P is found through its hash, not
+    /// its id. Returns the first record with that hash, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_media_by_hash(&self, blake3_hex: &str) -> Result<Option<MediaRecord>> {
+        let media: Vec<MediaRecord> = self.list(MEDIA)?;
+        Ok(media
+            .into_iter()
+            .find(|record| record.blake3_hex == blake3_hex))
+    }
+
     /// Store a reaction (keyed by message + peer + emoji, so one peer
     /// can hold several different emoji on one message).
     ///
@@ -911,6 +1018,186 @@ impl Store {
         Ok(())
     }
 
+    /// Store (or update) a scheduled message, keyed by its id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_scheduled_message(&self, scheduled: &ScheduledMessageRecord) -> Result<()> {
+        self.put(SCHEDULED_MESSAGES, &scheduled.id, scheduled)
+    }
+
+    /// The scheduled message with `id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_scheduled_message(&self, id: &str) -> Result<Option<ScheduledMessageRecord>> {
+        self.get(SCHEDULED_MESSAGES, id)
+    }
+
+    /// All scheduled messages, in send-time order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_scheduled_messages(&self) -> Result<Vec<ScheduledMessageRecord>> {
+        let mut scheduled: Vec<ScheduledMessageRecord> = self.list(SCHEDULED_MESSAGES)?;
+        scheduled.sort_by_key(|record| (record.send_at_millis, record.created_millis));
+        Ok(scheduled)
+    }
+
+    /// Remove a scheduled message (sent, cancelled, or discarded).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_scheduled_message(&self, id: &str) -> Result<()> {
+        self.remove(SCHEDULED_MESSAGES, id)
+    }
+
+    /// Store (or replace) the draft for one conversation. One row
+    /// per conversation: saving a draft replaces the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_draft(&self, draft: &DraftRecord) -> Result<()> {
+        self.put(DRAFTS, &draft.conversation_id, draft)
+    }
+
+    /// The draft for one conversation, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_draft(&self, conversation_id: &str) -> Result<Option<DraftRecord>> {
+        self.get(DRAFTS, conversation_id)
+    }
+
+    /// Delete the draft for one conversation (sent, or cleared by
+    /// the user). Missing drafts are a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_draft(&self, conversation_id: &str) -> Result<()> {
+        self.remove(DRAFTS, conversation_id)
+    }
+
+    /// Store (or update) an installed sticker pack, keyed by its
+    /// pack id. Packs are local-first: the bundled pack is
+    /// installed at startup, user-installed packs survive restarts
+    /// through this table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_sticker_pack(&self, pack: &StickerPackRecord) -> Result<()> {
+        self.put(STICKER_PACKS, &pack.pack_id, pack)
+    }
+
+    /// The installed sticker pack with `pack_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_sticker_pack(&self, pack_id: &str) -> Result<Option<StickerPackRecord>> {
+        self.get(STICKER_PACKS, pack_id)
+    }
+
+    /// All installed sticker packs, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_sticker_packs(&self) -> Result<Vec<StickerPackRecord>> {
+        let mut packs: Vec<StickerPackRecord> = self.list(STICKER_PACKS)?;
+        packs.sort_by_key(|pack| (pack.installed_millis, pack.pack_id.clone()));
+        Ok(packs)
+    }
+
+    /// Delete an installed sticker pack by id. Its media records
+    /// are left alone — uninstalling a pack never deletes stickers
+    /// already sent or received.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_sticker_pack(&self, pack_id: &str) -> Result<()> {
+        self.remove(STICKER_PACKS, pack_id)
+    }
+
+    /// Store (or update) a custom reaction emoji set, keyed by
+    /// its set id. Sets are local-only data in the encrypted
+    /// store; re-storing replaces the previous name / emoji list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_emoji_set(&self, set: &EmojiSetRecord) -> Result<()> {
+        self.put(EMOJI_SETS, &set.set_id, set)
+    }
+
+    /// The reaction emoji set with `set_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_emoji_set(&self, set_id: &str) -> Result<Option<EmojiSetRecord>> {
+        self.get(EMOJI_SETS, set_id)
+    }
+
+    /// All reaction emoji sets, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_emoji_sets(&self) -> Result<Vec<EmojiSetRecord>> {
+        let mut sets: Vec<EmojiSetRecord> = self.list(EMOJI_SETS)?;
+        sets.sort_by_key(|set| (set.created_millis, set.set_id.clone()));
+        Ok(sets)
+    }
+
+    /// Delete a reaction emoji set by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_emoji_set(&self, set_id: &str) -> Result<()> {
+        self.remove(EMOJI_SETS, set_id)
+    }
+
+    /// Store a poll, keyed by poll id (= the poll message id).
+    /// Re-storing replaces the previous state (a new ballot, or
+    /// the closed flag).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn put_poll(&self, poll: &PollRecord) -> Result<()> {
+        self.put(POLLS, &poll.poll_id, poll)
+    }
+
+    /// The poll with `poll_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_poll(&self, poll_id: &str) -> Result<Option<PollRecord>> {
+        self.get(POLLS, poll_id)
+    }
+
+    /// Delete a poll by id. Used when its poll message is deleted
+    /// for everyone, so no orphaned poll state survives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn delete_poll(&self, poll_id: &str) -> Result<()> {
+        self.remove(POLLS, poll_id)
+    }
+
     /// Store settings (single row, key `"settings"`).
     ///
     /// # Errors
@@ -963,6 +1250,9 @@ mod tests {
             media_id: None,
             sent_millis,
             status: "sent".into(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
         }
     }
 
@@ -1364,5 +1654,242 @@ mod tests {
         drop(store);
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(11).any(|w| w == b"hello group"));
+    }
+
+    fn scheduled(id: &str, send_at: u64) -> ScheduledMessageRecord {
+        ScheduledMessageRecord {
+            id: id.into(),
+            conversation_id: "conv-a".into(),
+            kind: "text".into(),
+            body: "later hello".into(),
+            media_id: None,
+            reply_to: None,
+            send_at_millis: send_at,
+            created_millis: 10,
+            status: "pending".into(),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn scheduled_messages_round_trip_in_send_order() {
+        let (_dir, path) = temp_db("scheduled");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store.put_scheduled_message(&scheduled("s2", 300)).unwrap();
+        store.put_scheduled_message(&scheduled("s1", 100)).unwrap();
+        store.put_scheduled_message(&scheduled("s3", 200)).unwrap();
+        let all = store.list_scheduled_messages().unwrap();
+        assert_eq!(
+            all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s1", "s3", "s2"]
+        );
+        assert_eq!(
+            store.get_scheduled_message("s1").unwrap().unwrap().body,
+            "later hello"
+        );
+        assert!(store.get_scheduled_message("nope").unwrap().is_none());
+        // Updating a row replaces it; removing deletes it.
+        let mut failed = scheduled("s1", 100);
+        failed.status = "failed".into();
+        failed.last_error = Some("dial failed".into());
+        store.put_scheduled_message(&failed).unwrap();
+        assert_eq!(
+            store
+                .get_scheduled_message("s1")
+                .unwrap()
+                .unwrap()
+                .last_error
+                .as_deref(),
+            Some("dial failed")
+        );
+        store.remove_scheduled_message("s1").unwrap();
+        assert_eq!(store.list_scheduled_messages().unwrap().len(), 2);
+        // The plaintext body is encrypted at rest.
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(11).any(|w| w == b"later hello"));
+    }
+
+    #[test]
+    fn scheduled_messages_and_drafts_survive_rekey() {
+        let (_dir, path) = temp_db("scheduled-rekey");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store.put_scheduled_message(&scheduled("s1", 100)).unwrap();
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-a".into(),
+                body: "unsent".into(),
+                updated_millis: 5,
+            })
+            .unwrap();
+        store.rekey([8u8; 32]).unwrap();
+        assert_eq!(store.list_scheduled_messages().unwrap().len(), 1);
+        assert_eq!(store.get_draft("conv-a").unwrap().unwrap().body, "unsent");
+    }
+
+    #[test]
+    fn drafts_are_one_row_per_conversation() {
+        let (_dir, path) = temp_db("drafts");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        assert!(store.get_draft("conv-a").unwrap().is_none());
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-a".into(),
+                body: "first".into(),
+                updated_millis: 1,
+            })
+            .unwrap();
+        // Saving again replaces the row instead of adding one.
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-a".into(),
+                body: "second".into(),
+                updated_millis: 2,
+            })
+            .unwrap();
+        let draft = store.get_draft("conv-a").unwrap().unwrap();
+        assert_eq!(draft.body, "second");
+        assert_eq!(draft.updated_millis, 2);
+        // Another conversation is a separate row.
+        store
+            .put_draft(&DraftRecord {
+                conversation_id: "conv-b".into(),
+                body: "other chat".into(),
+                updated_millis: 3,
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_draft("conv-b").unwrap().unwrap().body,
+            "other chat"
+        );
+        store.remove_draft("conv-a").unwrap();
+        assert!(store.get_draft("conv-a").unwrap().is_none());
+        assert!(store.get_draft("conv-b").unwrap().is_some());
+        // Removing a missing draft is a no-op.
+        store.remove_draft("conv-a").unwrap();
+    }
+
+    #[test]
+    fn delete_message_removes_row_and_indexes() {
+        let (_dir, path) = temp_db("delete-message");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let msg = message("m-1", "c-1", "hello world", 1_000);
+        store.put_message(&msg).unwrap();
+        assert_eq!(store.list_messages_for("c-1").unwrap().len(), 1);
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap().len(),
+            1
+        );
+        assert!(store.delete_message("m-1").unwrap());
+        assert!(store.get_message("m-1").unwrap().is_none());
+        assert_eq!(store.list_messages_for("c-1").unwrap(), Vec::new());
+        // The word index is gone too: the deleted message is no
+        // longer searchable.
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap(),
+            Vec::new()
+        );
+        // Deleting again is a clean no-op.
+        assert!(!store.delete_message("m-1").unwrap());
+        assert!(!store.delete_message("never-there").unwrap());
+    }
+
+    #[test]
+    fn group_records_round_trip() {
+        let (_dir, path) = temp_db("group-records");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let group = GroupRecord {
+            id: "g-1".into(),
+            name: "Crew".into(),
+            members: vec!["a".into(), "b".into()],
+            admins: vec!["a".into()],
+            owner_id: Some("a".into()),
+            is_channel: false,
+            created_millis: 10,
+        };
+        assert!(store.get_group_record("g-1").unwrap().is_none());
+        store.put_group_record(&group).unwrap();
+        assert_eq!(store.get_group_record("g-1").unwrap(), Some(group.clone()));
+        // Update: owner transfer + channel conversion persist.
+        let mut updated = group.clone();
+        updated.owner_id = Some("b".into());
+        updated.is_channel = true;
+        store.put_group_record(&updated).unwrap();
+        assert_eq!(store.get_group_record("g-1").unwrap(), Some(updated));
+        assert_eq!(store.list_group_records().unwrap().len(), 1);
+        store.delete_group_record("g-1").unwrap();
+        assert!(store.get_group_record("g-1").unwrap().is_none());
+        assert_eq!(store.list_group_records().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn emoji_sets_round_trip() {
+        use crate::records::EmojiSetRecord;
+        let (_dir, path) = temp_db("emoji_sets");
+        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let set = EmojiSetRecord {
+            set_id: "emoji-set-1-party".into(),
+            name: "Party".into(),
+            emoji: vec!["🔥".into(), "🎉".into()],
+            builtin: false,
+            created_millis: 5,
+        };
+        assert!(store.get_emoji_set("emoji-set-1-party").unwrap().is_none());
+        store.put_emoji_set(&set).unwrap();
+        assert_eq!(
+            store.get_emoji_set("emoji-set-1-party").unwrap(),
+            Some(set.clone())
+        );
+        assert_eq!(store.list_emoji_sets().unwrap().len(), 1);
+        store.delete_emoji_set("emoji-set-1-party").unwrap();
+        assert!(store.get_emoji_set("emoji-set-1-party").unwrap().is_none());
+        assert_eq!(store.list_emoji_sets().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn sticker_packs_round_trip() {
+        let (_dir, path) = temp_db("sticker-packs");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let pack = StickerPackRecord {
+            pack_id: "yzchat-classic".into(),
+            name: "yzchat classic".into(),
+            author: None,
+            sticker_media_ids: vec!["m-1".into(), "m-2".into()],
+            installed_millis: 5,
+        };
+        assert!(store.get_sticker_pack("yzchat-classic").unwrap().is_none());
+        store.put_sticker_pack(&pack).unwrap();
+        assert_eq!(
+            store.get_sticker_pack("yzchat-classic").unwrap(),
+            Some(pack.clone())
+        );
+        assert_eq!(store.list_sticker_packs().unwrap().len(), 1);
+        store.delete_sticker_pack("yzchat-classic").unwrap();
+        assert!(store.get_sticker_pack("yzchat-classic").unwrap().is_none());
+        assert_eq!(store.list_sticker_packs().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn media_by_hash_finds_received_sticker() {
+        let (_dir, path) = temp_db("media-by-hash");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let media = MediaRecord {
+            id: "media-uuid-1".into(),
+            kind: "sticker".into(),
+            file_name: Some("smile.png".into()),
+            mime_type: Some("image/png".into()),
+            size_bytes: 42,
+            blake3_hex: "aaaabbbb".into(),
+            local_path: Some("/tmp/smile.png".into()),
+        };
+        store.put_media(&media).unwrap();
+        // Found by content hash, not by its (unrelated) id.
+        assert_eq!(
+            store.get_media_by_hash("aaaabbbb").unwrap(),
+            Some(media.clone())
+        );
+        assert!(store.get_media("aaaabbbb").unwrap().is_none());
+        // An unknown hash finds nothing, never an error.
+        assert!(store.get_media_by_hash("no-such-hash").unwrap().is_none());
     }
 }

@@ -18,12 +18,14 @@
 //! is not wired here — `Store::open` takes the key
 //! explicitly so the caller can see exactly where it comes from.
 
+pub mod emoji_sets;
 pub mod records;
 pub mod store;
 
 pub use records::{
     ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord,
-    PendingGroupDeliveryRecord, PendingReactionRecord, ReactionRecord, SettingsRecord,
+    PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, PollVoteRecord, ReactionRecord,
+    SettingsRecord,
 };
 pub use store::Store;
 
@@ -54,6 +56,10 @@ pub enum StoreError {
     /// A record was not found.
     #[error("not found: {0}")]
     NotFound(String),
+    /// A value failed validation (for example a custom emoji set
+    /// with an empty name, a duplicate name, or no emoji).
+    #[error("invalid value: {0}")]
+    Invalid(String),
     /// Encryption / decryption failed.
     #[error("crypto error: {0}")]
     Crypto(#[from] yzchat_crypto::CryptoError),

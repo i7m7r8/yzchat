@@ -77,6 +77,9 @@ mod tests {
             reactions: Vec::new(),
             sent_millis: 0,
             status: crate::types::DeliveryStatus::Queued,
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
         }
     }
 

@@ -17,7 +17,7 @@
 //! #0e9f7a (Add Contact).
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use yzchat::{AppWindow, ChatItem, MessageItem};
+use yzchat::{AppWindow, ChatItem, MessageItem, PollOptionItem};
 
 #[derive(Default, Debug)]
 struct Counts {
@@ -113,6 +113,19 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         reactions: SharedString::from(""),
         reply_quote: SharedString::from(""),
         voice_playing: false,
+        edited: false,
+        deleted: false,
+        forwarded_from: SharedString::from(""),
+        expiry_hint: SharedString::from(""),
+        download_progress: -1.0,
+        voice_waveform: ModelRc::new(VecModel::from(Vec::<f32>::new())),
+        poll_options: ModelRc::new(VecModel::from(Vec::<PollOptionItem>::new())),
+        poll_closed: false,
+        poll_can_close: false,
+        video_note_playing: false,
+        video_note_image: slint::Image::default(),
+        video_note_has_image: false,
+        video_note_progress: -1.0,
     }
 }
 
@@ -243,6 +256,12 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     );
 
     // --- Profile overlay: own, then verified peer, then closed. ---
+    // Settings baseline (no overlay): the amber accent swatch in
+    // Appearance paints ~1,480 px. Closing the overlay must
+    // return the page to exactly this — the swatch stays, the
+    // overlay's Verified pill goes.
+    show_page(&app, "settings");
+    let settings_baseline = snapshot_counts(&app);
     app.set_profile_visible(true);
     app.set_profile_kind(SharedString::from("own"));
     app.set_profile_name(SharedString::from("Tester"));
@@ -280,15 +299,17 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         "verified peer profile should paint the amber Verified pill, got {} amber pixels",
         peer.amber
     );
-    // Closing the overlay removes it: no amber pill remains on
-    // the Settings page underneath.
+    // Closing the overlay removes it: the page returns to the
+    // pre-overlay baseline — the amber accent swatch (#FBBF24)
+    // stays, the overlay's Verified pill is gone.
     app.set_profile_visible(false);
     tick(200);
     let closed = snapshot_counts(&app);
     assert!(
-        closed.amber < 50,
-        "closed profile overlay should leave no amber pill, got {} amber pixels",
-        closed.amber
+        closed.amber.abs_diff(settings_baseline.amber) < 100,
+        "closed profile overlay should restore the Settings page (amber swatch only), got {} amber pixels (baseline: {})",
+        closed.amber,
+        settings_baseline.amber
     );
 
     // --- Organised Settings: six teal section headings, plus the

@@ -32,6 +32,7 @@ pub mod discovery;
 pub mod identity;
 pub mod node;
 pub mod protocol;
+pub mod search;
 
 pub use dht::{
     endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus,
@@ -48,6 +49,11 @@ pub use identity::{
 pub use iroh::{EndpointAddr, EndpointId};
 pub use node::{Node, NodeMode};
 pub use protocol::{HandshakeFrame, IncomingFrame, YzchatProtocol, ALPN, HANDSHAKE_FRAME_MAGIC};
+pub use search::{
+    parse_endpoint_id, search_by_endpoint_id, search_by_endpoint_id_text,
+    search_by_endpoint_id_with_timeout, search_with_resolver, EndpointIdResolver,
+    EndpointSearchResult,
+};
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

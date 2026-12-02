@@ -6,6 +6,36 @@
 //! cannot decrypt messages sent after the rotation), and the new key
 //! is distributed to each remaining member encrypted under that
 //! member's 1:1 Double Ratchet.
+//!
+//! # Larger groups: what is (and is not) supported
+//!
+//! There is no server fan-out — ever. Every group message and every
+//! key rotation is sent once per member over that member's 1:1 P2P
+//! session, so group work is linear in the member count and a
+//! membership change rekeys the whole group. That bounds the
+//! practical size:
+//!
+//! * [`PRACTICAL_MEMBER_CAP`] is 200 members. Key distribution to
+//!   200 members was measured in the test suite
+//!   (`two_hundred_member_group_key_distribution`) and completes
+//!   well inside a 30-second budget on this machine; the crypto
+//!   itself is the cheap part — the real cost at this size is one
+//!   P2P send per member, each needing a live 1:1 session.
+//! * Thousands of members (Telegram-scale) will be slow: a single
+//!   membership change rotates the key and redistributes it to
+//!   everyone, and every message is fanned out member by member.
+//!   That is a deliberate consequence of being truly serverless,
+//!   not a bug to work around with a relay.
+//! * [`GroupSession::distribute_key_in_batches`] chunks the
+//!   fan-out into [`KEY_DISTRIBUTION_BATCH_SIZE`]-member batches
+//!   and reports one result per batch, so a large member add does
+//!   not block on the slowest member and a failed batch can be
+//!   retried on its own (via the app's best-effort distributor /
+//!   the `PendingGroupDeliveryRecord` retry queue) instead of
+//!   aborting the whole distribution.
+//! * [`member_page`], [`member_page_count`] and
+//!   [`page_of_member`] page the member list so the UI can render
+//!   a large group without holding the whole list in one view.
 
 use rand::{rngs::OsRng, RngCore};
 use uuid::Uuid;
@@ -15,6 +45,83 @@ use yzchat_crypto::{
 };
 
 use crate::{now_millis, MessagingError, Result};
+
+/// How many members one key-distribution batch covers. A batch is
+/// one unit of work for the caller: encrypt the group key for each
+/// member in the batch, send those messages, then move on. Ten
+/// keeps a single batch fast while still making progress on a
+/// 200-member group in twenty batches.
+pub const KEY_DISTRIBUTION_BATCH_SIZE: usize = 10;
+
+/// Practical member cap for a group or channel, verified by the
+/// 200-member distribution test in this module. Above this, key
+/// rotations and message fan-out (one P2P send per member, no
+/// server) get slow enough to hurt; the cap is enforced by
+/// [`validate_member_count`], which the app should call before
+/// creating a group or adding a member.
+pub const PRACTICAL_MEMBER_CAP: usize = 200;
+
+/// Default member-list page size for the UI: one screen of members
+/// at a time.
+pub const MEMBER_PAGE_SIZE: usize = 50;
+
+/// Reject a member count above [`PRACTICAL_MEMBER_CAP`], with a
+/// message that says why instead of silently accepting a group
+/// that cannot be served well.
+///
+/// # Errors
+///
+/// Returns an error when `count` exceeds the practical cap.
+pub fn validate_member_count(count: usize) -> Result<()> {
+    if count > PRACTICAL_MEMBER_CAP {
+        return Err(MessagingError::Invalid(format!(
+            "groups are limited to {PRACTICAL_MEMBER_CAP} members: with no server fan-out, \
+             every message and key rotation is sent once per member over P2P"
+        )));
+    }
+    Ok(())
+}
+
+/// One page of a member list: `members[start..end]` for
+/// `page` (0-based) of `page_size`, or an empty slice when the page
+/// is past the end. `page_size == 0` returns an empty slice.
+#[must_use]
+pub fn member_page(members: &[String], page: usize, page_size: usize) -> &[String] {
+    if page_size == 0 {
+        return &[];
+    }
+    let Some(start) = page.checked_mul(page_size) else {
+        return &[];
+    };
+    if start >= members.len() {
+        return &[];
+    }
+    let end = start.saturating_add(page_size).min(members.len());
+    &members[start..end]
+}
+
+/// How many pages of `page_size` a list of `total` members needs.
+/// `page_size == 0` reports 0 pages.
+#[must_use]
+pub fn member_page_count(total: usize, page_size: usize) -> usize {
+    if page_size == 0 {
+        return 0;
+    }
+    total.div_ceil(page_size)
+}
+
+/// Which 0-based page of `page_size` `peer` sits on, or `None`
+/// when the peer is not a member. `page_size == 0` reports `None`.
+#[must_use]
+pub fn page_of_member(members: &[String], peer: &str, page_size: usize) -> Option<usize> {
+    if page_size == 0 {
+        return None;
+    }
+    members
+        .iter()
+        .position(|member| member == peer)
+        .map(|index| index / page_size)
+}
 
 /// A group session: shared key + membership + epoch.
 ///
@@ -119,6 +226,56 @@ impl GroupSession {
         Ok(out)
     }
 
+    /// Distribute the current group key in batches of
+    /// `batch_size` members, returning one result per batch in
+    /// order. A failed batch does not stop the later batches: the
+    /// caller sends the messages from the successful batches and
+    /// retries the failed ones (for example through the app's
+    /// best-effort key distributor) instead of losing the whole
+    /// distribution to one unreachable member. `batch_size == 0`
+    /// is treated as [`KEY_DISTRIBUTION_BATCH_SIZE`].
+    ///
+    /// A failed batch still carries the messages encrypted before
+    /// the failure: `messages.len()` members of that batch got
+    /// their key message, and only the members from that index on
+    /// still need one. The caller must send those messages — the
+    /// ratchet state already advanced for them, so dropping them
+    /// would desynchronise the receiver.
+    ///
+    /// The messages in batch `i` are for
+    /// `member_ratchets[i * batch_size .. (i + 1) * batch_size]`,
+    /// so the caller can pair each message with its member by
+    /// index, exactly as with [`Self::distribute_key_to_all`].
+    #[must_use]
+    pub fn distribute_key_in_batches(
+        &self,
+        member_ratchets: &mut [Ratchet],
+        aad: &[u8],
+        batch_size: usize,
+    ) -> Vec<KeyDistributionBatch> {
+        let batch_size = if batch_size == 0 {
+            KEY_DISTRIBUTION_BATCH_SIZE
+        } else {
+            batch_size
+        };
+        let mut results = Vec::new();
+        for chunk in member_ratchets.chunks_mut(batch_size) {
+            let mut messages = Vec::with_capacity(chunk.len());
+            let mut error = None;
+            for ratchet in chunk.iter_mut() {
+                match ratchet.encrypt(&self.group_key, aad) {
+                    Ok(message) => messages.push(message),
+                    Err(crypto_error) => {
+                        error = Some(MessagingError::Crypto(crypto_error));
+                        break;
+                    }
+                }
+            }
+            results.push(KeyDistributionBatch { messages, error });
+        }
+        results
+    }
+
     /// Number of members in the group.
     #[must_use]
     pub fn member_count(&self) -> usize {
@@ -158,6 +315,29 @@ impl GroupSession {
             self.members.push(peer_id.to_string());
         }
         self.rotate_key();
+    }
+}
+
+/// One batch of a batched group-key distribution (see
+/// [`GroupSession::distribute_key_in_batches`]).
+#[derive(Debug)]
+pub struct KeyDistributionBatch {
+    /// Ratchet-encrypted copies of the group key, one per member
+    /// of this batch that was reached, in batch order. When
+    /// `error` is set, these are the members encrypted before the
+    /// failure; they must still be sent.
+    pub messages: Vec<RatchetMessage>,
+    /// The encryption error that stopped this batch, if any. The
+    /// member at index `messages.len()` of the batch is the one
+    /// that failed; later batches are unaffected.
+    pub error: Option<MessagingError>,
+}
+
+impl KeyDistributionBatch {
+    /// Whether every member of this batch got a key message.
+    #[must_use]
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
     }
 }
 
@@ -365,5 +545,113 @@ mod tests {
             elapsed < Duration::from_secs(30),
             "50-member group work took {elapsed:?}, over the 30s budget"
         );
+    }
+
+    #[test]
+    fn batched_distribution_matches_unbatched_and_isolates_failures() {
+        let members = member_names(25);
+        let group = GroupSession::new(Uuid::now_v7(), members);
+        let (mut senders, mut receivers) = ratchet_pairs(25);
+        let batches = group.distribute_key_in_batches(&mut senders, b"group key", 10);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].messages.len(), 10);
+        assert_eq!(batches[1].messages.len(), 10);
+        assert_eq!(batches[2].messages.len(), 5);
+        assert!(batches.iter().all(KeyDistributionBatch::is_ok));
+        let mut received = 0;
+        for (batch, chunk) in batches.iter().zip(receivers.chunks_mut(10)) {
+            for (msg, receiver) in batch.messages.iter().zip(chunk.iter_mut()) {
+                let key =
+                    GroupSession::receive_distributed_key(msg, receiver, b"group key").unwrap();
+                assert_eq!(key, group.group_key);
+                received += 1;
+            }
+        }
+        assert_eq!(received, 25);
+        // batch_size 0 falls back to the default batch size.
+        let (mut senders, _) = ratchet_pairs(25);
+        let batches = group.distribute_key_in_batches(&mut senders, b"group key", 0);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].messages.len(), KEY_DISTRIBUTION_BATCH_SIZE);
+    }
+
+    #[test]
+    fn two_hundred_member_group_key_distribution() {
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        let members = member_names(200);
+        validate_member_count(members.len()).unwrap();
+        let group = GroupSession::new(Uuid::now_v7(), members);
+        assert_eq!(group.member_count(), 200);
+        let (mut senders, mut receivers) = ratchet_pairs(200);
+        let batches = group.distribute_key_in_batches(
+            &mut senders,
+            b"group key",
+            KEY_DISTRIBUTION_BATCH_SIZE,
+        );
+        assert_eq!(batches.len(), 20);
+        assert!(batches.iter().all(KeyDistributionBatch::is_ok));
+        let total: usize = batches.iter().map(|batch| batch.messages.len()).sum();
+        assert_eq!(total, 200);
+        for (batch, chunk) in batches.iter().zip(receivers.chunks_mut(10)) {
+            for (msg, receiver) in batch.messages.iter().zip(chunk.iter_mut()) {
+                let key =
+                    GroupSession::receive_distributed_key(msg, receiver, b"group key").unwrap();
+                assert_eq!(key, group.group_key);
+            }
+        }
+        let ct = group.encrypt_message(b"hello two hundred", b"aad").unwrap();
+        assert_eq!(
+            group.decrypt_message(&ct, b"aad").unwrap(),
+            b"hello two hundred"
+        );
+        let elapsed = started.elapsed();
+        eprintln!("200-member group: batched key distribution to 200 members took {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "200-member group distribution took {elapsed:?}, over the 30s budget"
+        );
+    }
+
+    #[test]
+    fn member_cap_validation() {
+        assert!(validate_member_count(0).is_ok());
+        assert!(validate_member_count(PRACTICAL_MEMBER_CAP).is_ok());
+        let err = validate_member_count(PRACTICAL_MEMBER_CAP + 1).unwrap_err();
+        assert!(err.to_string().contains("200 members"));
+    }
+
+    #[test]
+    fn member_list_paging() {
+        let members = member_names(120);
+        assert_eq!(member_page_count(120, MEMBER_PAGE_SIZE), 3);
+        assert_eq!(member_page_count(0, MEMBER_PAGE_SIZE), 0);
+        assert_eq!(member_page_count(120, 0), 0);
+        let first = member_page(&members, 0, MEMBER_PAGE_SIZE);
+        assert_eq!(first.len(), 50);
+        assert_eq!(first[0], "member-00");
+        let last = member_page(&members, 2, MEMBER_PAGE_SIZE);
+        assert_eq!(last.len(), 20);
+        assert_eq!(last[19], "member-119");
+        assert_eq!(member_page(&members, 3, MEMBER_PAGE_SIZE).len(), 0);
+        assert_eq!(member_page(&members, 0, 0).len(), 0);
+        assert_eq!(
+            page_of_member(&members, "member-00", MEMBER_PAGE_SIZE),
+            Some(0)
+        );
+        assert_eq!(
+            page_of_member(&members, "member-49", MEMBER_PAGE_SIZE),
+            Some(0)
+        );
+        assert_eq!(
+            page_of_member(&members, "member-50", MEMBER_PAGE_SIZE),
+            Some(1)
+        );
+        assert_eq!(
+            page_of_member(&members, "member-119", MEMBER_PAGE_SIZE),
+            Some(2)
+        );
+        assert_eq!(page_of_member(&members, "nobody", MEMBER_PAGE_SIZE), None);
+        assert_eq!(page_of_member(&members, "member-00", 0), None);
     }
 }

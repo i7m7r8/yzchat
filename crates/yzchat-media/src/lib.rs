@@ -48,9 +48,13 @@ pub mod android_vp8;
 pub mod audio;
 pub mod call;
 pub mod capture;
+pub mod gifs;
 pub mod pipeline;
+pub mod stickers;
 pub mod video;
+pub mod video_note;
 pub mod video_send;
+pub mod voice_note;
 #[cfg(not(target_os = "android"))]
 pub mod vp8;
 pub mod webrtc;
@@ -81,13 +85,33 @@ pub use capture::{
 };
 #[cfg(not(target_os = "android"))]
 pub use capture::{NokhwaCamera, XcapScreen};
+pub use gifs::{
+    bouncing_dot_gif, bundled_gifs, encode_gif89a, gif_dimensions, search_gifs, GifAnimation,
+    GifCollection, GifEntry, GifFrame, SavedGif, GIF_KIND, SAVED_GIFS_FILE,
+};
 pub use pipeline::{MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory};
+pub use stickers::{
+    bundled_pack, bundled_pack_manifest, install_pack, install_pack_json, parse_pack_manifest,
+    StickerEntry, StickerPackManifest, StickerPackStore, StickerSend, BUNDLED_PACK_ID,
+    BUNDLED_PACK_NAME, BUNDLED_STICKERS, STICKER_KIND,
+};
 pub use video::{
-    yuv420_to_rgba, TestPatternSource, VideoConfig, VideoFrame, VideoQuality, YuvPlane,
+    i420_to_rgba_frame, yuv420_to_rgba, TestPatternSource, VideoConfig, VideoFrame, VideoQuality,
+    YuvPlane,
+};
+pub use video_note::{
+    square_crop, VideoNote, VideoNoteFrame, VideoNotePlayer, VideoNotePlayerState,
+    VideoNoteRecorder, VIDEO_NOTE_BITRATE_BPS, VIDEO_NOTE_FPS, VIDEO_NOTE_KIND, VIDEO_NOTE_MAGIC,
+    VIDEO_NOTE_MAX_FRAMES, VIDEO_NOTE_MAX_SECONDS, VIDEO_NOTE_MIME, VIDEO_NOTE_SIZE,
 };
 pub use video_send::{
     active_video_source, platform_video_caps, resolve_video_tier, tier_for_quality,
     video_config_for_tier, ResolvedTier, VideoCaps, VideoContent, VideoTier,
+};
+pub use voice_note::{
+    open_voice_speaker, waveform_peaks, VoiceNote, VoiceNotePlayer, VoiceNoteRecorder,
+    MAX_VOICE_NOTE_FRAMES, MAX_VOICE_NOTE_SECONDS, VOICE_FRAME_MILLIS, VOICE_NOTE_KIND,
+    VOICE_NOTE_MAGIC, VOICE_NOTE_MIME, WAVEFORM_BUCKETS_PER_SECOND, WAVEFORM_BUCKET_SAMPLES,
 };
 #[cfg(not(target_os = "android"))]
 pub use vp8::{

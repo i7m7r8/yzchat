@@ -37,11 +37,17 @@ use yzchat_crypto::{
     HybridKemKeypair, HybridKemPublicKey, HybridSigningKeypair, HybridVerifyingKey, Identity,
 };
 use yzchat_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
-use yzchat_store::records::{ConversationRecord, MessageRecord, ReactionRecord};
+use yzchat_store::records::{ConversationRecord, MessageRecord, PollRecord, ReactionRecord};
 use yzchat_store::Store;
 
-use crate::envelope::{Envelope, ReactionFrame};
+use crate::delete::DeleteOutcome;
+use crate::edit::EditOutcome;
+use crate::envelope::{
+    CustomFrame, DeleteFrame, EditFrame, Envelope, PinStateFrame, PollCloseFrame, PollCreateFrame,
+    PollVoteFrame, ReactionFrame,
+};
 use crate::group::GroupSession;
+use crate::polls::PollOutcome;
 use crate::queue::OfflineQueue;
 use crate::types::{
     Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt, TypingIndicator,
@@ -171,13 +177,27 @@ pub struct MessagingSession {
 
 /// What one incoming P2P frame carried, after decryption:
 /// a message (persisted), a typing indicator, or neither
-/// (a receipt or reaction, applied to the store on receipt).
+/// (a receipt, reaction, edit, delete, pin-state or custom
+/// frame, applied to the store on receipt).
 #[derive(Clone, Debug, Default)]
 pub struct HandledFrame {
     /// The message the frame carried, if any.
     pub message: Option<Message>,
     /// The typing indicator the frame carried, if any.
     pub typing: Option<TypingIndicator>,
+    /// The edit outcome, if the frame carried an edit.
+    pub edit: Option<EditOutcome>,
+    /// The poll outcome, if the frame carried a poll create,
+    /// vote or close.
+    pub poll: Option<PollOutcome>,
+    /// The delete outcome, if the frame carried a delete.
+    pub delete: Option<DeleteOutcome>,
+    /// The pin state, if the frame carried a pin-state broadcast.
+    pub pin_state: Option<PinStateFrame>,
+    /// The custom frame, if the frame carried one. The session
+    /// never interprets it: the receiving feature dispatches on
+    /// `custom.kind` (see `envelope::CustomFrame`).
+    pub custom: Option<CustomFrame>,
 }
 
 impl HandledFrame {
@@ -186,6 +206,11 @@ impl HandledFrame {
         Self {
             message: Some(message),
             typing: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll: None,
         }
     }
 
@@ -194,6 +219,76 @@ impl HandledFrame {
         Self {
             message: None,
             typing: Some(typing),
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll: None,
+        }
+    }
+
+    /// A frame that carried a message edit.
+    fn with_edit(edit: EditOutcome) -> Self {
+        Self {
+            message: None,
+            typing: None,
+            edit: Some(edit),
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll: None,
+        }
+    }
+
+    /// A frame that carried a message delete-for-everyone.
+    fn with_delete(delete: DeleteOutcome) -> Self {
+        Self {
+            message: None,
+            typing: None,
+            edit: None,
+            delete: Some(delete),
+            pin_state: None,
+            custom: None,
+            poll: None,
+        }
+    }
+
+    /// A frame that carried a poll create, vote or close.
+    fn with_poll(poll: PollOutcome) -> Self {
+        Self {
+            message: None,
+            typing: None,
+            edit: None,
+            delete: None,
+            poll: Some(poll),
+            pin_state: None,
+            custom: None,
+        }
+    }
+
+    /// A frame that carried a pin-state broadcast.
+    fn with_pin_state(pin_state: PinStateFrame) -> Self {
+        Self {
+            message: None,
+            typing: None,
+            edit: None,
+            delete: None,
+            pin_state: Some(pin_state),
+            custom: None,
+            poll: None,
+        }
+    }
+
+    /// A frame that carried a generic typed frame.
+    fn with_custom(custom: CustomFrame) -> Self {
+        Self {
+            message: None,
+            typing: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: Some(custom),
+            poll: None,
         }
     }
 }
@@ -545,6 +640,11 @@ impl MessagingSession {
             last_message_millis: 0,
             unread_count: 0,
             muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
         })?;
         Ok(conversation)
     }
@@ -577,6 +677,11 @@ impl MessagingSession {
             last_message_millis: 0,
             unread_count: 0,
             muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
         })?;
         self.groups
             .lock()
@@ -795,14 +900,33 @@ impl MessagingSession {
         &self,
         conversation_id: Uuid,
         text: &str,
+        session_key: &[u8; 32],
+    ) -> Result<Vec<u8>> {
+        self.send_text_with_expiry(conversation_id, text, session_key, None)
+    }
+
+    /// Like [`Self::send_text`], but the message carries
+    /// `expires_at_millis` (disappearing messages): the stored
+    /// record and the wire copy agree on the expiry, because it
+    /// is assigned before either is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn send_text_with_expiry(
+        &self,
+        conversation_id: Uuid,
+        text: &str,
         _session_key: &[u8; 32],
+        expires_at_millis: Option<u64>,
     ) -> Result<Vec<u8>> {
         let peer_id = self.remote_peer_of(conversation_id)?;
-        let message = Message::text(
+        let mut message = Message::text(
             conversation_id,
             self.local_peer_id.clone(),
             text.to_string(),
         );
+        message.expires_at_millis = expires_at_millis;
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         self.persist_message(&message, DeliveryStatus::Queued)?;
@@ -827,12 +951,32 @@ impl MessagingSession {
         conversation_id: Uuid,
         text: &str,
     ) -> Result<()> {
+        self.send_via_node_with_expiry(node, addr, conversation_id, text, None)
+            .await
+    }
+
+    /// Like [`Self::send_via_node`], but the message carries
+    /// `expires_at_millis` (disappearing messages).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_via_node_with_expiry(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        text: &str,
+        expires_at_millis: Option<u64>,
+    ) -> Result<()> {
         let peer_id = addr.id.to_string();
-        let message = Message::text(
+        let mut message = Message::text(
             conversation_id,
             self.local_peer_id.clone(),
             text.to_string(),
         );
+        message.expires_at_millis = expires_at_millis;
         let envelope = Envelope::for_message(self.local_peer_id.clone(), message.clone());
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         self.persist_message(&message, DeliveryStatus::Queued)?;
@@ -994,6 +1138,40 @@ impl MessagingSession {
             )?;
             return Ok(HandledFrame::default());
         }
+        if let Some(edit) = envelope.edit {
+            let outcome = crate::edit::apply_remote_edit(&self.store, &peer_id, &edit)?;
+            return Ok(HandledFrame::with_edit(outcome));
+        }
+        if let Some(delete) = envelope.delete {
+            let outcome = crate::delete::apply_remote_delete(&self.store, &peer_id, &delete)?;
+            if matches!(outcome, DeleteOutcome::Applied { .. }) {
+                // The message was tombstoned: drop it from the
+                // offline queue too, so a message deleted before
+                // it was ever sent never goes out afterwards.
+                self.drop_queued(delete.message_id);
+            }
+            return Ok(HandledFrame::with_delete(outcome));
+        }
+        if let Some(poll_create) = envelope.poll_create {
+            let outcome =
+                crate::polls::apply_remote_poll_create(&self.store, &peer_id, &poll_create)?;
+            return Ok(HandledFrame::with_poll(outcome));
+        }
+        if let Some(poll_vote) = envelope.poll_vote {
+            let outcome = crate::polls::apply_remote_vote(&self.store, &peer_id, &poll_vote)?;
+            return Ok(HandledFrame::with_poll(outcome));
+        }
+        if let Some(poll_close) = envelope.poll_close {
+            let outcome = crate::polls::apply_remote_close(&self.store, &peer_id, &poll_close)?;
+            return Ok(HandledFrame::with_poll(outcome));
+        }
+        if let Some(pin_state) = envelope.pin_state {
+            crate::pins::apply_remote_pin_state(&self.store, &pin_state)?;
+            return Ok(HandledFrame::with_pin_state(pin_state));
+        }
+        if let Some(custom) = envelope.custom {
+            return Ok(HandledFrame::with_custom(custom));
+        }
         if let Some(typing) = envelope.typing {
             return Ok(HandledFrame::with_typing(typing));
         }
@@ -1016,6 +1194,7 @@ impl MessagingSession {
             MessageKind::Image { .. } => "image",
             MessageKind::Video { .. } => "video",
             MessageKind::Voice { .. } => "voice",
+            MessageKind::VideoNote { .. } => "video_note",
             MessageKind::File { .. } => "file",
             MessageKind::Gif { .. } => "gif",
             MessageKind::Sticker { .. } => "sticker",
@@ -1031,6 +1210,12 @@ impl MessagingSession {
             media_id: None,
             sent_millis: message.sent_millis,
             status: status_str(status).to_string(),
+            edited_millis: message.edited_millis,
+            forwarded_from: message
+                .forwarded_from
+                .as_ref()
+                .and_then(|info| serde_json::to_string(info).ok()),
+            expires_at_millis: message.expires_at_millis,
         })?;
         Ok(())
     }
@@ -1051,9 +1236,14 @@ impl MessagingSession {
     ///
     /// Returns an error if the operation fails.
     pub fn add_reaction(&self, message_id: Uuid, emoji: &str) -> Result<()> {
-        if self.store.get_message(&message_id.to_string())?.is_none() {
+        let Some(record) = self.store.get_message(&message_id.to_string())? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "unknown message {message_id}"
+            )));
+        };
+        if crate::delete::is_deleted(&record) {
+            return Err(crate::MessagingError::Invalid(format!(
+                "message {message_id} was deleted"
             )));
         }
         self.store.put_reaction(&ReactionRecord {
@@ -1094,10 +1284,16 @@ impl MessagingSession {
         emoji: &str,
         added: bool,
     ) -> Result<()> {
-        if self.store.get_message(&message_id.to_string())?.is_none() {
+        let Some(record) = self.store.get_message(&message_id.to_string())? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "unknown message {message_id}"
             )));
+        };
+        if crate::delete::is_deleted(&record) {
+            // A deleted message keeps no reactions: a late
+            // reaction frame for it is dropped quietly, never an
+            // error, so it cannot break the receive loop.
+            return Ok(());
         }
         if added {
             self.store.put_reaction(&ReactionRecord {
@@ -1162,6 +1358,353 @@ impl MessagingSession {
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
         node.send_to(addr, &bytes).await?;
         Ok(())
+    }
+
+    /// Edit one of our own messages locally and return the
+    /// updated record plus the [`EditFrame`] to send. The frame is
+    /// not sent here: send it with
+    /// [`MessagingSession::send_edit_frame_via_node`], or use the
+    /// one-call [`MessagingSession::send_edit_via_node`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message is unknown, is not ours,
+    /// has no editable text, or the new body is blank.
+    pub fn prepare_edit(
+        &self,
+        message_id: Uuid,
+        new_body: &str,
+    ) -> Result<(MessageRecord, EditFrame)> {
+        crate::edit::edit_message(&self.store, &self.local_peer_id, message_id, new_body)
+    }
+
+    /// Send an already-prepared edit frame to a peer over a live
+    /// node, encrypted under the peer's ratchet. The peer applies
+    /// it on receipt (see `handle_frame`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_edit_frame_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: &EditFrame,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope =
+            Envelope::for_edit(self.local_peer_id.clone(), conversation_id, frame.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Edit one of our own messages and send the edit frame to a
+    /// peer over a live node, encrypted under the peer's ratchet.
+    /// Returns the updated record and the sent frame. The local
+    /// edit is applied before the send, so if the transport fails
+    /// this returns an error but the local message stays edited;
+    /// re-send the same frame with
+    /// [`MessagingSession::send_edit_frame_via_node`] (or edit
+    /// again, which produces a fresh `edited_millis`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message cannot be edited, there
+    /// is no ratchet session for the peer, or the transport fails.
+    pub async fn send_edit_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        message_id: Uuid,
+        new_body: &str,
+    ) -> Result<(MessageRecord, EditFrame)> {
+        let (record, frame) = self.prepare_edit(message_id, new_body)?;
+        self.send_edit_frame_via_node(node, addr, conversation_id, &frame)
+            .await?;
+        Ok((record, frame))
+    }
+
+    /// Delete one of our own messages for everyone locally and
+    /// return the tombstoned record plus the [`DeleteFrame`] to
+    /// send. The frame is not sent here: send it with
+    /// [`MessagingSession::send_delete_frame_via_node`], or use
+    /// the one-call [`MessagingSession::send_delete_via_node`].
+    /// A message deleted before it was ever sent is also dropped
+    /// from the in-memory offline queue, so it never goes out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message is unknown, is not ours,
+    /// or was already deleted for everyone.
+    pub fn prepare_delete(&self, message_id: Uuid) -> Result<(MessageRecord, DeleteFrame)> {
+        let (record, frame) =
+            crate::delete::delete_message(&self.store, &self.local_peer_id, message_id)?;
+        self.drop_queued(message_id);
+        Ok((record, frame))
+    }
+
+    /// Send an already-prepared delete frame to a peer over a live
+    /// node, encrypted under the peer's ratchet. The peer
+    /// tombstones the message on receipt (see `handle_frame`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_delete_frame_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: &DeleteFrame,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope =
+            Envelope::for_delete(self.local_peer_id.clone(), conversation_id, frame.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Delete one of our own messages for everyone and send the
+    /// delete frame to a peer over a live node, encrypted under
+    /// the peer's ratchet. Returns the tombstoned record and the
+    /// sent frame. The local delete is applied before the send, so
+    /// if the transport fails this returns an error but the local
+    /// message stays deleted; re-send the same frame with
+    /// [`MessagingSession::send_delete_frame_via_node`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message cannot be deleted, there
+    /// is no ratchet session for the peer, or the transport fails.
+    pub async fn send_delete_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<(MessageRecord, DeleteFrame)> {
+        let (record, frame) = self.prepare_delete(message_id)?;
+        self.send_delete_frame_via_node(node, addr, conversation_id, &frame)
+            .await?;
+        Ok((record, frame))
+    }
+
+    /// Create a poll locally and return the poll message record,
+    /// the poll record and the [`PollCreateFrame`] to send. The
+    /// frame is not sent here: send it with
+    /// [`MessagingSession::send_poll_create_frame_via_node`]. For
+    /// a group, send the frame once per member over their 1:1
+    /// ratchet (see `fan_out_envelope` in the app).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the question or options are invalid.
+    pub fn prepare_poll(
+        &self,
+        conversation_id: Uuid,
+        question: &str,
+        options: &[String],
+        multiple_choice: bool,
+    ) -> Result<(MessageRecord, PollRecord, PollCreateFrame)> {
+        crate::polls::create_poll(
+            &self.store,
+            &self.local_peer_id,
+            conversation_id,
+            question,
+            options,
+            multiple_choice,
+        )
+    }
+
+    /// Cast (or change) our vote in a poll locally and return
+    /// the updated poll record and the [`PollVoteFrame`] to send.
+    /// The frame is not sent here: send it with
+    /// [`MessagingSession::send_poll_vote_frame_via_node`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the poll is unknown or closed, or
+    /// the ballot is invalid.
+    pub fn prepare_poll_vote(
+        &self,
+        poll_id: Uuid,
+        option_indexes: &[usize],
+    ) -> Result<(PollRecord, PollVoteFrame)> {
+        crate::polls::cast_vote(&self.store, &self.local_peer_id, poll_id, option_indexes)
+    }
+
+    /// Close one of our own polls locally and return the updated
+    /// poll record and the [`PollCloseFrame`] to send. The frame
+    /// is not sent here: send it with
+    /// [`MessagingSession::send_poll_close_frame_via_node`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the poll is unknown, is not ours,
+    /// or is already closed.
+    pub fn prepare_poll_close(&self, poll_id: Uuid) -> Result<(PollRecord, PollCloseFrame)> {
+        crate::polls::close_poll(&self.store, &self.local_peer_id, poll_id)
+    }
+
+    /// Send an already-prepared poll-create frame to a peer over
+    /// a live node, encrypted under the peer's ratchet. The peer
+    /// stores the poll on receipt (see `handle_frame`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_poll_create_frame_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: &PollCreateFrame,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope =
+            Envelope::for_poll_create(self.local_peer_id.clone(), conversation_id, frame.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Send an already-prepared poll-vote frame to a peer over a
+    /// live node, encrypted under the peer's ratchet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_poll_vote_frame_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: &PollVoteFrame,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope =
+            Envelope::for_poll_vote(self.local_peer_id.clone(), conversation_id, frame.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Send an already-prepared poll-close frame to a peer over a
+    /// live node, encrypted under the peer's ratchet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no ratchet session for the
+    /// peer, or if the transport fails.
+    pub async fn send_poll_close_frame_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: &PollCloseFrame,
+    ) -> Result<()> {
+        let peer_id = addr.id.to_string();
+        let envelope =
+            Envelope::for_poll_close(self.local_peer_id.clone(), conversation_id, frame.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Broadcast the conversation's current pin list to a peer
+    /// over a live node, encrypted under the peer's ratchet.
+    /// Returns the sent [`PinStateFrame`]. For a group or
+    /// channel, call once per member (each member's 1:1 ratchet);
+    /// the receiver replaces its pin list with the frame's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the conversation is unknown, there
+    /// is no ratchet session for the peer, or the transport fails.
+    pub async fn send_pin_state_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+    ) -> Result<PinStateFrame> {
+        let frame = crate::pins::current_pin_state(&self.store, conversation_id)?;
+        let peer_id = addr.id.to_string();
+        let envelope = Envelope::for_pin_state(self.local_peer_id.clone(), frame.clone());
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(frame)
+    }
+
+    /// Send a generic typed frame to a peer over a live node,
+    /// encrypted under the peer's ratchet. The session never
+    /// interprets the payload: the receiver dispatches on
+    /// `frame.kind` (see `envelope::CustomFrame`). Unknown kinds
+    /// are ignored on receipt, never an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `frame.kind` is blank, there is no
+    /// ratchet session for the peer, or the transport fails.
+    pub async fn send_custom_frame_via_node(
+        &self,
+        node: &Node,
+        addr: EndpointAddr,
+        conversation_id: Uuid,
+        frame: CustomFrame,
+    ) -> Result<()> {
+        if frame.kind.trim().is_empty() {
+            return Err(crate::MessagingError::Invalid(
+                "custom frame kind must not be empty".to_string(),
+            ));
+        }
+        let peer_id = addr.id.to_string();
+        let envelope = Envelope::for_custom(self.local_peer_id.clone(), conversation_id, frame);
+        let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
+        node.send_to(addr, &bytes).await?;
+        Ok(())
+    }
+
+    /// Forward a message into another conversation (see
+    /// `forward::forward_message`): a new message with the same
+    /// kind, `forwarded_from` set, and the local peer as sender,
+    /// persisted and ready to send. Media is not re-uploaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the message or the target
+    /// conversation is unknown, or the stored message is corrupt
+    /// for forwarding.
+    pub fn forward_message(
+        &self,
+        message_id: Uuid,
+        target_conversation_id: Uuid,
+    ) -> Result<Message> {
+        crate::forward::forward_message(
+            &self.store,
+            &self.local_peer_id,
+            message_id,
+            target_conversation_id,
+        )
+    }
+
+    /// Enqueue an already-persisted message for delivery when the
+    /// peer is reachable (the offline path for forwarded messages,
+    /// which are persisted by `forward_message` instead of by
+    /// `send_text`). The app's flush sends it with
+    /// [`MessagingSession::send_existing_via_node`] and drops it
+    /// with [`MessagingSession::drop_queued`] on success.
+    pub fn queue_message(&self, message: Message) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.enqueue(message);
+        }
     }
 
     /// All reactions on a message, oldest first.
@@ -1726,6 +2269,9 @@ mod tests {
                 media_id: None,
                 sent_millis: 1,
                 status: "sent".into(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             })
             .unwrap();
         session.add_reaction(message_id, "👍").unwrap();
@@ -1765,6 +2311,9 @@ mod tests {
                 media_id: None,
                 sent_millis: 1,
                 status: "sent".into(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
             })
             .unwrap();
         // A reaction from a peer lands under the peer's id.
@@ -2119,5 +2668,630 @@ mod tests {
         drop(store_b);
         cleanup(&path_a);
         cleanup(&path_b);
+    }
+
+    /// Two sessions whose peer ids are real `EndpointId` strings,
+    /// so frames can be delivered to `handle_frame` directly
+    /// (it keys the ratchet by `frame.peer.to_string()`).
+    fn endpoint_sessions(
+        store_a: &Arc<Store>,
+        store_b: &Arc<Store>,
+    ) -> (
+        MessagingSession,
+        Identity,
+        MessagingSession,
+        Identity,
+        EndpointId,
+        EndpointId,
+    ) {
+        let alice_endpoint: EndpointId = "11".repeat(32).parse().unwrap();
+        let bob_endpoint: EndpointId = "22".repeat(32).parse().unwrap();
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let identity_a = Identity::generate();
+        let identity_b = Identity::generate();
+        let session_a = MessagingSession::new(alice_id.clone(), Arc::clone(store_a));
+        let session_b = MessagingSession::new(bob_id.clone(), Arc::clone(store_b));
+        session_a.set_local_identity(&identity_a).unwrap();
+        session_b.set_local_identity(&identity_b).unwrap();
+        let frame1 = session_a
+            .establish_session(
+                &bob_id,
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let frame2 = session_b
+            .accept_session(
+                &alice_id,
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        session_a
+            .complete_session(&bob_id, &identity_b.signing_public(), &frame2)
+            .unwrap();
+        (
+            session_a,
+            identity_a,
+            session_b,
+            identity_b,
+            alice_endpoint,
+            bob_endpoint,
+        )
+    }
+
+    fn put_shared_conversation(store: &Store, id: Uuid, alice_id: &str, bob_id: &str) {
+        store
+            .put_conversation(&ConversationRecord {
+                id: id.to_string(),
+                kind: "direct".to_string(),
+                title: "chat".to_string(),
+                members: vec![alice_id.to_string(), bob_id.to_string()],
+                last_message_millis: 0,
+                unread_count: 0,
+                muted: false,
+                folder: None,
+                archived: false,
+                disappearing_timer_secs: None,
+                is_saved_messages: false,
+                pinned_message_ids: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn edit_frame_flows_over_handle_frame_and_forgery_is_rejected() {
+        let (store_a, path_a) = temp_store("edit-flow-a");
+        let (store_b, path_b) = temp_store("edit-flow-b");
+        let (session_a, _id_a, session_b, _id_b, alice_endpoint, bob_endpoint) =
+            endpoint_sessions(&store_a, &store_b);
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let conv = session_a
+            .create_direct_conversation(&bob_id, "chat")
+            .unwrap()
+            .id;
+        let bytes = session_a.send_text(conv, "hello", &[0u8; 32]).unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        let message = handled.message.expect("message");
+        assert_eq!(message.text_body(), Some("hello"));
+        let sent_millis = message.sent_millis;
+        // Alice edits; Bob applies the frame on receipt.
+        let (_record, frame) = session_a.prepare_edit(message.id, "hello, edited").unwrap();
+        let envelope = Envelope::for_edit(alice_id.clone(), conv, frame.clone());
+        let bytes = session_a
+            .encrypt_envelope_for_peer(&bob_id, &envelope)
+            .unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.edit,
+            Some(EditOutcome::Applied {
+                message_id: message.id,
+                edited_millis: frame.edited_millis,
+            })
+        );
+        assert!(handled.message.is_none());
+        let stored = store_b
+            .get_message(&message.id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body, "hello, edited");
+        assert_eq!(stored.sent_millis, sent_millis);
+        assert_eq!(stored.edited_millis, Some(frame.edited_millis));
+        // Bob forges an edit of Alice's message back to Alice:
+        // the frame decrypts (it is Bob's ratchet), but the edit
+        // is rejected because Bob is not the sender.
+        let forged = EditFrame {
+            message_id: message.id,
+            new_body: "hijacked".to_string(),
+            edited_millis: 1,
+        };
+        let envelope = Envelope::for_edit(bob_id.clone(), conv, forged);
+        let bytes = session_b
+            .encrypt_envelope_for_peer(&alice_id, &envelope)
+            .unwrap();
+        let handled = session_a
+            .handle_frame(IncomingFrame {
+                peer: bob_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.edit,
+            Some(EditOutcome::NotSender {
+                message_id: message.id
+            })
+        );
+        assert_eq!(
+            store_a
+                .get_message(&message.id.to_string())
+                .unwrap()
+                .unwrap()
+                .body,
+            "hello, edited"
+        );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn delete_frame_flows_over_handle_frame() {
+        use crate::delete::{DeleteOutcome, DELETED_KIND};
+        let (store_a, path_a) = temp_store("delete-flow-a");
+        let (store_b, path_b) = temp_store("delete-flow-b");
+        let (session_a, _id_a, session_b, _id_b, alice_endpoint, bob_endpoint) =
+            endpoint_sessions(&store_a, &store_b);
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let conv = session_a
+            .create_direct_conversation(&bob_id, "chat")
+            .unwrap()
+            .id;
+        let bytes = session_a.send_text(conv, "hello", &[0u8; 32]).unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        let message = handled.message.expect("message");
+        assert_eq!(message.text_body(), Some("hello"));
+        let sent_millis = message.sent_millis;
+        // Alice deletes; Bob tombstones the message on receipt:
+        // id, sender and sent time survive, the body is wiped.
+        let (_record, frame) = session_a.prepare_delete(message.id).unwrap();
+        let envelope = Envelope::for_delete(alice_id.clone(), conv, frame.clone());
+        let bytes = session_a
+            .encrypt_envelope_for_peer(&bob_id, &envelope)
+            .unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.delete,
+            Some(DeleteOutcome::Applied {
+                message_id: message.id,
+                deleted_millis: frame.deleted_millis,
+            })
+        );
+        assert!(handled.message.is_none());
+        let stored = store_b
+            .get_message(&message.id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.kind, DELETED_KIND);
+        assert_eq!(stored.body, "");
+        assert_eq!(stored.sender_id, alice_id);
+        assert_eq!(stored.sent_millis, sent_millis);
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn delete_frame_forgery_and_unknown_are_rejected() {
+        use crate::delete::DeleteOutcome;
+        let (store_a, path_a) = temp_store("delete-forgery-a");
+        let (store_b, path_b) = temp_store("delete-forgery-b");
+        let (session_a, _id_a, session_b, _id_b, alice_endpoint, bob_endpoint) =
+            endpoint_sessions(&store_a, &store_b);
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let conv = session_a
+            .create_direct_conversation(&bob_id, "chat")
+            .unwrap()
+            .id;
+        let bytes = session_a.send_text(conv, "hello", &[0u8; 32]).unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        let message = handled.message.expect("message");
+        // Bob forges a delete of Alice's message back to Alice:
+        // the frame decrypts (it is Bob's ratchet), but the
+        // delete is rejected because Bob is not the sender.
+        let forged = DeleteFrame {
+            message_id: message.id,
+            deleted_millis: 1,
+        };
+        let envelope = Envelope::for_delete(bob_id.clone(), conv, forged);
+        let bytes = session_b
+            .encrypt_envelope_for_peer(&alice_id, &envelope)
+            .unwrap();
+        let handled = session_a
+            .handle_frame(IncomingFrame {
+                peer: bob_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.delete,
+            Some(DeleteOutcome::NotSender {
+                message_id: message.id
+            })
+        );
+        let stored = store_a
+            .get_message(&message.id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.kind, "text");
+        assert_eq!(stored.body, "hello");
+        // A delete of an unknown message is ignored quietly.
+        let ghost = DeleteFrame {
+            message_id: Uuid::now_v7(),
+            deleted_millis: 1,
+        };
+        let envelope = Envelope::for_delete(alice_id.clone(), conv, ghost);
+        let bytes = session_a
+            .encrypt_envelope_for_peer(&bob_id, &envelope)
+            .unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert!(matches!(
+            handled.delete,
+            Some(DeleteOutcome::UnknownMessage { .. })
+        ));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    /// A connected Alice/Bob pair with one poll created by
+    /// Alice and stored by Bob. Each test gets its own temp
+    /// stores, keyed by `name`, so tests can run in parallel.
+    struct PollPair {
+        store_a: Arc<Store>,
+        path_a: PathBuf,
+        store_b: Arc<Store>,
+        path_b: PathBuf,
+        session_a: MessagingSession,
+        session_b: MessagingSession,
+        alice_endpoint: EndpointId,
+        bob_endpoint: EndpointId,
+        alice_id: String,
+        bob_id: String,
+        conv: Uuid,
+        poll_id: Uuid,
+    }
+
+    fn poll_pair(name: &str) -> PollPair {
+        use crate::polls::PollOutcome;
+        let (store_a, path_a) = temp_store(&format!("poll-{name}-a"));
+        let (store_b, path_b) = temp_store(&format!("poll-{name}-b"));
+        let (session_a, _id_a, session_b, _id_b, alice_endpoint, bob_endpoint) =
+            endpoint_sessions(&store_a, &store_b);
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let conv = session_a
+            .create_direct_conversation(&bob_id, "chat")
+            .unwrap()
+            .id;
+        // Alice creates a poll; Bob stores it on receipt.
+        let (_message, _poll, frame) = session_a
+            .prepare_poll(
+                conv,
+                "Lunch?",
+                &["Pizza".to_string(), "Sushi".to_string()],
+                false,
+            )
+            .unwrap();
+        let poll_id = frame.poll_id;
+        let envelope = Envelope::for_poll_create(alice_id.clone(), conv, frame.clone());
+        let bytes = session_a
+            .encrypt_envelope_for_peer(&bob_id, &envelope)
+            .unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.poll,
+            Some(PollOutcome::Created {
+                poll_id,
+                conversation_id: conv
+            })
+        );
+        assert!(handled.message.is_none());
+        PollPair {
+            store_a,
+            path_a,
+            store_b,
+            path_b,
+            session_a,
+            session_b,
+            alice_endpoint,
+            bob_endpoint,
+            alice_id,
+            bob_id,
+            conv,
+            poll_id,
+        }
+    }
+
+    #[test]
+    fn poll_create_and_vote_flow_over_handle_frame() {
+        use crate::polls::PollOutcome;
+        let pair = poll_pair("create-vote");
+        let stored = pair
+            .store_b
+            .get_poll(&pair.poll_id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.question, "Lunch?");
+        assert_eq!(stored.creator_id, pair.alice_id);
+        assert_eq!(
+            pair.store_b
+                .get_message(&pair.poll_id.to_string())
+                .unwrap()
+                .unwrap()
+                .kind,
+            "poll"
+        );
+        // Bob votes; Alice records the ballot on receipt.
+        let (_poll, vote_frame) = pair
+            .session_b
+            .prepare_poll_vote(pair.poll_id, &[1])
+            .unwrap();
+        let envelope = Envelope::for_poll_vote(pair.bob_id.clone(), pair.conv, vote_frame);
+        let bytes = pair
+            .session_b
+            .encrypt_envelope_for_peer(&pair.alice_id, &envelope)
+            .unwrap();
+        let handled = pair
+            .session_a
+            .handle_frame(IncomingFrame {
+                peer: pair.bob_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.poll,
+            Some(PollOutcome::VoteApplied {
+                poll_id: pair.poll_id,
+                voter_id: pair.bob_id.clone(),
+                changed: false,
+            })
+        );
+        assert_eq!(
+            crate::polls::tally(
+                &pair
+                    .store_a
+                    .get_poll(&pair.poll_id.to_string())
+                    .unwrap()
+                    .unwrap()
+            ),
+            vec![0, 1]
+        );
+        // Bob forges a close of Alice's poll back to Alice: the
+        // frame decrypts (it is Bob's ratchet), but the close is
+        // rejected because Bob is not the creator.
+        let forged = PollCloseFrame {
+            poll_id: pair.poll_id,
+            conversation_id: pair.conv,
+            closed_millis: 1,
+        };
+        let envelope = Envelope::for_poll_close(pair.bob_id.clone(), pair.conv, forged);
+        let bytes = pair
+            .session_b
+            .encrypt_envelope_for_peer(&pair.alice_id, &envelope)
+            .unwrap();
+        let handled = pair
+            .session_a
+            .handle_frame(IncomingFrame {
+                peer: pair.bob_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.poll,
+            Some(PollOutcome::NotCreator {
+                poll_id: pair.poll_id
+            })
+        );
+        assert!(
+            !pair
+                .store_a
+                .get_poll(&pair.poll_id.to_string())
+                .unwrap()
+                .unwrap()
+                .closed
+        );
+        cleanup(&pair.path_a);
+        cleanup(&pair.path_b);
+    }
+
+    #[test]
+    fn poll_close_flow_over_handle_frame_and_closed_votes_ignored() {
+        use crate::polls::PollOutcome;
+        let pair = poll_pair("close");
+        // Alice closes; Bob applies it on receipt.
+        let (_poll, close_frame) = pair.session_a.prepare_poll_close(pair.poll_id).unwrap();
+        let envelope = Envelope::for_poll_close(pair.alice_id.clone(), pair.conv, close_frame);
+        let bytes = pair
+            .session_a
+            .encrypt_envelope_for_peer(&pair.bob_id, &envelope)
+            .unwrap();
+        let handled = pair
+            .session_b
+            .handle_frame(IncomingFrame {
+                peer: pair.alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.poll,
+            Some(PollOutcome::Closed {
+                poll_id: pair.poll_id
+            })
+        );
+        assert!(
+            pair.store_b
+                .get_poll(&pair.poll_id.to_string())
+                .unwrap()
+                .unwrap()
+                .closed
+        );
+        // A vote for the now-closed poll is ignored on receipt
+        // (Bob's local vote is refused too, so the frame is
+        // built by hand here).
+        let vote_frame = PollVoteFrame {
+            poll_id: pair.poll_id,
+            conversation_id: pair.conv,
+            option_indexes: vec![0],
+            voted_millis: 2,
+        };
+        assert!(pair
+            .session_b
+            .prepare_poll_vote(pair.poll_id, &[0])
+            .is_err());
+        let envelope = Envelope::for_poll_vote(pair.bob_id.clone(), pair.conv, vote_frame);
+        let bytes = pair
+            .session_b
+            .encrypt_envelope_for_peer(&pair.alice_id, &envelope)
+            .unwrap();
+        let handled = pair
+            .session_a
+            .handle_frame(IncomingFrame {
+                peer: pair.bob_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(
+            handled.poll,
+            Some(PollOutcome::ClosedPoll {
+                poll_id: pair.poll_id
+            })
+        );
+        assert_eq!(
+            crate::polls::tally(
+                &pair
+                    .store_a
+                    .get_poll(&pair.poll_id.to_string())
+                    .unwrap()
+                    .unwrap()
+            ),
+            vec![0, 0],
+            "closed-poll vote left the tally alone"
+        );
+        cleanup(&pair.path_a);
+        cleanup(&pair.path_b);
+    }
+
+    #[test]
+    fn pin_state_and_custom_frames_flow_over_handle_frame() {
+        let (store_a, path_a) = temp_store("pin-flow-a");
+        let (store_b, path_b) = temp_store("pin-flow-b");
+        let (session_a, _id_a, session_b, _id_b, alice_endpoint, bob_endpoint) =
+            endpoint_sessions(&store_a, &store_b);
+        let alice_id = alice_endpoint.to_string();
+        let bob_id = bob_endpoint.to_string();
+        let conv = Uuid::now_v7();
+        put_shared_conversation(&store_a, conv, &alice_id, &bob_id);
+        put_shared_conversation(&store_b, conv, &alice_id, &bob_id);
+        let bytes = session_a.send_text(conv, "pin me", &[0u8; 32]).unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        let message = handled.message.expect("message");
+        // Alice pins; Bob converges on receipt of the pin state.
+        crate::pins::pin_message(&store_a, conv, message.id).unwrap();
+        let frame = crate::pins::current_pin_state(&store_a, conv).unwrap();
+        let envelope = Envelope::for_pin_state(alice_id.clone(), frame);
+        let bytes = session_a
+            .encrypt_envelope_for_peer(&bob_id, &envelope)
+            .unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert!(handled.message.is_none());
+        assert_eq!(
+            handled.pin_state.as_ref().unwrap().pinned_message_ids,
+            vec![message.id.to_string()]
+        );
+        assert_eq!(
+            crate::pins::pinned_ids(&store_b, conv).unwrap(),
+            vec![message.id.to_string()]
+        );
+        // A custom frame passes through untouched: the session
+        // never interprets the payload.
+        let custom = CustomFrame {
+            kind: "live_location".to_string(),
+            payload_json: r#"{"lat":1.5,"lon":2.5}"#.to_string(),
+        };
+        let envelope = Envelope::for_custom(alice_id.clone(), conv, custom.clone());
+        let bytes = session_a
+            .encrypt_envelope_for_peer(&bob_id, &envelope)
+            .unwrap();
+        let handled = session_b
+            .handle_frame(IncomingFrame {
+                peer: alice_endpoint,
+                payload: bytes,
+            })
+            .unwrap();
+        assert_eq!(handled.custom, Some(custom));
+        assert!(handled.message.is_none());
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn session_forward_and_queue_message() {
+        let (store, path) = temp_store("forward-session");
+        let session = MessagingSession::new("alice".into(), Arc::clone(&store));
+        let source = session
+            .create_direct_conversation("bob", "source")
+            .unwrap()
+            .id;
+        let target = session
+            .create_direct_conversation("bob", "target")
+            .unwrap()
+            .id;
+        // A message persisted directly (no ratchet needed: the
+        // forward path is store-level).
+        let original = Message::text(source, "bob".to_string(), "forward me".to_string());
+        store
+            .put_message(&crate::forward::record_for_message(&original))
+            .unwrap();
+        let forwarded = session.forward_message(original.id, target).unwrap();
+        assert_eq!(forwarded.conversation_id, target);
+        assert_eq!(forwarded.sender_id, "alice");
+        assert_eq!(forwarded.text_body(), Some("forward me"));
+        assert_eq!(
+            forwarded.forwarded_from.as_ref().unwrap().from_peer_id,
+            "bob"
+        );
+        // Offline path: queue the forwarded message for the flush.
+        assert_eq!(session.queued_count(), 0);
+        session.queue_message(forwarded.clone());
+        assert_eq!(session.queued_count(), 1);
+        assert_eq!(session.queued_messages()[0].id, forwarded.id);
+        cleanup(&path);
     }
 }

@@ -75,6 +75,14 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
+    <!-- Location (runtime, dangerous): live location sharing's real
+         GPS fix. Requested on demand from Rust when the user taps
+         "Use my location" (crates/yzchat-app/src/android.rs), never
+         at startup; a denial only disables the GPS button, and the
+         manual/paste path keeps working. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
     <!-- All hardware features are required="false": messaging works on
          devices without a camera or microphone, and the app checks the
          runtime permissions before starting a call. -->
@@ -89,6 +97,9 @@
         android:required="false" />
     <uses-feature
         android:name="android.hardware.wifi"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.location.gps"
         android:required="false" />
 
     <application

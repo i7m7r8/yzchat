@@ -67,7 +67,14 @@
 //!    directory below that. The JNI helpers that do the work take
 //!    a `&JavaVM` and an activity pointer, so they can be
 //!    type-checked for the Android target without an activity
-//!    (see the scratch check in `android/README.md`).
+//!    (see the scratch check in `android/README.md`). Live
+//!    location's real GPS fix is the same shape
+//!    ([`request_gps_fix`], backed by the Java
+//!    `org.yzchat.GpsFixHelper`): it returns the fix with its
+//!    measured accuracy and honest source (GPS preferred,
+//!    network as fallback), or an error — never a fabricated
+//!    coordinate. Desktop has no GPS source and keeps the
+//!    manual/paste path only.
 //!
 //! Store key and the OS keychain: the app's store key handling lives in
 //! `main.rs` (`obtain_store_key`). The OS keychain is the primary
@@ -134,7 +141,23 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.READ_MEDIA_VIDEO",
     "android.permission.READ_MEDIA_AUDIO",
     "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.ACCESS_COARSE_LOCATION",
 ];
+/// Fine location: the precise GPS fix live location sharing uses.
+/// Declared in the manifest, but deliberately NOT in
+/// [`RUNTIME_PERMISSIONS`]: it is requested on demand when the
+/// user taps "Use my location", never at startup — messaging
+/// works fine without it, and a location prompt on first launch
+/// would be intrusive.
+pub const LOCATION_FINE_PERMISSION: &str = "android.permission.ACCESS_FINE_LOCATION";
+/// Coarse location: the network-provider fallback for a fix when
+/// GPS cannot produce one. Requested together with
+/// [`LOCATION_FINE_PERMISSION`], on demand only, like it.
+pub const LOCATION_COARSE_PERMISSION: &str = "android.permission.ACCESS_COARSE_LOCATION";
+/// How long a GPS fix request waits for a live fix, in
+/// milliseconds (see [`request_gps_fix`]).
+pub const GPS_FIX_TIMEOUT_MILLIS: u64 = 20_000;
 /// Legacy storage permission, only meaningful on API 32 and below
 /// (Android 8-12): on API 33+ it is superseded by the
 /// `READ_MEDIA_*` permissions, so
@@ -507,6 +530,238 @@ fn request_permissions_on_ui_thread(
     });
     if let Err(error) = outcome {
         eprintln!("yzchat: requesting Android permissions failed: {error}");
+    }
+}
+
+// --- Live-location GPS fix -------------------------------------------
+// A real fix for live location sharing, from the Android
+// `LocationManager` through the Java helper
+// `org.yzchat.GpsFixHelper` (`android/java/org/yzchat/
+// GpsFixHelper.java`, compiled into DEX by cargo-apk2 like the
+// other Java helpers). The helper takes a fresh last-known GPS
+// fix when one exists, otherwise registers a listener and waits
+// up to the timeout for a live fix, preferring GPS over the
+// network provider and reporting which one produced the fix.
+// Rust only labels a fix "GPS" when the provider really was GPS,
+// and only with the accuracy the receiver reported — see
+// `yzchat_messaging::location::LocationFix`.
+//
+// The request runs on a worker thread (the helper blocks up to
+// the timeout), never on the Slint UI thread; `lib.rs` calls
+// [`request_gps_fix`] through `run_in_background`. Desktop has
+// no GPS source: the host versions below return
+// [`LocationFixError::Unavailable`], so the UI falls back to
+// pasted coordinates and labels them manual, never GPS.
+
+/// Whether the fine-location permission is granted right now.
+/// Returns `false` when the activity is not published yet: the
+/// caller treats that as "not granted" and asks the user to
+/// retry, instead of starting a fix that cannot run.
+#[must_use]
+pub fn location_permission_granted() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let Some(app) = android_app() else {
+            return false;
+        };
+        runtime_permission_granted(&app, LOCATION_FINE_PERMISSION)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
+/// Request the location permissions (fine + coarse) for a fix.
+/// The dialog is asynchronous and its result is not forwarded
+/// to Rust (same as [`request_runtime_permissions`]), so the
+/// caller asks the user to tap "Use my location" again after
+/// allowing it. Does nothing on desktop (no permission model).
+pub fn request_location_permission() {
+    #[cfg(target_os = "android")]
+    {
+        let Some(app) = android_app() else {
+            return;
+        };
+        let Some(vm) = java_vm(&app) else {
+            return;
+        };
+        let app_for_request = app.clone();
+        let permissions = [LOCATION_FINE_PERMISSION, LOCATION_COARSE_PERMISSION];
+        app.run_on_java_main_thread(Box::new(move || {
+            let activity_raw = app_for_request.activity_as_ptr() as jni::sys::jobject;
+            request_permissions_on_ui_thread(&vm, activity_raw, &permissions);
+        }));
+    }
+}
+
+/// Whether the GPS and network location providers are enabled
+/// right now, as `(gps, network)`. `(false, false)` on desktop
+/// and when the activity is not published yet or the JNI call
+/// fails — callers treat that as "location is off" and say so,
+/// instead of waiting out a timeout for a fix that cannot come.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn location_providers_enabled() -> (bool, bool) {
+    let Some(app) = android_app() else {
+        return (false, false);
+    };
+    let Some(vm) = java_vm(&app) else {
+        return (false, false);
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    location_providers_enabled_via_vm(&vm, activity_raw)
+}
+
+/// Desktop: no location providers exist.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn location_providers_enabled() -> (bool, bool) {
+    (false, false)
+}
+
+/// Read `LocationManager.isProviderEnabled` for the GPS and
+/// network providers over JNI.
+#[cfg(target_os = "android")]
+fn location_providers_enabled_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+) -> (bool, bool) {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<(bool, bool)> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this JNI
+        // frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("location")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        let mut enabled = (false, false);
+        for (provider, slot) in [("gps", &mut enabled.0), ("network", &mut enabled.1)] {
+            let name = env.new_string(provider)?;
+            let value = env
+                .call_method(
+                    &manager,
+                    jni::jni_str!("isProviderEnabled"),
+                    jni::jni_sig!("(Ljava/lang/String;)Z"),
+                    &[jni::objects::JValue::Object(name.as_ref())],
+                )?
+                .z()?;
+            *slot = value;
+        }
+        Ok(enabled)
+    });
+    outcome.unwrap_or((false, false))
+}
+
+/// Request one real GPS fix, waiting up to `timeout_millis` for
+/// a live fix. Returns the fix with its real accuracy and honest
+/// source (GPS preferred, network as fallback), or a
+/// [`yzchat_messaging::location::LocationFixError`]:
+/// [`NoPermission`](yzchat_messaging::location::LocationFixError::NoPermission)
+/// when the location permission is not granted,
+/// [`LocationDisabled`](yzchat_messaging::location::LocationFixError::LocationDisabled)
+/// when no provider is enabled,
+/// [`Timeout`](yzchat_messaging::location::LocationFixError::Timeout)
+/// when no fix arrived in time, and
+/// [`Unavailable`](yzchat_messaging::location::LocationFixError::Unavailable)
+/// on desktop, which has no GPS source. Never returns a
+/// fabricated coordinate: every failure is an error the UI
+/// reports, with manual entry as the fallback.
+pub fn request_gps_fix(
+    timeout_millis: u64,
+) -> Result<yzchat_messaging::location::LocationFix, yzchat_messaging::location::LocationFixError> {
+    use yzchat_messaging::location::LocationFixError;
+    #[cfg(target_os = "android")]
+    {
+        if !location_permission_granted() {
+            return Err(LocationFixError::NoPermission);
+        }
+        if location_providers_enabled() == (false, false) {
+            return Err(LocationFixError::LocationDisabled);
+        }
+        let Some(app) = android_app() else {
+            return Err(LocationFixError::NoFix);
+        };
+        let Some(vm) = java_vm(&app) else {
+            return Err(LocationFixError::NoFix);
+        };
+        let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+        request_gps_fix_via_vm(&vm, activity_raw, timeout_millis)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = timeout_millis;
+        Err(LocationFixError::Unavailable)
+    }
+}
+
+/// The JNI half of [`request_gps_fix`]: call the static
+/// `GpsFixHelper.getFix(Context, long)` and decode its
+/// `double[] {lat, lon, accuracy, source}` (source 1 = GPS,
+/// 2 = network). A `null` return means the helper waited the
+/// full timeout with no usable fix. Split out like
+/// [`copy_text_to_clipboard_via_vm`] so the call shapes can be
+/// type-checked without an activity (see the scratch check in
+/// `android/README.md`).
+#[cfg(target_os = "android")]
+fn request_gps_fix_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    timeout_millis: u64,
+) -> Result<yzchat_messaging::location::LocationFix, yzchat_messaging::location::LocationFixError> {
+    use yzchat_messaging::location::{LocationFix, LocationFixError};
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<Option<LocationFix>> {
+        // Safety: `activity_raw` is the live activity
+        // reference, and the wrapper is a non-owning borrow
+        // tied to this JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let helper_class = env.find_class(jni::jni_str!("org/yzchat/GpsFixHelper"))?;
+        let result = env.call_static_method(
+            helper_class,
+            jni::jni_str!("getFix"),
+            jni::jni_sig!("(Landroid/content/Context;J)[D"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Long(i64::try_from(timeout_millis).unwrap_or(0)),
+            ],
+        )?;
+        // A null array is the helper's "no fix in time".
+        if result.is_null() {
+            return Ok(None);
+        }
+        let raw = result.l()?;
+        let array = env.cast_local::<jni::objects::JDoubleArray>(raw)?;
+        let length = array.len(env)?;
+        if length != 4 {
+            return Ok(None);
+        }
+        let mut values = [0.0_f64; 4];
+        array.get_region(env, 0, &mut values)?;
+        let [lat, lon, accuracy, source] = values;
+        let fix = match source {
+            1.0 => LocationFix::gps(lat, lon, accuracy),
+            2.0 => LocationFix::network(lat, lon, accuracy),
+            _ => Err(yzchat_messaging::MessagingError::Invalid(format!(
+                "unknown GPS fix source {source}"
+            ))),
+        };
+        // An invalid fix (out-of-range coordinates, unknown
+        // accuracy) is no fix, never a shareable position.
+        Ok(fix.ok())
+    });
+    match outcome {
+        Ok(Some(fix)) => Ok(fix),
+        Ok(None) => Err(LocationFixError::Timeout),
+        Err(error) => {
+            eprintln!("yzchat: GPS fix request failed: {error}");
+            Err(LocationFixError::NoFix)
+        }
     }
 }
 
@@ -2000,6 +2255,41 @@ mod tests {
     }
 
     #[test]
+    fn location_permissions_are_declared_but_on_demand_only() {
+        // The GPS fix needs both location permissions declared
+        // (manifest + Cargo metadata), but they must NOT be in
+        // the startup runtime list: location is requested on
+        // demand when the user taps "Use my location", never at
+        // first launch.
+        for permission in [LOCATION_FINE_PERMISSION, LOCATION_COARSE_PERMISSION] {
+            assert!(
+                MANIFEST_PERMISSIONS.contains(&permission),
+                "{permission} must be declared in the manifest list"
+            );
+            assert!(
+                !RUNTIME_PERMISSIONS.contains(&permission),
+                "{permission} must not be requested at startup"
+            );
+        }
+        const {
+            assert!(GPS_FIX_TIMEOUT_MILLIS >= 5_000 && GPS_FIX_TIMEOUT_MILLIS <= 60_000);
+        }
+    }
+
+    #[test]
+    fn host_gps_fix_is_honestly_unavailable() {
+        // On desktop there is no GPS source: the request fails
+        // with Unavailable (never a fabricated coordinate), no
+        // permission is ever granted, and no provider is enabled.
+        assert_eq!(
+            request_gps_fix(GPS_FIX_TIMEOUT_MILLIS),
+            Err(yzchat_messaging::location::LocationFixError::Unavailable)
+        );
+        assert!(!location_permission_granted());
+        assert_eq!(location_providers_enabled(), (false, false));
+    }
+
+    #[test]
     fn sdk_aware_permissions_are_all_declared_and_unique() {
         for sdk in [26, 32, 33, 34] {
             let permissions = runtime_permissions_for_sdk(sdk);
@@ -2116,6 +2406,25 @@ mod tests {
         assert!(
             manifest.contains("org.yzchat.YzchatFileProvider"),
             "AndroidManifest.xml must declare the file provider received files are shared through"
+        );
+    }
+
+    #[test]
+    fn manifest_declares_location_permissions_and_gps_feature() {
+        let manifest = std::fs::read_to_string(format!(
+            "{}/android/AndroidManifest.xml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("AndroidManifest.xml must exist next to the crate");
+        for permission in [LOCATION_FINE_PERMISSION, LOCATION_COARSE_PERMISSION] {
+            assert!(
+                manifest.contains(permission),
+                "AndroidManifest.xml must declare {permission}"
+            );
+        }
+        assert!(
+            manifest.contains("android.hardware.location.gps"),
+            "AndroidManifest.xml must declare the GPS feature as not required"
         );
     }
 }

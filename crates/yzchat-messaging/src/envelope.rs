@@ -60,6 +60,126 @@ pub struct ReactionFrame {
     pub added: bool,
 }
 
+/// An edit of a message the sender already sent, carried in
+/// [`Envelope::edit`]. The receiver applies it to the stored
+/// message (see `edit::apply_remote_edit`): the body becomes
+/// `new_body`, `edited_millis` is recorded, and the original
+/// `sent_millis` is kept. Only the original sender's edit is
+/// honoured; an edit from anyone else is rejected on receipt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditFrame {
+    /// Id of the message being edited.
+    pub message_id: Uuid,
+    /// New text (or new caption, for image/video messages).
+    pub new_body: String,
+    /// Unix millis when the edit was made.
+    pub edited_millis: u64,
+}
+
+/// A delete-for-everyone of a message the sender already sent,
+/// carried in [`Envelope::delete`]. The receiver tombstones the
+/// stored message (see `delete::apply_remote_delete`): the body
+/// and media reference are wiped, the kind becomes `"deleted"`,
+/// and the id, sender and `sent_millis` are kept so the UI can
+/// show a "This message was deleted" placeholder in place. Only
+/// the original sender's delete is honoured; a delete from
+/// anyone else is rejected on receipt. The frame is
+/// ratchet-encrypted like [`EditFrame`]: there is no plaintext
+/// delete path anywhere.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteFrame {
+    /// Id of the message being deleted.
+    pub message_id: Uuid,
+    /// Unix millis when the delete was made.
+    pub deleted_millis: u64,
+}
+
+/// The pinned-message list of one conversation, carried in
+/// [`Envelope::pin_state`]. The receiver replaces its stored pin
+/// list with this one (unknown message ids are dropped), so all
+/// members converge on the same list: last writer wins. Sent
+/// after every local pin/unpin; the app fans it out to each
+/// member of a group/channel over their 1:1 ratchet.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinStateFrame {
+    /// Conversation the pins belong to.
+    pub conversation_id: Uuid,
+    /// Pinned message ids, in pin order.
+    pub pinned_message_ids: Vec<String>,
+    /// Unix millis when this pin state was produced.
+    pub updated_millis: u64,
+}
+
+/// A generic typed passthrough frame, carried in
+/// [`Envelope::custom`]. Features that need their own wire frame
+/// (for example live location) define their payload as JSON in
+/// `payload_json` and send it through this frame instead of
+/// growing the envelope: the envelope encrypts and routes it, the
+/// receiving feature parses `payload_json` by `kind`. The
+/// envelope never interprets the payload.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomFrame {
+    /// Frame type, e.g. `"live_location"`. Receivers dispatch on
+    /// this; unknown kinds are ignored, never an error.
+    pub kind: String,
+    /// JSON payload for `kind`.
+    pub payload_json: String,
+}
+
+/// Creation of a poll, carried in [`Envelope::poll_create`].
+/// The receiver stores a `MessageRecord` with kind `"poll"`
+/// (body = the question) plus a `PollRecord` holding the
+/// options, ballots and closed flag (see `polls`). The poll id
+/// is the id of the poll message, so a create for a poll the
+/// receiver already knows is a duplicate and is ignored.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollCreateFrame {
+    /// Poll id (= the poll message id).
+    pub poll_id: Uuid,
+    /// Conversation the poll belongs to.
+    pub conversation_id: Uuid,
+    /// The poll question.
+    pub question: String,
+    /// Option labels, in display order (2..=10).
+    pub options: Vec<String>,
+    /// Whether a voter may pick more than one option.
+    pub multiple_choice: bool,
+    /// Unix millis when the poll was created.
+    pub created_millis: u64,
+}
+
+/// One ballot in a poll, carried in [`Envelope::poll_vote`].
+/// Voting again replaces the voter's previous ballot (a vote
+/// change), it never adds a second ballot. A vote for an
+/// unknown or closed poll, or with an out-of-range option
+/// index, is ignored on receipt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollVoteFrame {
+    /// Poll id (= the poll message id).
+    pub poll_id: Uuid,
+    /// Conversation the poll belongs to.
+    pub conversation_id: Uuid,
+    /// Option indexes chosen, in option order. Exactly one
+    /// index for a single-choice poll, one or more for a
+    /// multiple-choice poll.
+    pub option_indexes: Vec<usize>,
+    /// Unix millis when the vote was cast.
+    pub voted_millis: u64,
+}
+
+/// Closing a poll, carried in [`Envelope::poll_close`]. Only
+/// the poll creator's close is honoured; a close from anyone
+/// else, or for an unknown poll, is ignored on receipt.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollCloseFrame {
+    /// Poll id (= the poll message id).
+    pub poll_id: Uuid,
+    /// Conversation the poll belongs to.
+    pub conversation_id: Uuid,
+    /// Unix millis when the poll was closed.
+    pub closed_millis: u64,
+}
+
 /// A wire envelope (before encryption).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope {
@@ -79,6 +199,41 @@ pub struct Envelope {
     /// so envelopes written before reactions existed still parse.
     #[serde(default)]
     pub reaction: Option<ReactionFrame>,
+    /// Message edit, if this envelope carries one.
+    /// `#[serde(default)]` so envelopes written before edits
+    /// existed still parse.
+    #[serde(default)]
+    pub edit: Option<EditFrame>,
+    /// Message delete-for-everyone, if this envelope carries
+    /// one. `#[serde(default)]` so envelopes written before
+    /// deletes existed still parse.
+    #[serde(default)]
+    pub delete: Option<DeleteFrame>,
+    /// Pin-state broadcast, if this envelope carries one.
+    /// `#[serde(default)]` so envelopes written before pins
+    /// existed still parse.
+    #[serde(default)]
+    pub pin_state: Option<PinStateFrame>,
+    /// Generic typed frame, if this envelope carries one.
+    /// `#[serde(default)]` so envelopes written before custom
+    /// frames existed still parse.
+    #[serde(default)]
+    pub custom: Option<CustomFrame>,
+    /// Poll creation, if this envelope carries one.
+    /// `#[serde(default)]` so envelopes written before polls
+    /// existed still parse.
+    #[serde(default)]
+    pub poll_create: Option<PollCreateFrame>,
+    /// Poll vote, if this envelope carries one.
+    /// `#[serde(default)]` so envelopes written before polls
+    /// existed still parse.
+    #[serde(default)]
+    pub poll_vote: Option<PollVoteFrame>,
+    /// Poll close, if this envelope carries one.
+    /// `#[serde(default)]` so envelopes written before polls
+    /// existed still parse.
+    #[serde(default)]
+    pub poll_close: Option<PollCloseFrame>,
 }
 
 impl Envelope {
@@ -93,6 +248,13 @@ impl Envelope {
             receipt: None,
             typing: None,
             reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
         }
     }
 
@@ -107,6 +269,13 @@ impl Envelope {
             receipt: Some(receipt),
             typing: None,
             reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
         }
     }
 
@@ -121,6 +290,13 @@ impl Envelope {
             receipt: None,
             typing: None,
             reaction: Some(reaction),
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
         }
     }
 
@@ -135,6 +311,168 @@ impl Envelope {
             receipt: None,
             typing: Some(typing),
             reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a message edit.
+    #[must_use]
+    pub fn for_edit(sender: String, conversation_id: Uuid, edit: EditFrame) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: Some(edit),
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a message delete-for-everyone.
+    #[must_use]
+    pub fn for_delete(sender: String, conversation_id: Uuid, delete: DeleteFrame) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: None,
+            delete: Some(delete),
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a pin-state broadcast.
+    #[must_use]
+    pub fn for_pin_state(sender: String, pin_state: PinStateFrame) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id: pin_state.conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: Some(pin_state),
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a generic typed frame.
+    #[must_use]
+    pub fn for_custom(sender: String, conversation_id: Uuid, custom: CustomFrame) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: Some(custom),
+            poll_create: None,
+            poll_vote: None,
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a poll creation.
+    #[must_use]
+    pub fn for_poll_create(
+        sender: String,
+        conversation_id: Uuid,
+        poll_create: PollCreateFrame,
+    ) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: Some(poll_create),
+            poll_vote: None,
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a poll vote.
+    #[must_use]
+    pub fn for_poll_vote(sender: String, conversation_id: Uuid, poll_vote: PollVoteFrame) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: Some(poll_vote),
+            poll_close: None,
+        }
+    }
+
+    /// Create an envelope carrying a poll close.
+    #[must_use]
+    pub fn for_poll_close(
+        sender: String,
+        conversation_id: Uuid,
+        poll_close: PollCloseFrame,
+    ) -> Self {
+        Self {
+            version: 1,
+            sender,
+            conversation_id,
+            message: None,
+            receipt: None,
+            typing: None,
+            reaction: None,
+            edit: None,
+            delete: None,
+            pin_state: None,
+            custom: None,
+            poll_create: None,
+            poll_vote: None,
+            poll_close: Some(poll_close),
         }
     }
 }
@@ -223,6 +561,9 @@ mod tests {
             reactions: Vec::new(),
             sent_millis: 1,
             status: crate::types::DeliveryStatus::Sent,
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
         };
         Envelope::for_message("peer-a".into(), message)
     }
@@ -304,5 +645,203 @@ mod tests {
         });
         let parsed: Envelope = serde_json::from_value(old).unwrap();
         assert!(parsed.reaction.is_none());
+    }
+
+    #[test]
+    fn custom_set_emoji_travels_over_the_unchanged_reaction_frame() {
+        // A reaction sent from a custom emoji set (any unicode
+        // emoji, not just the built-in six) goes through the
+        // existing ReactionFrame with no wire change: the frame's
+        // `emoji` is a free-form string, so the receiver displays
+        // it exactly as sent.
+        let key = [9u8; 32];
+        let conversation_id = ConversationId::now_v7();
+        let message_id = Uuid::now_v7();
+        for emoji in ["🔥", "🥳", "🫡", "🤯"] {
+            let envelope = Envelope::for_reaction(
+                "peer-a".into(),
+                conversation_id,
+                ReactionFrame {
+                    message_id,
+                    emoji: emoji.to_string(),
+                    added: true,
+                },
+            );
+            let back = decrypt_envelope(&key, &encrypt_envelope(&key, &envelope).unwrap()).unwrap();
+            let reaction = back.reaction.unwrap();
+            assert_eq!(reaction.message_id, message_id);
+            assert_eq!(reaction.emoji, emoji);
+            assert!(reaction.added);
+        }
+        // Toggling one off carries the same emoji with
+        // `added: false`.
+        let envelope = Envelope::for_reaction(
+            "peer-a".into(),
+            conversation_id,
+            ReactionFrame {
+                message_id,
+                emoji: "🔥".to_string(),
+                added: false,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &envelope).unwrap()).unwrap();
+        let reaction = back.reaction.unwrap();
+        assert_eq!(reaction.emoji, "🔥");
+        assert!(!reaction.added);
+    }
+
+    #[test]
+    fn edit_pin_and_custom_envelope_round_trips() {
+        let key = [9u8; 32];
+        let conversation_id = ConversationId::now_v7();
+        let message_id = Uuid::now_v7();
+        let edit = Envelope::for_edit(
+            "peer-a".into(),
+            conversation_id,
+            EditFrame {
+                message_id,
+                new_body: "fixed typo".to_string(),
+                edited_millis: 42,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &edit).unwrap()).unwrap();
+        let frame = back.edit.unwrap();
+        assert_eq!(frame.message_id, message_id);
+        assert_eq!(frame.new_body, "fixed typo");
+        assert_eq!(frame.edited_millis, 42);
+        assert!(back.message.is_none());
+
+        let pin_state = Envelope::for_pin_state(
+            "peer-a".into(),
+            PinStateFrame {
+                conversation_id,
+                pinned_message_ids: vec![message_id.to_string(), Uuid::now_v7().to_string()],
+                updated_millis: 7,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &pin_state).unwrap()).unwrap();
+        let pins = back.pin_state.unwrap();
+        assert_eq!(pins.conversation_id, conversation_id);
+        assert_eq!(pins.pinned_message_ids.len(), 2);
+        assert_eq!(pins.updated_millis, 7);
+
+        let custom = Envelope::for_custom(
+            "peer-a".into(),
+            conversation_id,
+            CustomFrame {
+                kind: "live_location".to_string(),
+                payload_json: r#"{"lat":1.0}"#.to_string(),
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &custom).unwrap()).unwrap();
+        let frame = back.custom.unwrap();
+        assert_eq!(frame.kind, "live_location");
+        assert_eq!(frame.payload_json, r#"{"lat":1.0}"#);
+    }
+
+    #[test]
+    fn poll_envelope_round_trips_and_old_envelopes_parse() {
+        let key = [9u8; 32];
+        let conversation_id = ConversationId::now_v7();
+        let poll_id = Uuid::now_v7();
+        let create = Envelope::for_poll_create(
+            "peer-a".into(),
+            conversation_id,
+            PollCreateFrame {
+                poll_id,
+                conversation_id,
+                question: "Lunch?".to_string(),
+                options: vec!["Pizza".to_string(), "Sushi".to_string()],
+                multiple_choice: false,
+                created_millis: 11,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &create).unwrap()).unwrap();
+        let frame = back.poll_create.unwrap();
+        assert_eq!(frame.poll_id, poll_id);
+        assert_eq!(frame.question, "Lunch?");
+        assert_eq!(frame.options.len(), 2);
+        assert!(!frame.multiple_choice);
+        assert!(back.message.is_none());
+
+        let vote = Envelope::for_poll_vote(
+            "peer-b".into(),
+            conversation_id,
+            PollVoteFrame {
+                poll_id,
+                conversation_id,
+                option_indexes: vec![1],
+                voted_millis: 12,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &vote).unwrap()).unwrap();
+        assert_eq!(back.poll_vote.unwrap().option_indexes, vec![1]);
+
+        let close = Envelope::for_poll_close(
+            "peer-a".into(),
+            conversation_id,
+            PollCloseFrame {
+                poll_id,
+                conversation_id,
+                closed_millis: 13,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &close).unwrap()).unwrap();
+        assert_eq!(back.poll_close.unwrap().closed_millis, 13);
+
+        // Envelopes written before polls existed still parse.
+        let old = serde_json::json!({
+            "version": 1,
+            "sender": "peer-a",
+            "conversation_id": conversation_id,
+            "message": null,
+            "receipt": null,
+            "typing": null,
+            "reaction": null,
+        });
+        let parsed: Envelope = serde_json::from_value(old).unwrap();
+        assert!(parsed.poll_create.is_none());
+        assert!(parsed.poll_vote.is_none());
+        assert!(parsed.poll_close.is_none());
+    }
+
+    #[test]
+    fn old_envelopes_parse_without_new_frames() {
+        let conversation_id = ConversationId::now_v7();
+        let old = serde_json::json!({
+            "version": 1,
+            "sender": "peer-a",
+            "conversation_id": conversation_id,
+            "message": null,
+            "receipt": null,
+            "typing": null,
+            "reaction": null,
+        });
+        let parsed: Envelope = serde_json::from_value(old).unwrap();
+        assert!(parsed.edit.is_none());
+        assert!(parsed.delete.is_none());
+        assert!(parsed.pin_state.is_none());
+        assert!(parsed.custom.is_none());
+    }
+
+    #[test]
+    fn delete_envelope_round_trip() {
+        let key = [9u8; 32];
+        let conversation_id = ConversationId::now_v7();
+        let message_id = Uuid::now_v7();
+        let delete = Envelope::for_delete(
+            "peer-a".into(),
+            conversation_id,
+            DeleteFrame {
+                message_id,
+                deleted_millis: 77,
+            },
+        );
+        let back = decrypt_envelope(&key, &encrypt_envelope(&key, &delete).unwrap()).unwrap();
+        let frame = back.delete.unwrap();
+        assert_eq!(frame.message_id, message_id);
+        assert_eq!(frame.deleted_millis, 77);
+        assert!(back.message.is_none());
+        assert!(back.edit.is_none());
     }
 }

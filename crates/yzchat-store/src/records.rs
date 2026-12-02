@@ -128,6 +128,28 @@ pub struct ConversationRecord {
     pub unread_count: u32,
     /// Whether the conversation is muted.
     pub muted: bool,
+    /// Chat folder this conversation belongs to ("work",
+    /// "friends", ...), if any. `#[serde(default)]` so
+    /// conversations stored before folders existed still
+    /// deserialize (as unfiled).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Whether the conversation is archived (hidden from the
+    /// main list until a new message arrives).
+    #[serde(default)]
+    pub archived: bool,
+    /// Disappearing-messages timer in seconds for this
+    /// conversation, if any: new messages expire that long
+    /// after they are sent.
+    #[serde(default)]
+    pub disappearing_timer_secs: Option<u64>,
+    /// Whether this is the Saved Messages self-chat: messages
+    /// the user sends to themselves.
+    #[serde(default)]
+    pub is_saved_messages: bool,
+    /// Ids of pinned messages in this conversation, in pin order.
+    #[serde(default)]
+    pub pinned_message_ids: Vec<String>,
 }
 
 /// A stored message.
@@ -139,8 +161,11 @@ pub struct MessageRecord {
     pub conversation_id: String,
     /// Sender peer id.
     pub sender_id: String,
-    /// Message kind: "text", "image", "video", "voice", "file",
-    /// "gif", "sticker", "reply", "system".
+    /// Message kind: "text", "image", "video", "voice",
+    /// "`video_note`", "file", "gif", "sticker", "reply", "system",
+    /// "poll" (a poll message; its body is the question and its
+    /// options, votes and closed flag live in the linked
+    /// `PollRecord`).
     pub kind: String,
     /// Plaintext body (for text / caption). Media messages store the
     /// caption here and the media reference in `media_id`.
@@ -153,6 +178,17 @@ pub struct MessageRecord {
     pub sent_millis: u64,
     /// Delivery status: "queued", "sent", "delivered", "read", "failed".
     pub status: String,
+    /// Unix millis of the last edit, if the message was edited.
+    #[serde(default)]
+    pub edited_millis: Option<u64>,
+    /// Forward source as JSON (`ForwardInfo`), if this message
+    /// was forwarded from another conversation.
+    #[serde(default)]
+    pub forwarded_from: Option<String>,
+    /// Unix millis when this message expires (disappearing
+    /// messages), if any.
+    #[serde(default)]
+    pub expires_at_millis: Option<u64>,
 }
 
 /// A group / channel.
@@ -166,10 +202,154 @@ pub struct GroupRecord {
     pub members: Vec<String>,
     /// Admin peer ids.
     pub admins: Vec<String>,
+    /// Owner peer id (group creator). `#[serde(default)]` so
+    /// groups created before owners were tracked still
+    /// deserialize (as ownerless).
+    #[serde(default)]
+    pub owner_id: Option<String>,
     /// Whether this is a broadcast channel (only admins post).
     pub is_channel: bool,
     /// Unix millis of creation.
     pub created_millis: u64,
+}
+
+/// A message scheduled to send later: stored locally and sent
+/// by the scheduler when `send_at_millis` arrives. The body
+/// is the plaintext the user typed; media sends store the
+/// media reference in `media_id` and the kind in `kind`.
+/// A row is deleted once its send is confirmed (or fails
+/// permanently, in which case the failure is surfaced and the
+/// row is kept as failed for the user to retry or discard).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduledMessageRecord {
+    /// Schedule id (UUID string).
+    pub id: String,
+    /// Conversation id (UUID string) to send into.
+    pub conversation_id: String,
+    /// Message kind: "text", "image", "video", "voice",
+    /// "`video_note`", "file", "gif", "sticker".
+    pub kind: String,
+    /// Plaintext body / caption.
+    pub body: String,
+    /// Media record id, if any.
+    pub media_id: Option<String>,
+    /// Id of the message this replies to, if any.
+    pub reply_to: Option<String>,
+    /// Unix millis when the message must be sent.
+    pub send_at_millis: u64,
+    /// Unix millis when the schedule was created.
+    pub created_millis: u64,
+    /// Status: "pending", "sent", "failed".
+    pub status: String,
+    /// Most recent send failure, if any.
+    pub last_error: Option<String>,
+}
+
+/// An unsent message draft for one conversation: the text the
+/// user typed but has not sent yet. One row per conversation;
+/// saving a draft replaces the previous one, sending or
+/// clearing deletes it. Drafts survive app restarts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftRecord {
+    /// Conversation id (UUID string).
+    pub conversation_id: String,
+    /// Draft text.
+    pub body: String,
+    /// Unix millis when the draft was last edited.
+    pub updated_millis: u64,
+}
+
+/// An installed sticker pack: a named set of stickers the
+/// user can send. Packs are local-first — a pack is installed
+/// from a received pack file or a bundled pack — never fetched
+/// from a server. `sticker_media_ids` are the media ids of
+/// the pack's stickers, in display order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StickerPackRecord {
+    /// Pack id (stable, e.g. "yzchat-classic").
+    pub pack_id: String,
+    /// Display name.
+    pub name: String,
+    /// Pack author, if known.
+    pub author: Option<String>,
+    /// Media ids of the pack's stickers, in display order.
+    pub sticker_media_ids: Vec<String>,
+    /// Unix millis when the pack was installed.
+    pub installed_millis: u64,
+}
+
+/// A custom reaction emoji set: a user-defined, named set of
+/// unicode emoji for the reaction picker. Sets are local-only
+/// data — the emoji themselves travel to the peer over the
+/// existing `ReactionFrame` (a free-form string), so a set never
+/// leaves the device and needs no wire change. The built-in set
+/// (`BUILTIN_EMOJI_SET_ID`) holds the six default emoji and can
+/// never be deleted or renamed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmojiSetRecord {
+    /// Set id (stable; `"builtin"` for the built-in set).
+    pub set_id: String,
+    /// Display name.
+    pub name: String,
+    /// Emoji in picker order (unicode emoji strings).
+    pub emoji: Vec<String>,
+    /// `true` only for the built-in set.
+    pub builtin: bool,
+    /// Unix millis when the set was created.
+    pub created_millis: u64,
+}
+
+/// Id of the built-in reaction emoji set (the six default emoji).
+pub const BUILTIN_EMOJI_SET_ID: &str = "builtin";
+
+/// Display name of the built-in reaction emoji set.
+pub const BUILTIN_EMOJI_SET_NAME: &str = "Default";
+
+/// The built-in reaction emoji, in picker order — the six the
+/// reaction picker showed before custom sets existed.
+pub const BUILTIN_EMOJI: [&str; 6] = ["❤", "👍", "😂", "😮", "😢", "🙏"];
+
+/// One voter's ballot in a poll: the peer and the option
+/// indexes they chose. A voter has at most one ballot per poll;
+/// voting again replaces it (a vote change), it never adds a
+/// second ballot. Single-choice polls hold exactly one index;
+/// multiple-choice polls hold one or more.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollVoteRecord {
+    /// Peer id of the voter.
+    pub peer_id: String,
+    /// Option indexes chosen, in option order.
+    pub option_indexes: Vec<usize>,
+}
+
+/// A poll: the question, options, ballots and closed flag for
+/// one poll message. The poll id is the id of the poll message
+/// (a `MessageRecord` with kind `"poll"` whose body is the
+/// question), so the message list and the poll state stay linked
+/// without a second id. Votes are stored here, not on the
+/// message record, so a vote never rewrites the message body or
+/// its `sent_millis`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollRecord {
+    /// Poll id (UUID string, equal to the poll message id).
+    pub poll_id: String,
+    /// Conversation id (UUID string).
+    pub conversation_id: String,
+    /// Peer id of the poll creator. Only the creator may close
+    /// the poll.
+    pub creator_id: String,
+    /// The poll question.
+    pub question: String,
+    /// Option labels, in display order (2..=10).
+    pub options: Vec<String>,
+    /// Whether a voter may pick more than one option.
+    pub multiple_choice: bool,
+    /// Whether voting is closed.
+    pub closed: bool,
+    /// Unix millis when the poll was closed, if closed.
+    pub closed_millis: Option<u64>,
+    /// One ballot per voter, in first-vote order.
+    pub votes: Vec<PollVoteRecord>,
 }
 
 /// A media item (file, image, video, voice note, GIF, sticker).
@@ -221,6 +401,33 @@ pub struct SettingsRecord {
     pub typing_indicators: bool,
     /// Maximum video quality: "720p", "1080p", "4k", "4k60".
     pub max_video_quality: String,
+    /// UI theme: "dark" (default, relay identity) or "light".
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// UI accent colour, hex ("#2DD4A7" relay-teal default).
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    /// Id of the reaction emoji set the picker shows
+    /// (`"builtin"` = the built-in six). `#[serde(default)]` so
+    /// settings saved before custom emoji sets existed still
+    /// deserialize (as the built-in set).
+    #[serde(default = "default_active_emoji_set_id")]
+    pub active_emoji_set_id: String,
+}
+
+/// Default theme (dark relay identity).
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+/// Default accent (relay-teal).
+fn default_accent() -> String {
+    "#2DD4A7".to_string()
+}
+
+/// Default active emoji set (the built-in six).
+fn default_active_emoji_set_id() -> String {
+    BUILTIN_EMOJI_SET_ID.to_string()
 }
 
 impl Default for SettingsRecord {
@@ -235,6 +442,9 @@ impl Default for SettingsRecord {
             read_receipts: true,
             typing_indicators: true,
             max_video_quality: "1080p".to_string(),
+            theme: default_theme(),
+            accent: default_accent(),
+            active_emoji_set_id: default_active_emoji_set_id(),
         }
     }
 }
