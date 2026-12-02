@@ -107,12 +107,14 @@ jobs:
         run: |
           NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android33-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
           # armv7 (armeabi-v7a): the NDK clang is
           # armv7a-linux-androideabi33-clang, and the sysroot lib
           # dir is arm-linux-androideabi (not armv7-...).
           echo "CC_armv7_linux_androideabi=$NDK/armv7a-linux-androideabi33-clang" >> "$GITHUB_ENV"
+          echo "CXX_armv7_linux_androideabi=$NDK/armv7a-linux-androideabi33-clang++" >> "$GITHUB_ENV"
           echo "AR_armv7_linux_androideabi=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$NDK/armv7a-linux-androideabi33-clang" >> "$GITHUB_ENV"
       # Cross-check for Android. This MUST include the app crate
@@ -170,6 +172,7 @@ jobs:
         run: |
           NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android33-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
       - name: Install cargo-ndk and cargo-apk2
@@ -381,6 +384,7 @@ jobs:
         run: |
           NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "CC_armv7_linux_androideabi=$NDK/armv7a-linux-androideabi33-clang" >> "$GITHUB_ENV"
+          echo "CXX_armv7_linux_androideabi=$NDK/armv7a-linux-androideabi33-clang++" >> "$GITHUB_ENV"
           echo "AR_armv7_linux_androideabi=$NDK/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$NDK/armv7a-linux-androideabi33-clang" >> "$GITHUB_ENV"
       - name: Install cargo-ndk and cargo-apk2
