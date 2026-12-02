@@ -9110,8 +9110,7 @@ pub fn export_message_file(state: &AppState, message_id: &str) -> anyhow::Result
     let (path, mime) = message_file_for_sharing(state, message_id)?;
     #[cfg(target_os = "android")]
     {
-        return crate::android::export_received_file(&state.data_dir, &path, &mime)
-            .map_err(anyhow::Error::msg);
+        return crate::android::export_received_file(&path, &mime).map_err(anyhow::Error::msg);
     }
     #[cfg(not(target_os = "android"))]
     {

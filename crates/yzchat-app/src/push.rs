@@ -529,16 +529,26 @@ pub fn discover_distributors() -> Vec<String> {
                     &[jni::objects::JValue::Object(activity.as_ref())],
                 )?
                 .l()?;
-            let array = jni::objects::JObjectArray::from(result);
-            let len = env.get_array_length(&array)?;
-            let mut packages = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+            // `result` is the `String[]` the Java method returns; cast
+            // it to a typed object array (jni 0.22: `JObjectArray`
+            // is generic over the element type and has no
+            // `From<JObject>` conversion, so `from(result)` does not
+            // compile; and the `Env::get_*` array helpers are
+            // deprecated in favour of the `JObjectArray` methods).
+            // `get_element` already returns the typed `JString`,
+            // so no further cast is needed for the elements.
+            let array: jni::objects::JObjectArray<'_, jni::objects::JString<'_>> =
+                env.cast_local::<jni::objects::JObjectArray<'_, jni::objects::JString<'_>>>(
+                    result,
+                )?;
+            let len = array.len(env)?;
+            let mut packages = Vec::with_capacity(len);
             for index in 0..len {
-                let element = env.get_object_array_element(&array, index)?;
+                let element = array.get_element(env, index)?;
                 if element.is_null() {
                     continue;
                 }
-                let text: jni::objects::JString<'_> = env.new_cast_local_ref(&element)?;
-                packages.push(text.try_to_string(env)?);
+                packages.push(element.try_to_string(env)?);
             }
             Ok(packages)
         })

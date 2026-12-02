@@ -865,7 +865,7 @@ fn open_file_intent_via_vm(
 /// Returns an error when the activity is not published yet, the
 /// file cannot be read, or the MediaStore write fails.
 #[cfg(target_os = "android")]
-pub fn export_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<String, String> {
+pub fn export_received_file(path: &Path, mime: &str) -> Result<String, String> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
