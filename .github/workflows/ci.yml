@@ -156,7 +156,7 @@ jobs:
               tail -n 60 gradle-debug.log
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            grep -E '(^e: |^> Task .* FAILED|^FAILURE:|^Execution failed for task|^\* What went wrong:|^Caused by:)' gradle-debug.log | tail -n 12 | while IFS= read -r line; do
+            grep -Ei '(^e: |error:|^> Task .* FAILED|^FAILURE:|^Execution failed for task|^\* What went wrong:|^Caused by:)' gradle-debug.log | head -n 40 | while IFS= read -r line; do
               line=${line//'%'/'%25'}
               line=${line//$'\r'/'%0D'}
               line=${line//$'\n'/'%0A'}
