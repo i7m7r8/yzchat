@@ -2,6 +2,8 @@ package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import org.yzchat.data.dao.ContactDao
@@ -70,7 +72,7 @@ private fun ContactEntity.toContact(): Contact {
         alias = alias,
         isOnline = isOnline,
         lastSeen = lastSeen?.toInstant(TimeZone.UTC)?.toEpochMilliseconds(),
-        capabilities = capabilities?.let { PeerCapabilities.fromJsonString(it) } ?: PeerCapabilities(
+        capabilities = capabilities?.let { peerCapabilitiesFromJsonString(it) } ?: PeerCapabilities(
             supportsVoice = true,
             supportsVideo = true,
             supportsScreenShare = true,
@@ -95,6 +97,6 @@ private fun PeerCapabilities.toJsonString(): String {
     return kotlinx.serialization.json.Json.encodeToString(this)
 }
 
-private fun PeerCapabilities.fromJsonString(json: String): PeerCapabilities {
+private fun peerCapabilitiesFromJsonString(json: String): PeerCapabilities {
     return kotlinx.serialization.json.Json.decodeFromString(json)
 }

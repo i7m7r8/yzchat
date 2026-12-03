@@ -2,6 +2,9 @@ package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
 import org.yzchat.data.dao.SettingsDao
 import org.yzchat.data.entity.EncryptionKeyPairEntity
 import org.yzchat.data.entity.IdentityEntity
@@ -83,7 +86,7 @@ class SettingsRepository @Inject constructor(
     }
 
     suspend fun cleanupExpiredKeyBundles() {
-        val now = kotlinx.datetime.kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC).toString()
+        val now = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC).toString()
         settingsDao.deleteExpiredKeyBundles(now)
     }
 
