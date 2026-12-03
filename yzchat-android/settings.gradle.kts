@@ -18,4 +18,4 @@ rootProject.name = "yzchat"
 
 include(":app")
 include(":yzchat-ffi")
-project(":yzchat-ffi").projectDir = file("../yzchat-ffi")
+project(":yzchat-ffi").projectDir = file("../crates/yzchat-ffi")
