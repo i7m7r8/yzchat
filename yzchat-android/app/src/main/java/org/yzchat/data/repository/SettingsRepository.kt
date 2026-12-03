@@ -8,10 +8,10 @@ import org.yzchat.data.entity.IdentityEntity
 import org.yzchat.data.entity.KeyBundleEntity
 import org.yzchat.data.entity.PreKeyEntity
 import org.yzchat.data.entity.SettingsEntity
-import org.yzchat.ffi.IdentityPublicKey
-import org.yzchat.ffi.IdentitySecretKey
-import org.yzchat.ffi.KeyBundle
-import org.yzchat.ffi.PreKey
+import org.yzchat.model.IdentityPublicKey
+import org.yzchat.model.IdentitySecretKey
+import org.yzchat.model.KeyBundle
+import org.yzchat.model.PreKey
 import javax.inject.Inject
 import javax.inject.Singleton
 
