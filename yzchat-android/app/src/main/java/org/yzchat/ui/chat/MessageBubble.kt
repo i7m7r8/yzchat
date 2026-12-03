@@ -78,7 +78,7 @@ fun MessageBubble(message: MessageItem) {
         androidx.compose.material3.MaterialTheme.colorScheme.onSurface
     }
     val timeColor = if (isOutgoing) {
-        androidx.compose.material3.MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.6)
+        androidx.compose.material3.MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.6f)
     } else {
         androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -132,7 +132,7 @@ fun MessageBubble(message: MessageItem) {
                             text = message.senderName,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
-                            color = textColor.copy(alpha = 0.8)
+                            color = textColor.copy(alpha = 0.8f)
                         )
                         androidx.compose.foundation.layout.Spacer(modifier = Modifier.height(2.dp))
                     }
@@ -153,10 +153,10 @@ fun MessageBubble(message: MessageItem) {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(16f / 9f)
-                                    .background(Color.Gray.copy(alpha = 0.3))
+                                    .background(Color.Gray.copy(alpha = 0.3f))
                                     .clip(RoundedCornerShape(8.dp))
                             ) {
-                                Icon(Icons.Default.Image, contentDescription = "Image", tint = textColor.copy(alpha = 0.5), modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center))
+                                Icon(Icons.Default.Image, contentDescription = "Image", tint = textColor.copy(alpha = 0.5f), modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center))
                             }
                         }
                         MessageType.Video -> {
@@ -164,10 +164,10 @@ fun MessageBubble(message: MessageItem) {
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(16f / 9f)
-                                    .background(Color.Gray.copy(alpha = 0.3))
+                                    .background(Color.Gray.copy(alpha = 0.3f))
                                     .clip(RoundedCornerShape(8.dp))
                             ) {
-                                Icon(Icons.Default.Videocam, contentDescription = "Video", tint = textColor.copy(alpha = 0.5), modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center))
+                                Icon(Icons.Default.Videocam, contentDescription = "Video", tint = textColor.copy(alpha = 0.5f), modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center))
                             }
                         }
                         MessageType.File -> {
@@ -178,7 +178,7 @@ fun MessageBubble(message: MessageItem) {
                                 Icon(Icons.Default.AttachFile, contentDescription = "File", tint = textColor, modifier = Modifier.padding(end = 8.dp))
                                 Column {
                                     Text(text = message.text, fontSize = 14.sp, color = textColor)
-                                    Text(text = message.fileInfo ?: "", fontSize = 12.sp, color = textColor.copy(alpha = 0.7))
+                                    Text(text = message.fileInfo ?: "", fontSize = 12.sp, color = textColor.copy(alpha = 0.7f))
                                 }
                             }
                         }
@@ -193,7 +193,7 @@ fun MessageBubble(message: MessageItem) {
                                     modifier = Modifier
                                         .width(120.dp)
                                         .height(32.dp)
-                                        .background(textColor.copy(alpha = 0.2))
+                                        .background(textColor.copy(alpha = 0.2f))
                                         .clip(RoundedCornerShape(16.dp))
                                 )
                                 Text(text = message.voiceDuration ?: "0:00", fontSize = 14.sp, color = textColor, modifier = Modifier.padding(start = 8.dp))
