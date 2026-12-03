@@ -38,7 +38,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.drawscope.drawCircle
-import androidx.compose.ui.unit.px
 
 @Composable
 fun WelcomeScreen(onGetStarted: () -> Unit) {
