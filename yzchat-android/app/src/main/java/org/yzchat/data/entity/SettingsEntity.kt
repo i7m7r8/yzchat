@@ -2,6 +2,7 @@ package org.yzchat.data.entity
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.datetime.LocalDateTime
 
 @Entity(tableName = "settings")
@@ -9,7 +10,7 @@ data class SettingsEntity(
     @PrimaryKey
     val key: String,
     val value: String,
-    val updatedAt: LocalDateTime = LocalDateTime.now()
+    val updatedAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
 
 @Entity(tableName = "key_bundles", primaryKeys = ["identityKey"])
@@ -17,7 +18,7 @@ data class KeyBundleEntity(
     @PrimaryKey
     val identityKey: String, // Hex-encoded IdentityPublicKey bytes
     val bundleJson: String, // JSON-serialized KeyBundle
-    val fetchedAt: LocalDateTime = LocalDateTime.now(),
+    val fetchedAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC),
     val expiresAt: LocalDateTime? = null
 )
 
@@ -27,7 +28,7 @@ data class PreKeyEntity(
     val keyId: Long,
     val keyJson: String, // JSON-serialized PreKey
     val isUsed: Boolean = false,
-    val createdAt: LocalDateTime = LocalDateTime.now()
+    val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
 
 @Entity(tableName = "identity")
@@ -35,7 +36,7 @@ data class IdentityEntity(
     @PrimaryKey
     val id: Int = 1, // Singleton
     val secretKeyJson: String, // JSON-serialized IdentitySecretKey
-    val createdAt: LocalDateTime = LocalDateTime.now()
+    val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
 
 @Entity(tableName = "encryption_key_pair")
@@ -43,5 +44,5 @@ data class EncryptionKeyPairEntity(
     @PrimaryKey
     val id: Int = 1, // Singleton
     val keypairJson: String, // JSON-serialized HybridKemKeypair (secret part)
-    val createdAt: LocalDateTime = LocalDateTime.now()
+    val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )

@@ -83,7 +83,7 @@ class SettingsRepository @Inject constructor(
     }
 
     suspend fun cleanupExpiredKeyBundles() {
-        val now = kotlinx.datetime.LocalDateTime.now().toString()
+        val now = kotlinx.datetime.kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC).toString()
         settingsDao.deleteExpiredKeyBundles(now)
     }
 
