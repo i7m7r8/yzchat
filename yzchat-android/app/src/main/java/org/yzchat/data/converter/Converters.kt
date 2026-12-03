@@ -11,8 +11,6 @@ import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import org.yzchat.data.entity.MessageType
 import org.yzchat.data.entity.MessageStatus
-import org.yzchat.data.entity.CallType
-import org.yzchat.data.entity.CallState
 import org.yzchat.data.entity.GroupRole
 import org.yzchat.model.IdentityPublicKey
 import org.yzchat.model.EncryptionPublicKey
@@ -25,7 +23,7 @@ class Converters {
 
     @TypeConverter
     fun fromLocalDateTime(dateTime: LocalDateTime?): Long? {
-        return dateTime?.toInstant(TimeZone.UTC)?.epochMilliseconds
+        return dateTime?.toInstant(TimeZone.UTC)?.toEpochMilliseconds()
     }
 
     @TypeConverter
@@ -44,18 +42,6 @@ class Converters {
 
     @TypeConverter
     fun toMessageStatus(name: String?): MessageStatus? = name?.let { MessageStatus.valueOf(it) }
-
-    @TypeConverter
-    fun fromCallType(type: CallType?): String? = type?.name
-
-    @TypeConverter
-    fun toCallType(name: String?): CallType? = name?.let { CallType.valueOf(it) }
-
-    @TypeConverter
-    fun fromCallState(state: CallState?): String? = state?.name
-
-    @TypeConverter
-    fun toCallState(name: String?): CallState? = name?.let { CallState.valueOf(it) }
 
     @TypeConverter
     fun fromGroupRole(role: GroupRole?): String? = role?.name
