@@ -389,5 +389,5 @@ fun getAvatarColor(name: String): Color {
   Color(0xFF4ECDC4), Color(0xFF45B7D1), Color(0xFF96CEB4),
   Color(0xFFFFEAA7), Color(0xFFDDA0DD), Color(0xFF98D8C8),
  )
- colors[name.hashCode().absoluteValue % colors.size]
+ return colors[(name.hashCode() and Int.MAX_VALUE) % colors.size]
 }
