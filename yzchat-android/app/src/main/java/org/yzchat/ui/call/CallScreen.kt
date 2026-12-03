@@ -106,7 +106,7 @@ fun CallScreen(
          fontSize = 48.sp,
          fontWeight = FontWeight.Bold,
          color = Color.White,
-         textAlign = androidx.compose.ui.text.TextAlign.Center,
+         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
          modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center)
         )
        }
@@ -165,7 +165,7 @@ fun CallScreen(
         fontSize = 64.sp,
         fontWeight = FontWeight.Bold,
         color = Color.White,
-        textAlign = androidx.compose.ui.text.TextAlign.Center,
+        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center)
        )
       }
@@ -354,7 +354,7 @@ fun ControlButton(
    fontSize = 11.sp,
    color = androidx.compose.material3.MaterialTheme.colorScheme.onSurface,
    maxLines = 1,
-   overflow = androidx.compose.ui.text.TextOverflow.Ellipsis
+   overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
   )
  }
 }
@@ -373,13 +373,13 @@ enum class CallState {
 
 fun CallState.getDisplayName(): String {
  return when (this) {
-  Connecting -> "Connecting..."
-  Ringing -> "Ringing..."
-  Connected -> "Connected"
-  Holding -> "On hold"
-  Ending -> "Ending..."
-  Ended -> "Ended"
-  Failed -> "Failed"
+  CallState.Connecting -> "Connecting..."
+  CallState.Ringing -> "Ringing..."
+  CallState.Connected -> "Connected"
+  CallState.Holding -> "On hold"
+  CallState.Ending -> "Ending..."
+  CallState.Ended -> "Ended"
+  CallState.Failed -> "Failed"
  }
 }
 
