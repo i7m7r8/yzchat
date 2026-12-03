@@ -3,8 +3,8 @@ package org.yzchat.data.entity
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import kotlinx.datetime.LocalDateTime
-import org.yzchat.ffi.IdentityPublicKey
-import org.yzchat.ffi.PeerCapabilities
+import org.yzchat.model.IdentityPublicKey
+import org.yzchat.model.PeerCapabilities
 
 @Entity(tableName = "contacts", primaryKeys = ["identityKey"])
 data class ContactEntity(

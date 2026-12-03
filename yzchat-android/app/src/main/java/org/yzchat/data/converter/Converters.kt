@@ -1,9 +1,11 @@
 package org.yzchat.data.converter
 
 import androidx.room.TypeConverter
+import kotlinx.datetime.Instant
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
-import kotlinx.datetime.format.DateTimeFormatter
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -12,12 +14,12 @@ import org.yzchat.data.entity.MessageStatus
 import org.yzchat.data.entity.CallType
 import org.yzchat.data.entity.CallState
 import org.yzchat.data.entity.GroupRole
-import org.yzchat.ffi.IdentityPublicKey
-import org.yzchat.ffi.EncryptionPublicKey
-import org.yzchat.ffi.PreKey
-import org.yzchat.ffi.SignedPreKey
-import org.yzchat.ffi.KeyBundle
-import org.yzchat.ffi.PeerCapabilities
+import org.yzchat.model.IdentityPublicKey
+import org.yzchat.model.EncryptionPublicKey
+import org.yzchat.model.PreKey
+import org.yzchat.model.SignedPreKey
+import org.yzchat.model.KeyBundle
+import org.yzchat.model.PeerCapabilities
 
 class Converters {
 
@@ -28,7 +30,7 @@ class Converters {
 
     @TypeConverter
     fun toLocalDateTime(millis: Long?): LocalDateTime? {
-        return millis?.let { LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(it), TimeZone.UTC) }
+        return millis?.let { Instant.fromEpochMilliseconds(it).toLocalDateTime(TimeZone.UTC) }
     }
 
     @TypeConverter
@@ -105,9 +107,10 @@ class Converters {
 }
 
 private fun ByteArray.toHexString(): String {
-    return joinToString("") { "%02X".format(it) }
+    return joinToString("") { "%02X".format(it.toInt() and 0xFF) }
 }
 
 private fun String.hexToByteArray(): ByteArray {
+    require(length % 2 == 0) { "Hex string must have an even length" }
     return chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 }

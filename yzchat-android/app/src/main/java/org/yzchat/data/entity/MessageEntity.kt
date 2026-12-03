@@ -5,7 +5,7 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import kotlinx.datetime.LocalDateTime
-import org.yzchat.ffi.IdentityPublicKey
+import org.yzchat.model.IdentityPublicKey
 
 @Entity(
     tableName = "messages",

@@ -3,7 +3,8 @@ package org.yzchat.data.entity
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import kotlinx.datetime.LocalDateTime
-import org.yzchat.ffi.IdentityPublicKey
+import kotlinx.serialization.Serializable
+import org.yzchat.model.IdentityPublicKey
 
 @Entity(tableName = "groups")
 data class GroupEntity(
@@ -29,6 +30,7 @@ data class GroupMemberEntity(
     val invitedBy: String? = null
 )
 
+@Serializable
 enum class GroupRole {
     Owner, Admin, Member
 }
