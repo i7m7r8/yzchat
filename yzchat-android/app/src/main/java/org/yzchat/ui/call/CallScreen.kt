@@ -49,7 +49,6 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.drawscope.drawCircle
 
 @Composable
 fun CallScreen(
@@ -122,7 +121,7 @@ fun CallScreen(
        Text(
         text = callState.getDisplayName(),
         fontSize = 16.sp,
-        color = Color.White.copy(alpha = 0.8)
+        color = Color.White.copy(alpha = 0.8f)
        )
       }
      }
@@ -200,7 +199,7 @@ fun CallScreen(
    Row(
     modifier = Modifier
      .fillMaxWidth()
-     .padding(bottom = 48.dp, horizontal = 32.dp),
+     .padding(start = 32.dp, end = 32.dp, bottom = 48.dp),
     horizontalArrangement = Arrangement.SpaceEvenly,
     verticalAlignment = Alignment.CenterVertically
    ) {
@@ -245,7 +244,7 @@ fun CallScreen(
    Row(
     modifier = Modifier
      .fillMaxWidth()
-     .padding(bottom = 48.dp, horizontal = 32.dp),
+     .padding(start = 32.dp, end = 32.dp, bottom = 48.dp),
     horizontalArrangement = Arrangement.SpaceEvenly,
     verticalAlignment = Alignment.CenterVertically
    ) {
@@ -324,7 +323,7 @@ fun ControlButton(
     color = if (isActive) {
      androidx.compose.material3.MaterialTheme.colorScheme.primary
     } else {
-     androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8)
+     androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
     },
     shape = CircleShape
    ),
@@ -337,7 +336,7 @@ fun ControlButton(
      containerColor = if (isActive) {
       androidx.compose.material3.MaterialTheme.colorScheme.primary
      } else {
-      androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8)
+      androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
      },
      contentColor = if (isActive) {
       androidx.compose.material3.MaterialTheme.colorScheme.onPrimary
