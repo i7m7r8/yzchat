@@ -55,7 +55,6 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.drawscope.drawCircle
 
 @Composable
 fun SettingsScreen(onBackClick: () -> Unit) {
@@ -222,7 +221,7 @@ fun SettingsSection(title: String, content: @Composable () -> Unit) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
-            color = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3),
+            color = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
             tonalElevation = 0.dp
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
@@ -267,7 +266,7 @@ fun SettingItem(
             )
         },
         colors = ListItemDefaults.listItemColors(
-            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3)
+            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
         )
     )
 }
