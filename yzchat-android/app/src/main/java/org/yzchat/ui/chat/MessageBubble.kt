@@ -113,9 +113,11 @@ fun MessageBubble(message: MessageItem) {
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
             Surface(
-                shape = RoundedCornerShape(16.dp).copy(
-                    bottomLeft = if (isOutgoing) 16.dp else 0.dp,
-                    bottomRight = if (isOutgoing) 0.dp else 16.dp
+                shape = RoundedCornerShape(
+                    topStart = 16.dp,
+                    topEnd = 16.dp,
+                    bottomStart = if (isOutgoing) 16.dp else 0.dp,
+                    bottomEnd = if (isOutgoing) 0.dp else 16.dp
                 ),
                 color = bubbleColor,
                 modifier = Modifier
