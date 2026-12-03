@@ -60,7 +60,7 @@ interface SettingsDao {
     suspend fun deleteUsedPreKeys()
 
     @Query("SELECT COUNT(*) FROM pre_keys WHERE isUsed = 0")
-    suspend fun countUnusedPreKeys(): Int
+    fun countUnusedPreKeys(): Flow<Int>
 
     // Identity
     @Insert(onConflict = OnConflictStrategy.REPLACE)
