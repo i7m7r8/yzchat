@@ -145,7 +145,25 @@ jobs:
         run: |
           cd yzchat-android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon -x lint
+          set +e
+          ./gradlew assembleDebug --no-daemon -x lint --stacktrace > gradle-debug.log 2>&1
+          result=$?
+          cat gradle-debug.log
+          if [ "$result" -ne 0 ]; then
+            {
+              echo "## Android debug build failure"
+              echo '```text'
+              tail -n 60 gradle-debug.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '(^e: |^> Task .* FAILED|^FAILURE:|^Execution failed for task|^\* What went wrong:|^Caused by:)' gradle-debug.log | tail -n 12 | while IFS= read -r line; do
+              line=${line//'%'/'%25'}
+              line=${line//$'\r'/'%0D'}
+              line=${line//$'\n'/'%0A'}
+              echo "::error title=Gradle debug build::$line"
+            done
+            exit "$result"
+          fi
 
       - name: Build Android App (Release)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
