@@ -186,4 +186,3 @@ fun MainScreen(
         }
     }
 }
-
