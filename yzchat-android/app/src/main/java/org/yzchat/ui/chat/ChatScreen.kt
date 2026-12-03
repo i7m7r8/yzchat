@@ -161,7 +161,7 @@ fun ChatScreen(
             }
 
             Divider(
-                color = androidx.compose.material3.MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3)
+                color = androidx.compose.material3.MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
             )
 
             // Input area
@@ -213,9 +213,9 @@ fun MessageInput(
             singleLine = false,
             maxLines = 5,
             colors = androidx.compose.material3.TextFieldDefaults.textFieldColors(
-                containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5),
+                containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                 focusedContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant,
-                unfocusedContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5)
+                unfocusedContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
             ),
             shape = RoundedCornerShape(24.dp)
         )
