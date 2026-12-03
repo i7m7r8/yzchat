@@ -1,10 +1,9 @@
 package org.yzchat.navigation
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavGraphBuilder
+import org.yzchat.YzchatViewModel
+import org.yzchat.ui.call.CallType
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import org.yzchat.ui.call.CallScreen
@@ -41,7 +40,7 @@ fun AppNavHost() {
             route = "chat/{contactName}",
             arguments = listOf(androidx.navigation.navArgument("contactName") { type = androidx.navigation.NavType.StringType })
         ) { backStackEntry ->
-            val contactName = backStackEntry.getString() ?: ""
+            val contactName = backStackEntry.arguments?.getString("contactName") ?: ""
             ChatScreen(
                 contactName = contactName,
                 onBackClick = { navController.popBackStack() },
@@ -58,8 +57,8 @@ fun AppNavHost() {
                 androidx.navigation.navArgument("callType") { type = androidx.navigation.NavType.StringType }
             )
         ) { backStackEntry ->
-            val contactName = backStackEntry.getString() ?: ""
-            val callTypeStr = backStackEntry.getString() ?: "voice"
+            val contactName = backStackEntry.arguments?.getString("contactName") ?: ""
+            val callTypeStr = backStackEntry.arguments?.getString("callType") ?: "voice"
             val callType = if (callTypeStr == "video") CallType.Video else CallType.Voice
             CallScreen(
                 contactName = contactName,
@@ -81,5 +80,3 @@ fun AppNavHost() {
         }
     }
 }
-
-enum class CallType { Voice, Video }
