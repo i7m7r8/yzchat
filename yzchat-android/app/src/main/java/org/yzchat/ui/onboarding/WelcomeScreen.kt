@@ -169,7 +169,7 @@ fun FeatureRow(
 
         Column(
             modifier = Modifier.weight(1f),
-            crossAxisAlignment = Alignment.Start
+            horizontalAlignment = Alignment.Start
         ) {
             Text(
                 text = title,
