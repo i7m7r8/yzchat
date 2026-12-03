@@ -110,7 +110,7 @@ fun MessageBubble(message: MessageItem) {
         }
 
         Column(
-            crossAxisAlignment = if (isOutgoing) Alignment.End else Alignment.Start
+            horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
             Surface(
                 shape = RoundedCornerShape(16.dp).copy(
