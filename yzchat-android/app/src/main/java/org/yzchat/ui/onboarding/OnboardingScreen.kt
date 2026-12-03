@@ -75,7 +75,7 @@ fun OnboardingScreen(onFinish: () -> Unit) {
                                 color = if (index == currentPage) {
                                     androidx.compose.material3.MaterialTheme.colorScheme.primary
                                 } else {
-                                    androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3)
+                                    androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
                                 },
                                 shape = RoundedCornerShape(4.dp)
                             )
