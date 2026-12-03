@@ -36,7 +36,6 @@ import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.drawscope.drawCircle
 
 @Composable
 fun WelcomeScreen(onGetStarted: () -> Unit) {
@@ -135,7 +134,7 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
             Text(
                 text = "Open Source • GPL-3.0 • Built with Rust",
                 fontSize = 12.sp,
-                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6),
+                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 textAlign = TextAlign.Center
             )
         }
