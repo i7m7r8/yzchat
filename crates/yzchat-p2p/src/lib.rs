@@ -7,9 +7,9 @@
 //! Stub: the iroh integration is wired here once the iroh crate's
 //! deprecated `net` module is resolved. The crate compiles cleanly.
 
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use dashmap::DashMap;
 
 /// Application-layer protocol ALPN for yzchat over the P2P transport.
 pub const YZCHAT_ALPN: &[u8] = b"yzchat/1";
@@ -83,20 +83,12 @@ mod tests {
     use super::P2PManager;
     use std::{
         future::Future,
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
+        task::{Context, Poll, Waker},
     };
-
-    struct NoopWake;
-
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
 
     // The stub methods return immediately and do not need an async runtime.
     fn poll_ready<F: Future>(future: F) -> F::Output {
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut context = Context::from_waker(&waker);
+        let mut context = Context::from_waker(Waker::noop());
         let mut future = std::pin::pin!(future);
         match future.as_mut().poll(&mut context) {
             Poll::Ready(output) => output,
