@@ -64,6 +64,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.style.TextOverflow
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     contactName: String,
@@ -181,6 +182,7 @@ fun ChatScreen(
     }
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun MessageInput(
     messageText: String,
@@ -213,9 +215,7 @@ fun MessageInput(
             singleLine = false,
             maxLines = 5,
             colors = androidx.compose.material3.TextFieldDefaults.textFieldColors(
-                containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                focusedContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant,
-                unfocusedContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
             ),
             shape = RoundedCornerShape(24.dp)
         )
@@ -271,5 +271,5 @@ fun getAvatarColor(name: String): Color {
         Color(0xFF4ECDC4), Color(0xFF45B7D1), Color(0xFF96CEB4),
         Color(0xFFFFEAA7), Color(0xFFDDA0DD), Color(0xFF98D8C8),
     )
-    colors[name.hashCode().absoluteValue % colors.size]
+    return colors[(name.hashCode() and Int.MAX_VALUE) % colors.size]
 }
