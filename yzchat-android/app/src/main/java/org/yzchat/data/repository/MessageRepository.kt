@@ -1,9 +1,18 @@
 package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import org.yzchat.data.dao.MessageDao
 import org.yzchat.data.entity.MessageEntity
-import org.yzchat.ffi.Message
+import org.yzchat.data.entity.MessageStatus
+import org.yzchat.model.Message
+import org.yzchat.model.MessageType
+import org.yzchat.data.entity.MessageType as StoredMessageType
+import org.yzchat.model.IdentityPublicKey
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -52,19 +61,18 @@ private fun Message.toEntity(): MessageEntity {
         senderKey = sender.toHexString(),
         content = content,
         messageType = when (messageType) {
-            MessageType.Text -> MessageType.Text
-            MessageType.Image -> MessageType.Image
-            MessageType.Video -> MessageType.Video
-            MessageType.File -> MessageType.File
-            MessageType.Voice -> MessageType.Voice
-            MessageType.Call -> MessageType.Call
-            MessageType.GroupMessage -> MessageType.Text
-            else -> MessageType.Text
+            MessageType.Text -> StoredMessageType.Text
+            MessageType.Image -> StoredMessageType.Image
+            MessageType.Video -> StoredMessageType.Video
+            MessageType.File -> StoredMessageType.File
+            MessageType.Voice -> StoredMessageType.Voice
+            MessageType.Call -> StoredMessageType.Call
+            MessageType.GroupMessage -> StoredMessageType.Text
         },
-        timestamp = kotlinx.datetime.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(timestamp)),
+        timestamp = Instant.fromEpochMilliseconds(timestamp).toLocalDateTime(TimeZone.UTC),
         isRead = isRead,
         isDelivered = isDelivered,
-        isOutgoing = sender == getCurrentIdentity(), // Simplified
+        isOutgoing = sender.toHexString() == getCurrentIdentity(), // Simplified
         status = when {
             isRead -> MessageStatus.Read
             isDelivered -> MessageStatus.Delivered
@@ -80,18 +88,18 @@ private fun MessageEntity.toMessage(): Message {
     return Message(
         id = id,
         conversationId = conversationId,
-        sender = IdentityPublicKey.fromHexString(senderKey),
+        sender = identityPublicKeyFromHexString(senderKey),
         content = content,
         messageType = when (messageType) {
-            MessageType.Text -> MessageType.Text
-            MessageType.Image -> MessageType.Image
-            MessageType.Video -> MessageType.Video
-            MessageType.File -> MessageType.File
-            MessageType.Voice -> MessageType.Voice
-            MessageType.Call -> MessageType.Call
+            StoredMessageType.Text -> MessageType.Text
+            StoredMessageType.Image -> MessageType.Image
+            StoredMessageType.Video -> MessageType.Video
+            StoredMessageType.File -> MessageType.File
+            StoredMessageType.Voice -> MessageType.Voice
+            StoredMessageType.Call -> MessageType.Call
             else -> MessageType.Text
         },
-        timestamp = timestamp.toInstant().epochMilliseconds,
+        timestamp = timestamp.toInstant(TimeZone.UTC).toEpochMilliseconds(),
         isRead = isRead,
         isDelivered = isDelivered,
         attachments = attachments?.let { kotlinx.serialization.json.Json.decodeFromString(it) } ?: emptyList()
@@ -102,7 +110,8 @@ private fun IdentityPublicKey.toHexString(): String {
     return bytes.joinToString("") { "%02X".format(it) }
 }
 
-private fun IdentityPublicKey.fromHexString(hex: String): IdentityPublicKey {
+private fun identityPublicKeyFromHexString(hex: String): IdentityPublicKey {
+    require(hex.length % 2 == 0) { "Identity public key hex must have an even length" }
     return IdentityPublicKey(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
 }
 
