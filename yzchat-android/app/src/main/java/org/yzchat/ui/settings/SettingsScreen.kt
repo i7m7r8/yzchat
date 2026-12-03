@@ -217,7 +217,7 @@ fun SettingsSection(title: String, content: @Composable () -> Unit) {
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 8.dp, start = 4.dp)
+            modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)
         )
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -266,7 +266,7 @@ fun SettingItem(
                 tint = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
             )
         },
-        colors = ListItemDefaults.listItemColors(
+        colors = ListItemDefaults.colors(
             containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
         )
     )
