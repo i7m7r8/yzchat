@@ -37,21 +37,11 @@ object DatabaseModule {
     @Provides
     fun provideGroupDao(database: YzchatDatabase) = database.groupDao()
 
-    @Provides
-    fun provideGroupMemberDao(database: YzchatDatabase) = database.groupMemberDao()
 
     @Provides
     fun provideSettingsDao(database: YzchatDatabase) = database.settingsDao()
 
-    @Provides
-    fun provideKeyBundleDao(database: YzchatDatabase) = database.keyBundleDao()
 
-    @Provides
-    fun providePreKeyDao(database: YzchatDatabase) = database.preKeyDao()
 
-    @Provides
-    fun provideIdentityDao(database: YzchatDatabase) = database.identityDao()
 
-    @Provides
-    fun provideEncryptionKeyPairDao(database: YzchatDatabase) = database.encryptionKeyPairDao()
 }
