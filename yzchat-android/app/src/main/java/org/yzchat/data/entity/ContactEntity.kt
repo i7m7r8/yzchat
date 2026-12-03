@@ -7,7 +7,7 @@ import kotlinx.datetime.LocalDateTime
 import org.yzchat.model.IdentityPublicKey
 import org.yzchat.model.PeerCapabilities
 
-@Entity(tableName = "contacts", primaryKeys = ["identityKey"])
+@Entity(tableName = "contacts")
 data class ContactEntity(
     @PrimaryKey
     val identityKey: String, // Hex-encoded IdentityPublicKey bytes

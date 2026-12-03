@@ -13,7 +13,7 @@ data class SettingsEntity(
     val updatedAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
 
-@Entity(tableName = "key_bundles", primaryKeys = ["identityKey"])
+@Entity(tableName = "key_bundles")
 data class KeyBundleEntity(
     @PrimaryKey
     val identityKey: String, // Hex-encoded IdentityPublicKey bytes
@@ -22,7 +22,7 @@ data class KeyBundleEntity(
     val expiresAt: LocalDateTime? = null
 )
 
-@Entity(tableName = "pre_keys", primaryKeys = ["keyId"])
+@Entity(tableName = "pre_keys")
 data class PreKeyEntity(
     @PrimaryKey(autoGenerate = false)
     val keyId: Long,

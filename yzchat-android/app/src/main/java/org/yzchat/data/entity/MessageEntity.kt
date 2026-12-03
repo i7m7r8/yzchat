@@ -10,7 +10,6 @@ import org.yzchat.model.IdentityPublicKey
 
 @Entity(
     tableName = "messages",
-    primaryKeys = ["id"],
     foreignKeys = [
         ForeignKey(
             entity = ConversationEntity::class,
