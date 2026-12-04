@@ -2,7 +2,6 @@ package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 import org.yzchat.data.dao.SettingsDao
@@ -75,22 +74,39 @@ class SettingsRepository @Inject constructor(
     }
 
     // Key Bundles
-    suspend fun saveKeyBundle(identity: IdentityPublicKey, bundle: KeyBundle) {
+    suspend fun saveKeyBundle(
+        identity: IdentityPublicKey,
+        bundle: KeyBundle,
+        expiresAtEpochMillis: Long? = null
+    ) {
         val identityHex = identity.toHexString()
         val json = kotlinx.serialization.json.Json.encodeToString(bundle)
         val encrypted = secretCipher.encrypt(SecretStorageScopes.keyBundle(identityHex), json)
         settingsDao.insertKeyBundle(KeyBundleEntity(
             identityKey = identityHex,
-            bundleJson = encrypted
+            bundleJson = encrypted,
+            expiresAt = expiresAtEpochMillis
         ))
     }
 
     suspend fun loadKeyBundle(identity: IdentityPublicKey): KeyBundle? {
         val identityHex = identity.toHexString()
-        return settingsDao.getKeyBundle(identityHex)?.let { entity ->
-            val json = secretCipher.decrypt(SecretStorageScopes.keyBundle(identityHex), entity.bundleJson)
-            kotlinx.serialization.json.Json.decodeFromString(json)
+        val entity = settingsDao.getKeyBundle(identityHex) ?: return null
+        val now = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
+        if (isKeyBundleExpired(entity.expiresAt, now)) {
+            settingsDao.deleteExpiredKeyBundle(identityHex, now)
+            return null
         }
+
+        val json = secretCipher.decrypt(SecretStorageScopes.keyBundle(identityHex), entity.bundleJson)
+        val bundle = kotlinx.serialization.json.Json.decodeFromString<KeyBundle>(json)
+        // Do not return a cache entry that expired while decrypting/decoding it.
+        val checkedAt = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
+        if (isKeyBundleExpired(entity.expiresAt, checkedAt)) {
+            settingsDao.deleteExpiredKeyBundle(identityHex, checkedAt)
+            return null
+        }
+        return bundle
     }
 
     suspend fun deleteKeyBundle(identity: IdentityPublicKey) {
@@ -98,7 +114,7 @@ class SettingsRepository @Inject constructor(
     }
 
     suspend fun cleanupExpiredKeyBundles() {
-        val now = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC).toString()
+        val now = kotlinx.datetime.Clock.System.now().toEpochMilliseconds()
         settingsDao.deleteExpiredKeyBundles(now)
     }
 
@@ -121,12 +137,11 @@ class SettingsRepository @Inject constructor(
     }
 
     suspend fun consumePreKey(keyId: Int): PreKey? {
-        return settingsDao.getPreKey(keyId.toLong())?.let { entity ->
-            val json = secretCipher.decrypt(SecretStorageScopes.preKey(entity.keyId), entity.keyJson)
-            val preKey = kotlinx.serialization.json.Json.decodeFromString<PreKey>(json)
-            settingsDao.markPreKeyUsed(entity.keyId)
-            preKey
-        }
+        // The DAO atomically claims an unused row before returning its ciphertext. If
+        // decryption or decoding fails, the key stays burned rather than becoming reusable.
+        val entity = settingsDao.consumeUnusedPreKey(keyId.toLong()) ?: return null
+        val json = secretCipher.decrypt(SecretStorageScopes.preKey(entity.keyId), entity.keyJson)
+        return kotlinx.serialization.json.Json.decodeFromString<PreKey>(json)
     }
 
     suspend fun deleteUsedPreKeys() {
@@ -139,3 +154,5 @@ class SettingsRepository @Inject constructor(
 private fun IdentityPublicKey.toHexString(): String {
     return bytes.joinToString("") { "%02X".format(it) }
 }
+internal fun isKeyBundleExpired(expiresAtEpochMillis: Long?, nowEpochMillis: Long): Boolean =
+    expiresAtEpochMillis != null && expiresAtEpochMillis <= nowEpochMillis
