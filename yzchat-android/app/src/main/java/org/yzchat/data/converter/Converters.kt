@@ -12,6 +12,7 @@ import kotlinx.serialization.encodeToString
 import org.yzchat.data.entity.MessageType
 import org.yzchat.data.entity.MessageStatus
 import org.yzchat.data.entity.GroupRole
+import org.yzchat.data.security.EncryptedSecret
 import org.yzchat.model.IdentityPublicKey
 import org.yzchat.model.EncryptionPublicKey
 import org.yzchat.model.PreKey
@@ -90,6 +91,12 @@ class Converters {
 
     @TypeConverter
     fun toByteArray(hex: String?): ByteArray? = hex?.let { it.hexToByteArray() }
+
+    @TypeConverter
+    fun fromEncryptedSecret(secret: EncryptedSecret?): String? = secret?.encoded
+
+    @TypeConverter
+    fun toEncryptedSecret(encoded: String?): EncryptedSecret? = encoded?.let(::EncryptedSecret)
 }
 
 private fun ByteArray.toHexString(): String {
