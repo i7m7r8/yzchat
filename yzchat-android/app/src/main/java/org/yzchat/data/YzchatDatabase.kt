@@ -8,6 +8,7 @@ import androidx.room.TypeConverters
 import org.yzchat.data.dao.*
 import org.yzchat.data.entity.*
 import org.yzchat.data.converter.Converters
+import org.yzchat.data.security.SecretStorageMigration
 
 @Database(
     entities = [
@@ -22,7 +23,7 @@ import org.yzchat.data.converter.Converters
         IdentityEntity::class,
         EncryptionKeyPairEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -44,7 +45,7 @@ abstract class YzchatDatabase : RoomDatabase() {
                     context.applicationContext,
                     YzchatDatabase::class.java,
                     "yzchat.db"
-                ).fallbackToDestructiveMigration().build()
+                ).addMigrations(SecretStorageMigration).build()
                 INSTANCE = instance
                 instance
             }
