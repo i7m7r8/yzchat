@@ -173,21 +173,72 @@ jobs:
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
         timeout-minutes: 30
         run: |
-          set -euo pipefail
-          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name yzchat-api34 \
-            --package "system-images;android-${ANDROID_SDK_VERSION};google_apis;x86_64" \
-            --device pixel_2 --sdcard 512M <<< "no"
+          set -Eeuo pipefail
+          emulator="$ANDROID_HOME/emulator/emulator"
+          avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          avd_name=yzchat-api34
+          system_image="system-images;android-${ANDROID_SDK_VERSION};google_apis;x86_64"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/yzchat-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          emulator_pid=
 
-          "$ANDROID_HOME/emulator/emulator" -avd yzchat-api34 \
-            -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-            -gpu swiftshader_indirect -no-metrics \
-            > "$RUNNER_TEMP/yzchat-emulator.log" 2>&1 &
+          collect_diagnostics() {
+            result=$?
+            if [ "$result" -ne 0 ]; then
+              echo "Instrumentation failed (exit $result); collecting emulator diagnostics."
+              echo "ANDROID_HOME=$ANDROID_HOME"
+              echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
+              echo "Installed emulator packages:"
+              "$sdkmanager" --list_installed 2>&1 | grep -E '(^emulator|^system-images;android-|^platform-tools)' || true
+              echo "AVD files:"
+              find "$ANDROID_AVD_HOME" -maxdepth 2 -type f -print 2>/dev/null || true
+              echo "Available AVDs:"
+              "$emulator" -list-avds 2>&1 || true
+              echo "Connected devices:"
+              adb devices -l 2>&1 || true
+              for log in "$RUNNER_TEMP/yzchat-sdkmanager.log" "$RUNNER_TEMP/yzchat-avdmanager.log" "$RUNNER_TEMP/yzchat-emulator.log"; do
+                if [ -f "$log" ]; then
+                  echo "--- $log ---"
+                  tail -n 200 "$log"
+                fi
+              done
+            fi
+            if [ -n "$emulator_pid" ]; then
+              kill "$emulator_pid" 2>/dev/null || true
+            fi
+            return "$result"
+          }
+          trap collect_diagnostics EXIT
+
+          test -x "$emulator"
+          test -x "$avdmanager"
+          test -x "$sdkmanager"
+          "$sdkmanager" --install --sdk_root="$ANDROID_HOME" "$system_image" > "$RUNNER_TEMP/yzchat-sdkmanager.log" 2>&1
+          test -d "$ANDROID_HOME/system-images/android-${ANDROID_SDK_VERSION}/google_apis/x86_64"
+
+          "$avdmanager" create avd --force --name "$avd_name" \
+            --package "$system_image" --device pixel_2 --sdcard 512M \
+            > "$RUNNER_TEMP/yzchat-avdmanager.log" 2>&1 <<< "no"
+          avd_ini="$ANDROID_AVD_HOME/$avd_name.ini"
+          avd_config="$ANDROID_AVD_HOME/$avd_name.avd/config.ini"
+          if [ ! -s "$avd_ini" ] || [ ! -s "$avd_config" ]; then
+            echo "AVD creation did not produce the expected files: $avd_ini and $avd_config" >&2
+            exit 1
+          fi
+          if ! "$emulator" -list-avds | grep -Fxq "$avd_name"; then
+            echo "AVD '$avd_name' is not visible to the emulator from ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >&2
+            exit 1
+          fi
+
+          "$emulator" -avd "$avd_name" -no-window -no-audio -no-boot-anim \
+            -no-snapshot -wipe-data -gpu swiftshader_indirect -no-metrics \
+            -memory 2048 -cores 2 -verbose > "$RUNNER_TEMP/yzchat-emulator.log" 2>&1 &
           emulator_pid=$!
-          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
 
           adb start-server
           if ! timeout 5m adb wait-for-device; then
-            cat "$RUNNER_TEMP/yzchat-emulator.log"
+            echo "Emulator did not connect to adb within five minutes." >&2
             exit 1
           fi
           booted=false
@@ -199,7 +250,7 @@ jobs:
             sleep 5
           done
           if [ "$booted" != true ]; then
-            cat "$RUNNER_TEMP/yzchat-emulator.log"
+            echo "Emulator connected but did not finish booting within five minutes." >&2
             exit 1
           fi
           adb shell settings put global window_animation_scale 0
@@ -207,7 +258,7 @@ jobs:
           adb shell settings put global animator_duration_scale 0
 
           cd yzchat-android
-          ./gradlew connectedDebugAndroidTest --no-daemon --stacktrace
+          ./gradlew connectedDebugAndroidTest --no-daemon --max-workers=2 --stacktrace
 
       - name: Upload Android test diagnostics
         if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')))
@@ -217,7 +268,11 @@ jobs:
           path: |
             yzchat-android/app/build/reports/androidTests/
             yzchat-android/app/build/outputs/androidTest-results/
+            ${{ runner.temp }}/yzchat-sdkmanager.log
+            ${{ runner.temp }}/yzchat-avdmanager.log
             ${{ runner.temp }}/yzchat-emulator.log
+            ${{ runner.temp }}/yzchat-avd/*.ini
+            ${{ runner.temp }}/yzchat-avd/*.avd/config.ini
           if-no-files-found: warn
           retention-days: 7
 
