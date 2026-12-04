@@ -3,6 +3,8 @@ use yzchat_crypto::{sizes, CryptoError, HybridSign, HybridSignKeypair};
 #[test]
 fn versioned_secret_export_round_trips_and_verifies() {
     let keypair = HybridSign::generate().expect("key generation should succeed");
+    assert_eq!(keypair.dilithium_sk.len(), 4032);
+    assert_eq!(keypair.dilithium_sk.len(), sizes::DILITHIUM3_PRIVATE);
     let encoded = keypair.secret_key_bytes().expect("valid key exports");
     assert_eq!(encoded.len(), sizes::HYBRID_SIGN_SECRET_EXPORT);
 
@@ -62,6 +64,17 @@ fn secret_export_rejects_inconsistent_public_and_secret_keys() {
     keypair.dilithium_pk[0] ^= 1;
     assert!(matches!(
         keypair.secret_key_bytes(),
+        Err(CryptoError::InvalidKeyFormat)
+    ));
+}
+
+#[test]
+fn signing_rejects_inconsistent_dilithium_public_and_secret_keys() {
+    let mut keypair = HybridSign::generate().expect("key generation should succeed");
+    keypair.dilithium_pk[0] ^= 1;
+
+    assert!(matches!(
+        HybridSign::sign(&keypair, b"message", b"yzchat/test/v1"),
         Err(CryptoError::InvalidKeyFormat)
     ));
 }
