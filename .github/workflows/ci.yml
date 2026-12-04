@@ -5,7 +5,7 @@ on:
     branches: [main, develop]
     tags: ['v*']
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, ci/android-build-diagnostics]
 
 env:
   CARGO_TERM_COLOR: always
