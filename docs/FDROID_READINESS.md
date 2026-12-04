@@ -1,6 +1,6 @@
 # F-Droid readiness notes
 
-This file records upstream packaging facts observed at `main` commit `bbfdee69bc299072f838cbe0d5c6ba355613ad6d`. It is not an F-Droid build recipe or an inclusion claim. The Fastlane files in this repository provide upstream listing text; an official-repository build entry would still need to be reviewed and added to `fdroiddata`.
+This file records upstream packaging facts observed at `main` commit `201732c` (4 December 2026). It is not an F-Droid build recipe or an inclusion claim. PR #3 has since merged; it added a fail-closed P2P stub, not working transport. The Fastlane files in this repository provide upstream listing text; an official-repository build entry would still need to be reviewed and added to `fdroiddata`.
 
 ## Android package snapshot
 
@@ -22,7 +22,7 @@ The Android module declares AndroidX/Jetpack Compose, Kotlin coroutines, and tes
 - No `Cargo.lock`, Gradle dependency lockfiles, or Gradle dependency-verification metadata are present at this snapshot. Rust dependency versions use ranges; the Android build does not lock the resolved dependency graph.
 - No release tags were present when this snapshot was inspected; the Android manifest version therefore has no observed corresponding upstream tag.
 - CI's Android job uses the Gradle wrapper and installs `cargo-ndk`, Android SDK/NDK, Rust targets, and native system packages. An F-Droid build recipe and a clean isolated source build have not been validated.
-- The open draft PR #3 had successful Rust Check and Android Build checks at its then-current head, but its head is not this `main` snapshot and those CI results do not establish an F-Droid-compatible or reproducible build. Release/nightly checks were skipped.
+- PR #3 is merged. Its Rust Check and Android Build passed at the then-current head; those checks do not establish an F-Droid-compatible or reproducible build. Release/nightly checks were skipped.
 - No APK reproducibility comparison has been performed. F-Droid describes reproducibility as best practice rather than a general inclusion requirement; its source-build and licensing requirements still need to be met.
 
 ## Official guidance
