@@ -46,6 +46,9 @@ pub enum CryptoError {
     #[error("Noise protocol error: {0}")]
     NoiseError(#[from] snow::Error),
 
+    #[error("Noise transport is unavailable until a real two-peer authenticated handshake is implemented")]
+    NoiseTransportUnavailable,
+
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
 
