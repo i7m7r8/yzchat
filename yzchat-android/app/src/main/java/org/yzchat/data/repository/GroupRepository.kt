@@ -1,13 +1,18 @@
 package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import org.yzchat.data.dao.GroupDao
 import org.yzchat.data.entity.GroupEntity
 import org.yzchat.data.entity.GroupMemberEntity
-import org.yzchat.ffi.Group
-import org.yzchat.ffi.GroupMember
-import org.yzchat.ffi.GroupRole
-import org.yzchat.ffi.IdentityPublicKey
+import org.yzchat.model.Group
+import org.yzchat.model.GroupMember
+import org.yzchat.model.GroupRole
+import org.yzchat.model.IdentityPublicKey
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -19,7 +24,7 @@ class GroupRepository @Inject constructor(
     suspend fun createGroup(group: Group) {
         val entity = group.toEntity()
         groupDao.insert(entity)
-        groupDao.insertMembers(entity.members)
+        groupDao.insertMembers(group.members.map { it.toEntity(group.id) })
     }
 
     suspend fun joinGroup(groupId: String, member: GroupMember) {
@@ -51,23 +56,23 @@ private fun GroupEntity.toGroup(): Group {
     return Group(
         id = id,
         name = name,
-        creator = IdentityPublicKey.fromHexString(creatorKey),
+        creator = identityPublicKeyFromHexString(creatorKey),
         members = emptyList(), // Loaded separately
-        createdAt = createdAt.toInstant().epochMilliseconds,
-        updatedAt = updatedAt.toInstant().epochMilliseconds
+        createdAt = createdAt.toInstant(TimeZone.UTC).toEpochMilliseconds(),
+        updatedAt = updatedAt.toInstant(TimeZone.UTC).toEpochMilliseconds()
     )
 }
 
 private fun GroupMemberEntity.toGroupMember(): GroupMember {
     return GroupMember(
-        identity = IdentityPublicKey.fromHexString(identityKey),
+        identity = identityPublicKeyFromHexString(identityKey),
         alias = alias,
         role = when (role) {
             GroupRole.Owner -> GroupRole.Owner
             GroupRole.Admin -> GroupRole.Admin
             GroupRole.Member -> GroupRole.Member
         },
-        joinedAt = joinedAt.toInstant().epochMilliseconds
+        joinedAt = joinedAt.toInstant(TimeZone.UTC).toEpochMilliseconds()
     )
 }
 
@@ -76,9 +81,8 @@ private fun Group.toEntity(): GroupEntity {
         id = id,
         name = name,
         creatorKey = creator.toHexString(),
-        createdAt = kotlinx.datetime.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(createdAt)),
-        updatedAt = kotlinx.datetime.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(updatedAt)),
-        maxMembers = 200000
+        createdAt = Instant.fromEpochMilliseconds(createdAt).toLocalDateTime(TimeZone.UTC),
+        updatedAt = Instant.fromEpochMilliseconds(updatedAt).toLocalDateTime(TimeZone.UTC)
     )
 }
 
@@ -92,7 +96,7 @@ private fun GroupMember.toEntity(groupId: String): GroupMemberEntity {
             GroupRole.Admin -> GroupRole.Admin
             GroupRole.Member -> GroupRole.Member
         },
-        joinedAt = kotlinx.datetime.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(joinedAt))
+        joinedAt = Instant.fromEpochMilliseconds(joinedAt).toLocalDateTime(TimeZone.UTC)
     )
 }
 
@@ -100,6 +104,7 @@ private fun IdentityPublicKey.toHexString(): String {
     return bytes.joinToString("") { "%02X".format(it) }
 }
 
-private fun IdentityPublicKey.fromHexString(hex: String): IdentityPublicKey {
+private fun identityPublicKeyFromHexString(hex: String): IdentityPublicKey {
+    require(hex.length % 2 == 0) { "Identity public key hex must have an even length" }
     return IdentityPublicKey(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
 }

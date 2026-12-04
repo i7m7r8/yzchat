@@ -13,7 +13,6 @@
 
         <!-- Tertiary brand color -->
         <item name="colorTertiary">@color/yzchat_teal</item>
-        <item name="colorTertiaryVariant">@color/yzchat_teal_dark</item>
         <item name="colorOnTertiary">@color/black</item>
 
         <!-- Background colors -->

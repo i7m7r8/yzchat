@@ -2,11 +2,13 @@ package org.yzchat.data
 
 import android.content.Context
 import androidx.room.Database
+import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import org.yzchat.data.dao.*
 import org.yzchat.data.entity.*
 import org.yzchat.data.converter.Converters
+import org.yzchat.data.security.SecretStorageMigration
 
 @Database(
     entities = [
@@ -21,7 +23,7 @@ import org.yzchat.data.converter.Converters
         IdentityEntity::class,
         EncryptionKeyPairEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -31,12 +33,7 @@ abstract class YzchatDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
     abstract fun messageDao(): MessageDao
     abstract fun groupDao(): GroupDao
-    abstract fun groupMemberDao(): GroupMemberDao
     abstract fun settingsDao(): SettingsDao
-    abstract fun keyBundleDao(): KeyBundleDao
-    abstract fun preKeyDao(): PreKeyDao
-    abstract fun identityDao(): IdentityDao
-    abstract fun encryptionKeyPairDao(): EncryptionKeyPairDao
 
     companion object {
         @Suppress("UNUSED_PARAMETER")
@@ -48,7 +45,7 @@ abstract class YzchatDatabase : RoomDatabase() {
                     context.applicationContext,
                     YzchatDatabase::class.java,
                     "yzchat.db"
-                ).fallbackToDestructiveMigration().build()
+                ).addMigrations(SecretStorageMigration).build()
                 INSTANCE = instance
                 instance
             }

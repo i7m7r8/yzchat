@@ -2,11 +2,11 @@
 <data-extraction-rules>
     <cloud-backup>
         <include domain="sharedpref" path="." />
-        <exclude domain="database" path="yzchat.redb" />
+        <exclude domain="database" path="yzchat.db" />
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="." />
         <include domain="database" path="." />
-        <exclude domain="database" path="yzchat.redb" />
+        <exclude domain="database" path="yzchat.db" />
     </device-transfer>
 </data-extraction-rules>

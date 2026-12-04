@@ -2,5 +2,5 @@
 <full-backup-content>
     <include domain="sharedpref" path="." />
     <include domain="database" path="." />
-    <exclude domain="database" path="yzchat.redb" />
+    <exclude domain="database" path="yzchat.db" />
 </full-backup-content>
