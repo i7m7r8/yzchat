@@ -39,8 +39,14 @@ class MessageRepository @Inject constructor(
         }
 
     suspend fun loadMoreMessages(conversationId: String, beforeId: String, limit: Int): List<Message> {
-        // Implementation would use pagination
-        return emptyList()
+        if (conversationId.isBlank() || beforeId.isBlank() || limit <= 0) return emptyList()
+
+        val anchor = messageDao.get(beforeId) ?: return emptyList()
+        if (anchor.conversationId != conversationId) return emptyList()
+
+        val beforeTimestamp = anchor.timestamp.toInstant(TimeZone.UTC).toEpochMilliseconds()
+        return messageDao.getOlderThan(conversationId, beforeTimestamp, beforeId, limit)
+            .map { it.toMessage() }
     }
 
     suspend fun markAsRead(conversationId: String) {
