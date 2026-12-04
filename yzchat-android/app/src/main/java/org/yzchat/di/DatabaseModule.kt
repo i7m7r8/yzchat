@@ -10,10 +10,17 @@ import dagger.Provides
 import javax.inject.Singleton
 import org.yzchat.data.YzchatDatabase
 import org.yzchat.data.dao.*
+import org.yzchat.data.security.AndroidKeystoreSecretStringCipher
+import org.yzchat.data.security.SecretStorageMigration
+import org.yzchat.data.security.SecretStringCipher
 
 @Module
 @InstallIn(SingletonComponent::class)
 object DatabaseModule {
+
+    @Provides
+    @Singleton
+    fun provideSecretStringCipher(cipher: AndroidKeystoreSecretStringCipher): SecretStringCipher = cipher
 
     @Provides
     @Singleton
@@ -22,7 +29,7 @@ object DatabaseModule {
             context,
             YzchatDatabase::class.java,
             "yzchat.db"
-        ).fallbackToDestructiveMigration().build()
+        ).addMigrations(SecretStorageMigration).build()
     }
 
     @Provides
