@@ -1,39 +1,46 @@
 package org.yzchat.ui.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
 import androidx.compose.material3.Divider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.ListItemHeadline
-import androidx.compose.material3.ListItemLeading
-import androidx.compose.material3.ListItemTrailing
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.icons.filled.ArrowBack
-import androidx.compose.material3.icons.filled.AccountCircle
-import androidx.compose.material3.icons.filled.Palette
-import androidx.compose.material3.icons.filled.Notifications
-import androidx.compose.material3.icons.filled.Storage
-import androidx.compose.material3.icons.filled.Language
-import androidx.compose.material3.icons.filled.Help
-import androidx.compose.material3.icons.filled.Info
-import androidx.compose.material3.icons.filled.PrivacyTip
-import androidx.compose.material3.icons.filled.DataUsage
-import androidx.compose.material3.icons.filled.Key
-import androidx.compose.material3.icons.filled.Build
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Help
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PrivacyTip
+import androidx.compose.material.icons.filled.DataUsage
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.ScreenShare
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,11 +56,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.drawscope.drawCircle
-import androidx.compose.ui.unit.px
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(onBackClick: () -> Unit) {
     Scaffold(
@@ -62,7 +67,7 @@ fun SettingsScreen(onBackClick: () -> Unit) {
                 title = { Text("Settings", fontWeight = FontWeight.Medium, fontSize = 20.sp) },
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
-                        Icon(androidx.compose.material3.icons.Icons.Default.ArrowBack, contentDescription = "Back")
+                        Icon(androidx.compose.material.icons.Icons.Default.ArrowBack, contentDescription = "Back")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -75,6 +80,7 @@ fun SettingsScreen(onBackClick: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
         ) {
             // Account section
             SettingsSection("Account") {
@@ -214,12 +220,12 @@ fun SettingsSection(title: String, content: @Composable () -> Unit) {
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(vertical = 8.dp, start = 4.dp)
+            modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)
         )
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp),
-            color = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3),
+            color = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
             tonalElevation = 0.dp
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
@@ -241,44 +247,30 @@ fun SettingItem(
     val titleColor = if (isDestructive) Color.Red else androidx.compose.material3.MaterialTheme.colorScheme.onSurface
 
     ListItem(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         leadingContent = {
-            ListItemLeading(
-                modifier = Modifier.size(40.dp)
-            ) {
-                Box(
-                    modifier = Modifier.size(40.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = if (isDestructive) Color.Red else androidx.compose.material3.MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (isDestructive) Color.Red else androidx.compose.material3.MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
         },
         headlineContent = {
-            ListItemHeadline(
-                headlineContent = { Text(title, fontWeight = FontWeight.Medium, fontSize = 16.sp, color = titleColor) }
-            )
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 16.sp, color = titleColor)
         },
         supportingContent = {
             Text(text = subtitle, fontSize = 14.sp, color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant)
         },
         trailingContent = {
-            ListItemTrailing {
-                Icon(
-                    imageVector = androidx.compose.material3.icons.Icons.Default.ChevronRight,
-                    contentDescription = null,
-                    tint = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Icon(
+                imageVector = androidx.compose.material.icons.Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+            )
         },
-        colors = ListItemDefaults.listItemColors(
-            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3)
+        colors = ListItemDefaults.colors(
+            containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
         )
     )
 }

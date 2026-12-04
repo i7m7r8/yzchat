@@ -17,4 +17,3 @@ dependencyResolutionManagement {
 rootProject.name = "yzchat"
 
 include(":app")
-include(":yzchat-ffi")

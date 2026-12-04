@@ -2,11 +2,12 @@ package org.yzchat.data.entity
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.datetime.LocalDateTime
-import org.yzchat.ffi.IdentityPublicKey
-import org.yzchat.ffi.PeerCapabilities
+import org.yzchat.model.IdentityPublicKey
+import org.yzchat.model.PeerCapabilities
 
-@Entity(tableName = "contacts", primaryKeys = ["identityKey"])
+@Entity(tableName = "contacts")
 data class ContactEntity(
     @PrimaryKey
     val identityKey: String, // Hex-encoded IdentityPublicKey bytes
@@ -14,6 +15,6 @@ data class ContactEntity(
     val isOnline: Boolean = false,
     val lastSeen: LocalDateTime? = null,
     val capabilities: String? = null, // JSON-serialized PeerCapabilities
-    val createdAt: LocalDateTime = LocalDateTime.now(),
-    val updatedAt: LocalDateTime = LocalDateTime.now()
+    val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC),
+    val updatedAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )

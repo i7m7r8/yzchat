@@ -2,11 +2,15 @@ package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import org.yzchat.data.dao.ContactDao
 import org.yzchat.data.entity.ContactEntity
-import org.yzchat.ffi.Contact
-import org.yzchat.ffi.IdentityPublicKey
-import org.yzchat.ffi.PeerCapabilities
+import org.yzchat.model.Contact
+import org.yzchat.model.IdentityPublicKey
+import org.yzchat.model.PeerCapabilities
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -64,11 +68,11 @@ class ContactRepository @Inject constructor(
 
 private fun ContactEntity.toContact(): Contact {
     return Contact(
-        identity = IdentityPublicKey.fromHexString(identityKey),
+        identity = identityPublicKeyFromHexString(identityKey),
         alias = alias,
         isOnline = isOnline,
-        lastSeen = lastSeen?.toInstant().epochMilliseconds,
-        capabilities = capabilities?.let { PeerCapabilities.fromJsonString(it) } ?: PeerCapabilities(
+        lastSeen = lastSeen?.toInstant(TimeZone.UTC)?.toEpochMilliseconds(),
+        capabilities = capabilities?.let { peerCapabilitiesFromJsonString(it) } ?: PeerCapabilities(
             supportsVoice = true,
             supportsVideo = true,
             supportsScreenShare = true,
@@ -84,7 +88,8 @@ private fun IdentityPublicKey.toHexString(): String {
     return bytes.joinToString("") { "%02X".format(it) }
 }
 
-private fun IdentityPublicKey.fromHexString(hex: String): IdentityPublicKey {
+private fun identityPublicKeyFromHexString(hex: String): IdentityPublicKey {
+    require(hex.length % 2 == 0) { "Identity public key hex must have an even length" }
     return IdentityPublicKey(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
 }
 
@@ -92,6 +97,6 @@ private fun PeerCapabilities.toJsonString(): String {
     return kotlinx.serialization.json.Json.encodeToString(this)
 }
 
-private fun PeerCapabilities.fromJsonString(json: String): PeerCapabilities {
+private fun peerCapabilitiesFromJsonString(json: String): PeerCapabilities {
     return kotlinx.serialization.json.Json.decodeFromString(json)
 }
