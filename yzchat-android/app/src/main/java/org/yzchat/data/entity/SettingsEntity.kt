@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.datetime.LocalDateTime
+import org.yzchat.data.security.EncryptedSecret
 
 @Entity(tableName = "settings")
 data class SettingsEntity(
@@ -17,7 +18,7 @@ data class SettingsEntity(
 data class KeyBundleEntity(
     @PrimaryKey
     val identityKey: String, // Hex-encoded IdentityPublicKey bytes
-    val bundleJson: String, // JSON-serialized KeyBundle
+    val bundleJson: EncryptedSecret, // May contain PreKey secret bytes; keep the full bundle encrypted
     val fetchedAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC),
     val expiresAt: LocalDateTime? = null
 )
@@ -26,7 +27,7 @@ data class KeyBundleEntity(
 data class PreKeyEntity(
     @PrimaryKey(autoGenerate = false)
     val keyId: Long,
-    val keyJson: String, // JSON-serialized PreKey
+    val keyJson: EncryptedSecret, // JSON-serialized PreKey includes its private secret bytes
     val isUsed: Boolean = false,
     val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
@@ -35,7 +36,7 @@ data class PreKeyEntity(
 data class IdentityEntity(
     @PrimaryKey
     val id: Int = 1, // Singleton
-    val secretKeyJson: String, // JSON-serialized IdentitySecretKey
+    val secretKeyJson: EncryptedSecret, // Encrypted JSON; never store raw private-key material
     val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
 
@@ -43,6 +44,6 @@ data class IdentityEntity(
 data class EncryptionKeyPairEntity(
     @PrimaryKey
     val id: Int = 1, // Singleton
-    val keypairJson: String, // JSON-serialized HybridKemKeypair (secret part)
+    val keypairJson: EncryptedSecret, // Encrypted JSON; never store raw private-key material
     val createdAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC)
 )
