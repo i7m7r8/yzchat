@@ -1,4 +1,8 @@
 use super::*;
+use crate::identity_binding::{
+    issue_binding, BindingPinSet, BindingScope, OutOfBandIdentityPin, VerifiedNoisePeerPin,
+    NOISE_IK_CONTEXT,
+};
 use std::{
     net::{TcpListener, TcpStream},
     thread,
@@ -25,32 +29,48 @@ fn public(keypair: &snow::Keypair) -> [u8; 32] {
     keypair.public.as_slice().try_into().unwrap()
 }
 
+fn verified_peer_pin(
+    identity: &yzchat_crypto::HybridSignKeypair,
+    noise_key: &[u8; 32],
+    device: &str,
+) -> VerifiedNoisePeerPin {
+    let scope = BindingScope::new(NOISE_IK_CONTEXT, device).unwrap();
+    let binding = issue_binding(identity, &scope, noise_key).unwrap();
+    let identity_pin =
+        OutOfBandIdentityPin::from_verified_contact_key(&identity.verify_key_bytes()).unwrap();
+    BindingPinSet::default()
+        .verify_and_pin(&binding, &identity_pin, &scope)
+        .unwrap()
+}
+
 #[test]
 fn pinned_two_peer_noise_ik_exchanges_only_encrypted_records() {
     let alice = keypair();
     let bob = keypair();
+    let alice_identity = yzchat_crypto::HybridSign::generate().unwrap();
+    let bob_identity = yzchat_crypto::HybridSign::generate().unwrap();
+    let alice_public = public(&alice);
+    let bob_public = public(&bob);
+    let alice_pin = verified_peer_pin(&alice_identity, &alice_public, "device:alice");
+    let bob_pin = verified_peer_pin(&bob_identity, &bob_public, "device:bob");
     let (client_stream, server_stream) = stream_pair();
-    let alice_public = alice.public.clone();
-    let bob_public = bob.public.clone();
+    let alice_public_vec = alice.public.clone();
 
     let responder = thread::spawn(move || {
-        let mut channel = AuthenticatedChannel::accept(
+        let mut channel = AuthenticatedChannel::accept_for_verified_peer(
             server_stream,
             &private(&bob),
-            alice_public.as_slice().try_into().unwrap(),
+            &alice_pin,
         )?;
-        assert_eq!(channel.remote_static(), alice_public);
+        assert_eq!(channel.remote_static(), alice_public_vec);
         assert_eq!(channel.receive_record()?, b"request over Noise");
         channel.send_record(b"authenticated response")?;
         Ok::<_, anyhow::Error>(())
     });
 
-    let mut initiator = AuthenticatedChannel::initiate(
-        client_stream,
-        &private(&alice),
-        bob_public.as_slice().try_into().unwrap(),
-    )
-    .unwrap();
+    let mut initiator =
+        AuthenticatedChannel::initiate_for_verified_peer(client_stream, &private(&alice), &bob_pin)
+            .unwrap();
     assert_eq!(initiator.remote_static(), bob_public);
     initiator.send_record(b"request over Noise").unwrap();
     assert_eq!(
