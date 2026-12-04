@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+const SECRET_EXPORT_MAGIC: &[u8; 4] = b"YZHS";
+const SECRET_EXPORT_VERSION: u8 = 1;
+const SECRET_EXPORT_HEADER_LEN: usize = SECRET_EXPORT_MAGIC.len() + 1;
+
 /// Hybrid signing keypair (ML-DSA-65 || Ed25519) - stored as raw bytes.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct HybridSignKeypair {
@@ -73,7 +77,7 @@ impl HybridSign {
         let (dilithium_pk, dilithium_sk) = dilithium3::keypair();
 
         // Ed25519 keypair from OS randomness
-        let mut ed25519_seed = [0u8; sizes::ED25519_PRIVATE / 2]; // 32-byte seed
+        let mut ed25519_seed = [0u8; sizes::ED25519_SEED];
         rand::rngs::OsRng.fill_bytes(&mut ed25519_seed);
         let ed25519_sk = SigningKey::from(ed25519_seed);
 
@@ -223,35 +227,85 @@ impl HybridSignKeypair {
         HybridSign::verify_key_to_bytes(&self.verify_key())
     }
 
-    /// Export secret key as bytes (sensitive!)
-    pub fn secret_key_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(sizes::HYBRID_SIGN_PRIVATE);
+    /// Export a versioned hybrid key bundle (sensitive!). The public ML-DSA key
+    /// is included so imports can verify that it matches the secret key.
+    pub fn secret_key_bytes(&self) -> Result<Vec<u8>> {
+        if self.dilithium_pk.len() != sizes::DILITHIUM3_PUBLIC {
+            return Err(CryptoError::InvalidKeySize {
+                expected: sizes::DILITHIUM3_PUBLIC,
+                actual: self.dilithium_pk.len(),
+            });
+        }
+        if self.dilithium_sk.len() != sizes::DILITHIUM3_PRIVATE {
+            return Err(CryptoError::InvalidKeySize {
+                expected: sizes::DILITHIUM3_PRIVATE,
+                actual: self.dilithium_sk.len(),
+            });
+        }
+        if self.ed25519_sk.len() != sizes::ED25519_SEED {
+            return Err(CryptoError::InvalidKeySize {
+                expected: sizes::ED25519_SEED,
+                actual: self.ed25519_sk.len(),
+            });
+        }
+        validate_dilithium_keypair(&self.dilithium_pk, &self.dilithium_sk)?;
+        SigningKey::try_from(self.ed25519_sk.as_slice())
+            .map_err(|_| CryptoError::InvalidKeyFormat)?;
+
+        let mut bytes = Vec::with_capacity(sizes::HYBRID_SIGN_SECRET_EXPORT);
+        bytes.extend_from_slice(SECRET_EXPORT_MAGIC);
+        bytes.push(SECRET_EXPORT_VERSION);
+        bytes.extend_from_slice(&self.dilithium_pk);
         bytes.extend_from_slice(&self.dilithium_sk);
         bytes.extend_from_slice(&self.ed25519_sk);
-        bytes
+        Ok(bytes)
     }
 
-    /// Import from bytes
+    /// Import a versioned hybrid key bundle. Legacy unversioned exports are
+    /// rejected because they omit the public key needed to validate key binding.
     pub fn from_bytes(sk_bytes: &[u8]) -> Result<Self> {
-        if sk_bytes.len() != sizes::HYBRID_SIGN_PRIVATE {
+        if sk_bytes.len() != sizes::HYBRID_SIGN_SECRET_EXPORT {
             return Err(CryptoError::InvalidKeySize {
-                expected: sizes::HYBRID_SIGN_PRIVATE,
+                expected: sizes::HYBRID_SIGN_SECRET_EXPORT,
                 actual: sk_bytes.len(),
             });
         }
-        // Validate keys can be reconstructed
-        let _dilithium_sk =
-            dilithium3::SecretKey::from_bytes(&sk_bytes[..sizes::DILITHIUM3_PRIVATE])
-                .map_err(|_| CryptoError::InvalidKeyFormat)?;
-        let _ed25519_sk = SigningKey::try_from(&sk_bytes[sizes::DILITHIUM3_PRIVATE..])
-            .map_err(|_| CryptoError::InvalidKeyFormat)?;
+        if &sk_bytes[..SECRET_EXPORT_MAGIC.len()] != SECRET_EXPORT_MAGIC
+            || sk_bytes[SECRET_EXPORT_MAGIC.len()] != SECRET_EXPORT_VERSION
+        {
+            return Err(CryptoError::InvalidKeyFormat);
+        }
+
+        let pk_start = SECRET_EXPORT_HEADER_LEN;
+        let pk_end = pk_start + sizes::DILITHIUM3_PUBLIC;
+        let sk_end = pk_end + sizes::DILITHIUM3_PRIVATE;
+        let dilithium_pk = &sk_bytes[pk_start..pk_end];
+        let dilithium_sk = &sk_bytes[pk_end..sk_end];
+        let ed25519_sk = &sk_bytes[sk_end..];
+
+        // Validate borrowed input before allocating owned secret buffers.
+        validate_dilithium_keypair(dilithium_pk, dilithium_sk)?;
+        SigningKey::try_from(ed25519_sk).map_err(|_| CryptoError::InvalidKeyFormat)?;
 
         Ok(Self {
-            dilithium_pk: sk_bytes[..sizes::DILITHIUM3_PUBLIC].to_vec(),
-            dilithium_sk: sk_bytes[..sizes::DILITHIUM3_PRIVATE].to_vec(),
-            ed25519_sk: sk_bytes[sizes::DILITHIUM3_PRIVATE..].to_vec(),
+            dilithium_pk: dilithium_pk.to_vec(),
+            dilithium_sk: dilithium_sk.to_vec(),
+            ed25519_sk: ed25519_sk.to_vec(),
         })
     }
+}
+
+/// Prove the serialized ML-DSA public key corresponds to its secret key.
+/// pqcrypto exposes signing and verification, but no safe public-key derivation.
+fn validate_dilithium_keypair(public_key: &[u8], secret_key: &[u8]) -> Result<()> {
+    let public_key =
+        dilithium3::PublicKey::from_bytes(public_key).map_err(|_| CryptoError::InvalidKeyFormat)?;
+    let secret_key =
+        dilithium3::SecretKey::from_bytes(secret_key).map_err(|_| CryptoError::InvalidKeyFormat)?;
+    let probe = b"yzchat/hybrid-sign-key-binding/v1";
+    let signature = dilithium3::detached_sign(probe, &secret_key);
+    dilithium3::verify_detached_signature(&signature, probe, &public_key)
+        .map_err(|_| CryptoError::InvalidKeyFormat)
 }
 
 #[cfg(test)]
@@ -289,4 +343,5 @@ mod tests {
             .expect_err("invalid key must fail closed");
         assert!(matches!(error, crate::CryptoError::InvalidKeyFormat));
     }
+
 }
