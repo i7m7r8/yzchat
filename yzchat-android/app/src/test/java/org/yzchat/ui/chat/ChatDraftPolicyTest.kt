@@ -6,11 +6,26 @@ import org.junit.Test
 
 class ChatDraftPolicyTest {
     @Test
+    fun unavailableTransportKeepsDraftAndDoesNotCallSender() {
+        val draft = "A message that must not disappear"
+        var called = false
+
+        val result = attemptMessageSend(draft, canSendMessage = false) {
+            called = true
+            true
+        }
+
+        assertEquals(false, called)
+        assertEquals(draft, result.draft)
+        assertEquals("Sending isn't connected yet. Your draft is still here.", result.status)
+    }
+
+    @Test
     fun rejectedSendKeepsDraftAndReportsFailure() {
         val draft = "A message that must not disappear"
         var attempted = ""
 
-        val result = attemptMessageSend(draft) {
+        val result = attemptMessageSend(draft, canSendMessage = true) {
             attempted = it
             false
         }
@@ -22,7 +37,7 @@ class ChatDraftPolicyTest {
 
     @Test
     fun acceptedSendClearsDraft() {
-        val result = attemptMessageSend("Queued message") { true }
+        val result = attemptMessageSend("Queued message", canSendMessage = true) { true }
 
         assertEquals("", result.draft)
         assertNull(result.status)
@@ -32,7 +47,7 @@ class ChatDraftPolicyTest {
     fun blankDraftDoesNotCallSender() {
         var called = false
 
-        val result = attemptMessageSend("  \n") {
+        val result = attemptMessageSend("  \n", canSendMessage = true) {
             called = true
             true
         }
@@ -46,7 +61,7 @@ class ChatDraftPolicyTest {
     fun senderExceptionKeepsDraft() {
         val draft = "Keep me"
 
-        val result = attemptMessageSend(draft) {
+        val result = attemptMessageSend(draft, canSendMessage = true) {
             throw IllegalStateException("sender unavailable")
         }
 

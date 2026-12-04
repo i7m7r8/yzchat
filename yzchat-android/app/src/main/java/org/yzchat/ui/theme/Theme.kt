@@ -61,9 +61,14 @@ private val LightColors = lightColorScheme(
 
 @Composable
 fun YzchatTheme(
-    darkTheme: Boolean = true, // Default to dark like Telegram X
+    themeMode: String = "dark",
     content: @Composable () -> Unit
 ) {
+    val darkTheme = when (themeMode) {
+        "light" -> false
+        "system" -> androidx.compose.foundation.isSystemInDarkTheme()
+        else -> true
+    }
     val colorScheme = if (darkTheme) DarkColors else LightColors
     MaterialTheme(
         colorScheme = colorScheme,
