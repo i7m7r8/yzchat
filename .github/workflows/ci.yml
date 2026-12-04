@@ -123,7 +123,7 @@ jobs:
         with:
           cmdline-tools-version: 'latest'
           accept-android-sdk-licenses: true
-          packages: platforms;android-${{ env.ANDROID_SDK_VERSION }} ndk;${{ env.NDK_VERSION }} emulator;system-images;android-${{ env.ANDROID_SDK_VERSION }};google_apis;x86_64
+          packages: 'platforms;android-${{ env.ANDROID_SDK_VERSION }} ndk;${{ env.NDK_VERSION }} emulator system-images;android-${{ env.ANDROID_SDK_VERSION }};google_apis;x86_64'
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
