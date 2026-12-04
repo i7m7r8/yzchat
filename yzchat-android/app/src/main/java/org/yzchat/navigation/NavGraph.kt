@@ -14,7 +14,6 @@ import org.yzchat.ui.onboarding.WelcomeScreen
 @Composable
 fun AppNavHost() {
     val navController = rememberNavController()
-    val yzchatCore = viewModel<YzchatViewModel>()
 
     androidx.navigation.compose.NavHost(navController, startDestination = "onboarding") {
         composable("onboarding") {
