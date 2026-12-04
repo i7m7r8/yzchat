@@ -7,6 +7,8 @@ description = "P2P networking layer for yzchat"
 [dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
 dashmap = { workspace = true }
 rand = { workspace = true }
 yzchat-crypto = { path = "../yzchat-crypto" }

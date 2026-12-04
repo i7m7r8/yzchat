@@ -1,16 +1,17 @@
 //! Bounded authenticated encrypted records over an already-established TCP stream.
 //!
-//! This transport is intentionally not connected to [`crate::P2PManager`]: the
-//! repository has no peer-key enrollment, routing/discovery, or delivery path.
-//! It uses classical Noise IK only (no post-quantum protection), has no identity
-//! enrollment/revocation, application message semantics, persistence, or ratchet.
-//! The caller must supply a securely provisioned static key and an independently
-//! pinned remote Noise static key. A pin authenticates possession of that key;
-//! it does not establish a human-verified contact identity. Frames and each
-//! blocking framed I/O operation are bounded, but this is not a production DoS
-//! strategy or a production-ready messaging protocol.
+//! This transport is intentionally not connected to [`crate::P2PManager`]: there
+//! is no app enrollment UI/FFI, routing/discovery, or delivery path. The separate
+//! [`crate::contact_trust::DurableContactTrustStore`] supports explicit local
+//! enrollment after out-of-band identity verification, but does not support
+//! rotation/revocation or defend its file against malicious modification or
+//! rollback. Noise IK here is classical (no post-quantum protection), and there
+//! are no application message semantics or ratchet. The caller must supply a
+//! securely provisioned local static key and a peer token returned by durable
+//! trust verification. Frames and blocking framed I/O are bounded, but this is
+//! not a production DoS strategy or production-ready messaging protocol.
 
-use crate::identity_binding::VerifiedNoisePeerPin;
+use crate::contact_trust::PersistedVerifiedNoisePeerPin;
 use anyhow::{ensure, Context, Result};
 use rand::RngCore;
 use snow::{Builder, HandshakeState, TransportState};
@@ -81,8 +82,13 @@ impl AuthenticatedChannel {
     pub fn initiate_for_verified_peer(
         stream: TcpStream,
         local_static_private: &[u8; 32],
-        expected_responder: &VerifiedNoisePeerPin,
+        expected_contact_id: &str,
+        expected_responder: &PersistedVerifiedNoisePeerPin,
     ) -> Result<Self> {
+        ensure!(
+            expected_responder.contact_id() == expected_contact_id,
+            "verified peer pin belongs to a different expected contact"
+        );
         Self::initiate(
             stream,
             local_static_private,
@@ -171,8 +177,13 @@ impl AuthenticatedChannel {
     pub fn accept_for_verified_peer(
         stream: TcpStream,
         local_static_private: &[u8; 32],
-        expected_initiator: &VerifiedNoisePeerPin,
+        expected_contact_id: &str,
+        expected_initiator: &PersistedVerifiedNoisePeerPin,
     ) -> Result<Self> {
+        ensure!(
+            expected_initiator.contact_id() == expected_contact_id,
+            "verified peer pin belongs to a different expected contact"
+        );
         Self::accept(
             stream,
             local_static_private,
