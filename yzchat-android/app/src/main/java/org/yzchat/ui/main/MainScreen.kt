@@ -83,11 +83,9 @@ private data class MainTab(
 @Composable
 fun MainScreen(
     onChatClick: (String) -> Unit,
-    onNewChatClick: () -> Unit,
-    onCallClick: () -> Unit,
+    onNewChatClick: (() -> Unit)? = null,
     onSettingsClick: () -> Unit,
-    chats: List<ChatItem> = emptyList(),
-    newChatAvailable: Boolean = false
+    chats: List<ChatItem> = emptyList()
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var searchVisible by rememberSaveable { mutableStateOf(false) }
@@ -146,7 +144,7 @@ fun MainScreen(
             }
         },
         floatingActionButton = {
-            if (selectedTab == 0 && newChatAvailable) {
+            if (selectedTab == 0 && onNewChatClick != null) {
                 ExtendedFloatingActionButton(
                     onClick = onNewChatClick,
                     icon = { Icon(Icons.Default.Add, contentDescription = null) },

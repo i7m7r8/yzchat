@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material3.Card
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -64,8 +65,35 @@ fun CallScreen(
  onCameraToggle: (Boolean) -> Unit,
  onFlipCamera: () -> Unit,
  onPipToggle: () -> Unit,
- callState: CallState = CallState.Connecting
+ callState: CallState = CallState.Failed,
+ callAvailable: Boolean = false
 ) {
+ if (!callAvailable) {
+  Surface(modifier = Modifier.fillMaxSize()) {
+   Column(
+    modifier = Modifier.fillMaxSize().padding(32.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.Center
+   ) {
+    Text(
+     text = if (callType == CallType.Video) "Video calls aren't available yet" else "Voice calls aren't available yet",
+     fontSize = 22.sp,
+     fontWeight = FontWeight.Medium,
+     textAlign = androidx.compose.ui.text.style.TextAlign.Center
+    )
+    androidx.compose.foundation.layout.Spacer(modifier = Modifier.height(12.dp))
+    Text(
+     text = "No call was placed. Calling isn't connected.",
+     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+     color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    androidx.compose.foundation.layout.Spacer(modifier = Modifier.height(24.dp))
+    Button(onClick = onEndCall) { Text("Close") }
+   }
+  }
+  return
+ }
+
  var isMuted by remember { mutableStateOf(false) }
  var isSpeakerOn by remember { mutableStateOf(false) }
  var isCameraOn by remember { mutableStateOf(callType == CallType.Video) }
@@ -102,7 +130,7 @@ fun CallScreen(
          .background(getAvatarColor(contactName))
        ) {
         Text(
-         text = contactName.first().uppercase(),
+         text = contactName.firstOrNull()?.uppercase() ?: "?",
          fontSize = 48.sp,
          fontWeight = FontWeight.Bold,
          color = Color.White,
@@ -161,7 +189,7 @@ fun CallScreen(
         .background(getAvatarColor(contactName))
       ) {
        Text(
-        text = contactName.first().uppercase(),
+        text = contactName.firstOrNull()?.uppercase() ?: "?",
         fontSize = 64.sp,
         fontWeight = FontWeight.Bold,
         color = Color.White,

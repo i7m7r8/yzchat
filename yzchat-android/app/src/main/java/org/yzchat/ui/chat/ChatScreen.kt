@@ -71,7 +71,8 @@ fun ChatScreen(
     contactAvatar: String? = null,
     messages: List<MessageItem> = emptyList(),
     onBackClick: () -> Unit,
-    onSendMessage: (String) -> Boolean
+    onSendMessage: (String) -> Boolean,
+    canSendMessage: Boolean = false
 ) {
     var messageText by remember { mutableStateOf("") }
     var sendStatus by remember { mutableStateOf<String?>(null) }
@@ -153,6 +154,14 @@ fun ChatScreen(
                 }
             }
 
+            if (!canSendMessage) {
+                Text(
+                    text = "Sending isn't connected yet. Your text will not be sent.",
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
             sendStatus?.let { status ->
                 Text(
                     text = status,
@@ -172,10 +181,11 @@ fun ChatScreen(
                     sendStatus = null
                 },
                 onSendClick = {
-                    val state = attemptMessageSend(messageText, onSendMessage)
+                    val state = attemptMessageSend(messageText, canSendMessage, onSendMessage)
                     messageText = state.draft
                     sendStatus = state.status
-                }
+                },
+                canSendMessage = canSendMessage
             )
         }
     }
@@ -186,7 +196,8 @@ fun ChatScreen(
 fun MessageInput(
     messageText: String,
     onMessageTextChange: (String) -> Unit,
-    onSendClick: () -> Unit
+    onSendClick: () -> Unit,
+    canSendMessage: Boolean = false
 ) {
     Row(
         modifier = Modifier
@@ -212,9 +223,16 @@ fun MessageInput(
         )
 
         if (messageText.isNotBlank()) {
-            IconButton(onClick = onSendClick) {
-                Icon(Icons.Default.Send, contentDescription = "Send",
-                    tint = androidx.compose.material3.MaterialTheme.colorScheme.primary)
+            IconButton(onClick = onSendClick, enabled = canSendMessage) {
+                Icon(
+                    Icons.Default.Send,
+                    contentDescription = if (canSendMessage) "Send" else "Sending unavailable",
+                    tint = if (canSendMessage) {
+                        androidx.compose.material3.MaterialTheme.colorScheme.primary
+                    } else {
+                        androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
             }
         }
     }
@@ -241,9 +259,13 @@ internal data class MessageDraftState(val draft: String, val status: String?)
 
 internal fun attemptMessageSend(
     draft: String,
+    canSendMessage: Boolean,
     onSendMessage: (String) -> Boolean
 ): MessageDraftState {
     if (draft.isBlank()) return MessageDraftState(draft, null)
+    if (!canSendMessage) {
+        return MessageDraftState(draft, "Sending isn't connected yet. Your draft is still here.")
+    }
 
     val accepted = try {
         onSendMessage(draft)
