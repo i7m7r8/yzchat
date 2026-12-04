@@ -146,7 +146,7 @@ jobs:
           cd yzchat-android
           chmod +x gradlew
           set +e
-          ./gradlew assembleDebug --no-daemon -x lint --stacktrace > gradle-debug.log 2>&1
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon -x lint --stacktrace > gradle-debug.log 2>&1
           result=$?
           cat gradle-debug.log
           if [ "$result" -ne 0 ]; then
