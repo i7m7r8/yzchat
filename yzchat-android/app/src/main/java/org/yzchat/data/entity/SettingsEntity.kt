@@ -20,7 +20,8 @@ data class KeyBundleEntity(
     val identityKey: String, // Hex-encoded IdentityPublicKey bytes
     val bundleJson: EncryptedSecret, // May contain PreKey secret bytes; keep the full bundle encrypted
     val fetchedAt: LocalDateTime = kotlinx.datetime.Clock.System.now().toLocalDateTime(kotlinx.datetime.TimeZone.UTC),
-    val expiresAt: LocalDateTime? = null
+    // Unix epoch milliseconds, matching the INTEGER stored by Room's former LocalDateTime converter.
+    val expiresAt: Long? = null
 )
 
 @Entity(tableName = "pre_keys")
