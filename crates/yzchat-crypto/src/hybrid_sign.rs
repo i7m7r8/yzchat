@@ -94,6 +94,10 @@ impl HybridSign {
         message: &[u8],
         domain_tag: &[u8],
     ) -> Result<HybridSignature> {
+        // Keypair fields are public for API compatibility, so callers can mutate them.
+        // Refuse to sign unless the serialized public and secret ML-DSA keys still match.
+        validate_dilithium_keypair(&sk.dilithium_pk, &sk.dilithium_sk)?;
+
         // Reconstruct keys from bytes
         let dilithium_sk =
             dilithium3::SecretKey::from_bytes(&sk.dilithium_sk)
