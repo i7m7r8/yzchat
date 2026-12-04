@@ -1,6 +1,7 @@
 package org.yzchat.ui.onboarding
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,15 +10,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.icons.filled.ArrowForward
-import androidx.compose.material3.icons.filled.Lock
-import androidx.compose.material3.icons.filled.Shield
-import androidx.compose.material3.icons.filled.Speed
+import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,10 +35,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Paint
-import androidx.compose.ui.graphics.drawscope.drawCircle
-import androidx.compose.ui.unit.px
 
 @Composable
 fun WelcomeScreen(onGetStarted: () -> Unit) {
@@ -56,7 +56,7 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
                     .background(androidx.compose.material3.MaterialTheme.colorScheme.primary)
             ) {
                 Icon(
-                    imageVector = androidx.compose.material3.icons.Icons.Default.Chat,
+                    imageVector = androidx.compose.material.icons.Icons.Default.Chat,
                     contentDescription = "yzchat",
                     tint = Color.White,
                     modifier = Modifier.fillMaxSize().wrapContentSize(Alignment.Center)
@@ -134,7 +134,7 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
             Text(
                 text = "Open Source • GPL-3.0 • Built with Rust",
                 fontSize = 12.sp,
-                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6),
+                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 textAlign = TextAlign.Center
             )
         }
@@ -153,7 +153,10 @@ fun FeatureRow(
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Box(
-            modifier = Modifier.size(48.dp),
+            modifier = Modifier.size(48.dp).background(
+                color = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
+                shape = CircleShape
+            ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -163,14 +166,10 @@ fun FeatureRow(
                 modifier = Modifier.size(24.dp)
             )
         }
-        .background(
-            color = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
-            shape = CircleShape
-        )
 
         Column(
             modifier = Modifier.weight(1f),
-            crossAxisAlignment = Alignment.Start
+            horizontalAlignment = Alignment.Start
         ) {
             Text(
                 text = title,

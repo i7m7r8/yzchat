@@ -1,6 +1,8 @@
 package org.yzchat.ui.onboarding
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,13 +11,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.icons.filled.ArrowForward
-import androidx.compose.material3.icons.filled.Check
-import androidx.compose.material3.icons.filled.Close
+import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,7 +42,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.Alignment
 
 @Composable
 fun OnboardingScreen(onFinish: () -> Unit) {
@@ -67,7 +75,7 @@ fun OnboardingScreen(onFinish: () -> Unit) {
                                 color = if (index == currentPage) {
                                     androidx.compose.material3.MaterialTheme.colorScheme.primary
                                 } else {
-                                    androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3)
+                                    androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
                                 },
                                 shape = RoundedCornerShape(4.dp)
                             )
@@ -84,7 +92,10 @@ fun OnboardingScreen(onFinish: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(24.dp)
             ) {
                 Box(
-                    modifier = Modifier.size(160.dp),
+                    modifier = Modifier.size(160.dp).background(
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
+                        shape = CircleShape
+                    ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -94,10 +105,6 @@ fun OnboardingScreen(onFinish: () -> Unit) {
                         modifier = Modifier.size(80.dp)
                     )
                 }
-                .background(
-                    color = androidx.compose.material3.MaterialTheme.colorScheme.primaryContainer,
-                    shape = CircleShape
-                )
 
                 Text(
                     text = page.title,
@@ -185,32 +192,32 @@ data class OnboardingPage(
 
 val onboardingPages = listOf(
     OnboardingPage(
-        icon = androidx.compose.material3.icons.Icons.Default.Shield,
+        icon = androidx.compose.material.icons.Icons.Default.Shield,
         title = "Quantum-Resistant Security",
         description = "Your messages are protected with ML-KEM-768 + X25519 hybrid encryption and ML-DSA-65 + Ed25519 signatures. Even quantum computers can't break it."
     ),
     OnboardingPage(
-        icon = androidx.compose.material3.icons.Icons.Default.Router,
+        icon = androidx.compose.material.icons.Icons.Default.Router,
         title = "True Peer-to-Peer",
         description = "No servers, no cloud, no metadata collection. Messages travel directly between devices using Iroh's QUIC-based P2P network."
     ),
     OnboardingPage(
-        icon = androidx.compose.material3.icons.Icons.Default.Videocam,
+        icon = androidx.compose.material.icons.Icons.Default.Videocam,
         title = "4K Video Calls",
         description = "Crystal clear AV1 video at 4K60, Opus audio at 510kbps, and 4K30 screen sharing. All encrypted end-to-end."
     ),
     OnboardingPage(
-        icon = androidx.compose.material3.icons.Icons.Default.Folder,
+        icon = androidx.compose.material.icons.Icons.Default.Folder,
         title = "File Sharing",
         description = "Send files of any size with streaming transfer, encryption, and resume support. No size limits."
     ),
     OnboardingPage(
-        icon = androidx.compose.material3.icons.Icons.Default.Group,
+        icon = androidx.compose.material.icons.Icons.Default.Group,
         title = "Groups & Channels",
         description = "Create groups with up to 200,000 members. Admin tools, polls, reactions, and more."
     ),
     OnboardingPage(
-        icon = androidx.compose.material3.icons.Icons.Default.Settings,
+        icon = androidx.compose.material.icons.Icons.Default.Settings,
         title = "Your Data, Your Rules",
         description = "Open source, self-hosted options, local-first storage. You own your keys, your data, your identity."
     )
