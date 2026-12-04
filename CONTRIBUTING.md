@@ -1,316 +1,43 @@
 # Contributing to yzchat
 
-Thank you for your interest in contributing to yzchat! This document outlines the process for contributing to this pure P2P messenger project.
+Thanks for helping with yzchat. This repository is an early-development prototype, not a working or security-reviewed messenger. Keep that distinction clear in code, issues, pull requests, documentation, and screenshots; do not describe planned behavior as shipped.
 
-## Code of Conduct
+## Development setup
 
-By participating in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md). Please read it before contributing.
-
-## Getting Started
-
-### Prerequisites
-
-- **Rust 1.80+** with Android targets:
-  ```bash
-  rustup target add aarch64-linux-android x86_64-linux-android
-  ```
-- **Android SDK 35** + **NDK 27**
-- **JDK 17** (Eclipse Temurin recommended)
-- **Git** with LFS support
-
-### Development Setup
-
-1. **Fork and clone:**
-   ```bash
-   git clone https://github.com/your-username/yzchat.git
-   cd yzchat
-   ```
-
-2. **Install development tools:**
-   ```bash
-   # Rust tools
-   cargo install cargo-ndk cargo-audit cargo-outdated uniffi_bindgen
-
-   # Android: Use Android Studio or command line
-   # Ensure ANDROID_HOME is set
-   ```
-
-3. **Build Rust core for Android:**
-   ```bash
-   cd yzchat-ffi
-   cargo ndk \
-     --target aarch64-linux-android \
-     --target x86_64-linux-android \
-     --platform 24 \
-     -- build --release --features android
-   ```
-
-4. **Generate Kotlin bindings:**
-   ```bash
-   cargo run --bin uniffi-bindgen generate \
-     --library target/aarch64-linux-android/release/libyzchat_ffi.so \
-     --language kotlin \
-     --out-dir ../yzchat-android/app/src/main/java
-   ```
-
-5. **Build Android app:**
-   ```bash
-   cd ../yzchat-android
-   ./gradlew assembleDebug
-   ```
-
-## Contribution Workflow
-
-### 1. Find or Create an Issue
-
-- Check [existing issues](https://github.com/yzchat/yzchat/issues)
-- Create a new issue if needed, using appropriate template
-- Discuss the approach before implementing large changes
-
-### 2. Create a Branch
+Use the Rust, JDK, Android SDK, and NDK versions configured in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The CI workflow is the source of truth for building native Android libraries and the app.
 
 ```bash
-git checkout -b feature/your-feature-name
-# or
-git checkout -b fix/your-bug-fix
-```
-
-Use descriptive branch names:
-- `feature/av1-hardware-acceleration`
-- `fix/double-ratchet-oom`
-- `docs/update-architecture`
-
-### 3. Make Changes
-
-Follow the coding standards:
-
-#### Rust Code Style
-```bash
-# Format
-cargo fmt --all
-
-# Lint
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-# Test
 cargo test --workspace --all-targets --all-features
 ```
 
-#### Kotlin/Android Code Style
-```bash
-# Lint
-./gradlew lint
+For Android changes, use the Gradle wrapper in `yzchat-android`; consult CI for the full build sequence. A successful compile or unit test does not establish working transport, messaging, calls, or security properties.
 
-# Format (via ktlint)
-./gradlew ktlintFormat
-```
+## Contribution workflow
 
-### 4. Commit Guidelines
+1. Check existing issues and pull requests; discuss substantial changes before starting.
+2. Create a focused branch and make the smallest coherent change.
+3. Run the relevant checks and report exactly what was run and what passed or failed.
+4. Open a pull request with scope, limitations, and test evidence. Include screenshots for UI changes.
 
-Use conventional commits:
+Use conventional commit prefixes such as `feat`, `fix`, `docs`, `test`, or `chore`. Do not write commit messages or release notes that claim cryptographic or network properties without end-to-end evidence.
 
-```
-type(scope): short description
+## Architecture and security boundaries
 
-Longer description if needed.
+- The project's intended direction includes a Rust core and serverless P2P; neither is a currently working end-user messaging service.
+- Cryptographic code is experimental. Primitive tests are not protocol validation or a substitute for external review.
+- Do not add UI copy that implies delivery, encryption, privacy, or call success when no connected implementation confirms it.
+- Security changes should include threat-model scope, test vectors or negative tests where appropriate, and explicit unresolved risks. Do not claim an audit or formal verification unless one has actually occurred.
 
-Fixes #123
-```
+## Reporting security issues
 
-Types:
-- `feat` — New feature
-- `fix` — Bug fix
-- `docs` — Documentation only
-- `style` — Formatting, no code change
-- `refactor` — Code restructuring
-- `test` — Adding tests
-- `chore` — Maintenance, build changes
-- `perf` — Performance improvement
-- `security` — Security fix
-
-Example:
-```
-feat(crypto): add ML-KEM-1024 support for higher security
-
-Implements hybrid KEM with ML-KEM-1024 + X25519 for
-post-quantum security level 5.
-
-Fixes #456
-```
-
-### 5. Push and Create PR
-
-```bash
-git push origin feature/your-feature-name
-```
-
-Then open a Pull Request on GitHub with:
-- Clear title and description
-- Link to related issue
-- Screenshots for UI changes
-- Test results if applicable
-
-## Code Standards
-
-### Rust
-
-- **Edition**: 2021
-- **Minimum MSRV**: 1.80
-- **Formatting**: `rustfmt` (default config)
-- **Linting**: `clippy` with `-D warnings`
-- **Documentation**: All public items must have docs
-- **Safety**: `forbid(unsafe_code)` — no unsafe allowed
-- **Error handling**: `anyhow` for applications, `thiserror` for libraries
-- **Async**: `tokio` with structured concurrency
-
-### Kotlin
-
-- **Version**: 2.0.20
-- **Style**: [Kotlin Coding Conventions](https://kotlinlang.org/docs/coding-conventions.html)
-- **Formatting**: `ktlint` with official rules
-- **Coroutines**: Structured concurrency, `SupervisorJob` for UI
-- **Flow**: `StateFlow`/`SharedFlow` for state, `Flow` for streams
-- **Compose**: Material 3, stateless composables, hoisted state
-
-### Architecture Principles
-
-1. **Pure Rust Core** — All crypto, P2P, media logic in Rust
-2. **FFI Boundary** — UniFFI for type-safe Kotlin interop
-3. **No Unsafe** — Zero `unsafe` in Rust codebase
-4. **Zero Infrastructure** — No server dependencies anywhere
-5. **Security First** — Quantum-resistant by default
-6. **Memory Safety** — Leverage Rust's ownership model
-
-## Testing
-
-### Rust Tests
-```bash
-# Unit tests
-cargo test --workspace --lib
-
-# Integration tests
-cargo test --workspace --test '*'
-
-# Specific crate
-cargo test -p yzchat-crypto
-```
-
-### Android Tests
-```bash
-# Unit tests
-./gradlew testDebugUnitTest
-
-# Instrumented tests (requires emulator/device)
-./gradlew connectedDebugAndroidTest
-```
-
-### Media Tests
-```bash
-# Test encoding/decoding
-cargo test -p yzchat-media -- --test-threads=1
-```
-
-## Security Considerations
-
-### Reporting Vulnerabilities
-
-**Do not open public issues for security vulnerabilities.**
-
-Email: `security@yzchat.org`
-
-Include:
-- Description of the vulnerability
-- Steps to reproduce
-- Potential impact
-- Suggested fix (if any)
-
-### Cryptography Changes
-
-Any changes to cryptographic primitives require:
-1. Security review by 2+ maintainers
-2. Formal verification where possible
-3. Test vectors against known implementations
-4. Documentation of threat model changes
-
-### FFI Boundary
-
-- All FFI types must be `Send + Sync`
-- No raw pointers across FFI
-- Use UniFFI records/enums for complex types
-- Validate all inputs from Kotlin side
+Do not publish exploitable details in a public issue. Use GitHub's repository security advisory/private vulnerability reporting feature if it is enabled. If it is unavailable, contact the maintainers privately through a verified repository channel; do not rely on an unverified address copied from older documentation.
 
 ## Documentation
 
-### Required Documentation
-
-- **Public APIs**: Rustdoc for all `pub` items
-- **Architecture**: Update `ARCHITECTURE.md` for structural changes
-- **README**: Update feature lists, badges
-- **Changelog**: Add entry for user-facing changes
-
-### Documentation Commands
-```bash
-# Build Rust docs
-cargo doc --workspace --all-features --no-deps --document-private-items
-
-# View docs
-open target/doc/yzchat_crypto/index.html
-```
-
-## Release Process
-
-### Versioning
-
-We follow [Semantic Versioning](https://semver.org/):
-- **Major**: Breaking API changes, protocol changes
-- **Minor**: New features, backward compatible
-- **Patch**: Bug fixes, security patches
-
-### Release Checklist
-
-1. Update version in `Cargo.toml` (workspace) and `gradle.properties`
-2. Update `CHANGELOG.md`
-3. Create release branch: `git checkout -b release/v1.x.x`
-4. Run full test suite
-5. Create tag: `git tag v1.x.x && git push origin v1.x.x`
-6. GitHub Actions builds and publishes release
-
-## Community
-
-### Communication Channels
-
-- **GitHub Discussions**: Design discussions, questions
-- **GitHub Issues**: Bug reports, feature requests
-- **Matrix**: `#yzchat:matrix.org` (real-time chat)
-
-### Maintainers
-
-- @yzchat-core — Core team
-- @yzchat-security — Security team
-- @yzchat-android — Android team
+Document current behavior, link to the relevant implementation, and clearly label proposals as goals. Keep the README and onboarding aligned with the code. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for current implementation boundaries and [`CHANGELOG.md`](CHANGELOG.md) for unreleased changes.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under **GPL-3.0-or-later** (same as the project).
-
----
-
-## Quick Reference
-
-| Task | Command |
-|------|---------|
-| Format Rust | `cargo fmt --all` |
-| Lint Rust | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
-| Test Rust | `cargo test --workspace --all-targets --all-features` |
-| Build Android Debug | `cd yzchat-android && ./gradlew assembleDebug` |
-| Build Android Release | `cd yzchat-android && ./gradlew assembleRelease` |
-| Lint Android | `cd yzchat-android && ./gradlew lint` |
-| Generate Bindings | `cd yzchat-ffi && cargo run --bin uniffi-bindgen generate ...` |
-| Security Audit | `cargo audit --workspace` |
-| Check Outdated | `cargo outdated --workspace --root-deps-only` |
-
----
-
-**Thank you for contributing to yzchat!** 🚀
-
-Together we're building a truly private, quantum-resistant, serverless messenger for everyone.
+See [`LICENSE`](LICENSE). License declarations and bundled/dependency licensing still need a complete review; contributing does not by itself resolve those open distribution questions.

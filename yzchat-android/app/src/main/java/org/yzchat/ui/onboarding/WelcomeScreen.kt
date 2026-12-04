@@ -76,7 +76,7 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
             androidx.compose.foundation.layout.Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Pure P2P Messenger\nQuantum-Resistant • Zero Infrastructure",
+                text = "Android messaging UI prototype\nNot ready for real or sensitive conversations",
                 fontSize = 16.sp,
                 color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -91,18 +91,18 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
             ) {
                 FeatureRow(
                     icon = Icons.Default.Shield,
-                    title = "Quantum-Resistant Encryption",
-                    description = "ML-KEM-768 + X25519, ML-DSA-65 + Ed25519"
+                    title = "Prototype only",
+                    description = "Not ready for real or sensitive conversations"
                 )
                 FeatureRow(
                     icon = Icons.Default.Speed,
-                    title = "True Peer-to-Peer",
-                    description = "No servers, no domains, no hosting"
+                    title = "Messaging is unavailable",
+                    description = "This build cannot send or receive messages"
                 )
                 FeatureRow(
                     icon = Icons.Default.Lock,
-                    title = "4K Video & Crystal Audio",
-                    description = "AV1 video, Opus audio, screen share"
+                    title = "Calls are not implemented",
+                    description = "No voice/video connection or media transport"
                 )
             }
 
@@ -132,7 +132,7 @@ fun WelcomeScreen(onGetStarted: () -> Unit) {
             androidx.compose.foundation.layout.Spacer(modifier = Modifier.height(24.dp))
 
             Text(
-                text = "Open Source • GPL-3.0 • Built with Rust",
+                text = "In development • UI prototype only",
                 fontSize = 12.sp,
                 color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 textAlign = TextAlign.Center

@@ -1,0 +1,5 @@
+yzchat is an Android messaging project in development. This source snapshot contains chat, calls, contacts, and settings interfaces alongside a Rust workspace.
+
+This is a work-in-progress prototype, not a production messaging app. Message delivery, peer-to-peer networking, voice and video calling, and cryptographic guarantees are not verified as usable in this revision. Do not use it for sensitive communications.
+
+Source code: https://github.com/i7m7r8/yzchat

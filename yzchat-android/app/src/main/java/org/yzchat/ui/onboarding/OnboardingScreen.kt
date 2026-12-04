@@ -23,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.runtime.Composable
@@ -193,32 +194,32 @@ data class OnboardingPage(
 val onboardingPages = listOf(
     OnboardingPage(
         icon = androidx.compose.material.icons.Icons.Default.Shield,
-        title = "Quantum-Resistant Security",
-        description = "Your messages are protected with ML-KEM-768 + X25519 hybrid encryption and ML-DSA-65 + Ed25519 signatures. Even quantum computers can't break it."
+        title = "Early-development prototype",
+        description = "This build is not a working messenger. Do not use it for real or sensitive conversations."
+    ),
+    OnboardingPage(
+        icon = androidx.compose.material.icons.Icons.Default.Chat,
+        title = "Messaging is not connected",
+        description = "This build cannot send or receive messages, and it does not load chat history."
     ),
     OnboardingPage(
         icon = androidx.compose.material.icons.Icons.Default.Router,
-        title = "True Peer-to-Peer",
-        description = "No servers, no cloud, no metadata collection. Messages travel directly between devices using Iroh's QUIC-based P2P network."
+        title = "Peer-to-peer is not implemented",
+        description = "There is no working peer discovery or network transport in this build."
     ),
     OnboardingPage(
         icon = androidx.compose.material.icons.Icons.Default.Videocam,
-        title = "4K Video Calls",
-        description = "Crystal clear AV1 video at 4K60, Opus audio at 510kbps, and 4K30 screen sharing. All encrypted end-to-end."
+        title = "Calls are not implemented",
+        description = "Voice/video controls are placeholders; no call or media connection is made."
     ),
     OnboardingPage(
         icon = androidx.compose.material.icons.Icons.Default.Folder,
-        title = "File Sharing",
-        description = "Send files of any size with streaming transfer, encryption, and resume support. No size limits."
-    ),
-    OnboardingPage(
-        icon = androidx.compose.material.icons.Icons.Default.Group,
-        title = "Groups & Channels",
-        description = "Create groups with up to 200,000 members. Admin tools, polls, reactions, and more."
+        title = "Cryptography is experimental",
+        description = "Some Rust crypto code exists, but it is not connected to message delivery or independently reviewed."
     ),
     OnboardingPage(
         icon = androidx.compose.material.icons.Icons.Default.Settings,
-        title = "Your Data, Your Rules",
-        description = "Open source, self-hosted options, local-first storage. You own your keys, your data, your identity."
+        title = "No security guarantee",
+        description = "This prototype does not establish end-to-end confidentiality, post-quantum protection, or safe delivery."
     )
 )
