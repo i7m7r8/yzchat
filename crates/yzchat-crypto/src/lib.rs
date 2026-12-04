@@ -43,6 +43,8 @@ pub mod sizes {
     pub const X25519_SHARED: usize = 32;
     pub const ED25519_PUBLIC: usize = 32;
     pub const ED25519_PRIVATE: usize = 64;
+    /// Seed representation used by `ed25519-dalek::SigningKey`.
+    pub const ED25519_SEED: usize = 32;
     pub const ED25519_SIGNATURE: usize = 64;
     pub const KYBER768_PUBLIC: usize = 1184;
     pub const KYBER768_PRIVATE: usize = 2400;
@@ -55,7 +57,10 @@ pub mod sizes {
     pub const HYBRID_KEM_PRIVATE: usize = KYBER768_PRIVATE + X25519_PRIVATE;
     pub const HYBRID_KEM_CIPHERTEXT: usize = KYBER768_CIPHERTEXT + X25519_PUBLIC;
     pub const HYBRID_SIGN_PUBLIC: usize = DILITHIUM3_PUBLIC + ED25519_PUBLIC;
-    pub const HYBRID_SIGN_PRIVATE: usize = DILITHIUM3_PRIVATE + ED25519_PRIVATE;
+    /// Private material stored by the hybrid signing keypair (ML-DSA secret + Ed25519 seed).
+    pub const HYBRID_SIGN_PRIVATE: usize = DILITHIUM3_PRIVATE + ED25519_SEED;
+    /// Versioned export length: magic/version, ML-DSA public key, and both secrets.
+    pub const HYBRID_SIGN_SECRET_EXPORT: usize = 5 + DILITHIUM3_PUBLIC + HYBRID_SIGN_PRIVATE;
     pub const HYBRID_SIGNATURE: usize = DILITHIUM3_SIGNATURE + ED25519_SIGNATURE;
     pub const CHACHA20POLY1305_KEY: usize = 32;
     pub const CHACHA20POLY1305_NONCE: usize = 12;
