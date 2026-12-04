@@ -2,17 +2,24 @@ package org.yzchat.navigation
 
 import androidx.compose.runtime.Composable
 import org.yzchat.ui.call.CallType
+import org.yzchat.ui.call.CallState
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import org.yzchat.ui.call.CallScreen
 import org.yzchat.ui.chat.ChatScreen
 import org.yzchat.ui.main.MainScreen
 import org.yzchat.ui.settings.SettingsScreen
+import org.yzchat.ui.settings.NotificationSettingsScreen
 import org.yzchat.ui.onboarding.OnboardingScreen
 import org.yzchat.ui.onboarding.WelcomeScreen
 
 @Composable
-fun AppNavHost() {
+fun AppNavHost(
+    themeMode: String,
+    onThemeModeChange: (String) -> Unit,
+    language: String,
+    onLanguageChange: (String) -> Unit
+) {
     val navController = rememberNavController()
 
     androidx.navigation.compose.NavHost(navController, startDestination = "onboarding") {
@@ -27,8 +34,6 @@ fun AppNavHost() {
         composable("main") {
             MainScreen(
                 onChatClick = { name -> navController.navigate("chat/$name") },
-                onNewChatClick = { /* Show new chat dialog */ },
-                onCallClick = { /* Show call log */ },
                 onSettingsClick = { navController.navigate("settings") }
             )
         }
@@ -41,7 +46,8 @@ fun AppNavHost() {
             ChatScreen(
                 contactName = contactName,
                 onBackClick = { navController.popBackStack() },
-                onSendMessage = { _ -> false }
+                onSendMessage = { _ -> false },
+                canSendMessage = false
             )
         }
 
@@ -66,12 +72,27 @@ fun AppNavHost() {
                 onSpeakerToggle = { /* Speaker */ },
                 onCameraToggle = { /* Camera */ },
                 onFlipCamera = { /* Flip */ },
-                onPipToggle = { /* PiP */ }
+                onPipToggle = { /* PiP */ },
+                callState = CallState.Failed,
+                callAvailable = false
             )
         }
 
         composable("settings") {
-            SettingsScreen(onBackClick = { navController.popBackStack() })
+            SettingsScreen(
+                onBackClick = { navController.popBackStack() },
+                themeMode = themeMode,
+                onThemeModeChange = onThemeModeChange,
+                language = language,
+                onLanguageChange = onLanguageChange,
+                onNotificationSettingsClick = { navController.navigate("notification-settings") }
+            )
+        }
+        composable("notification-settings") {
+            NotificationSettingsScreen(
+                onBackClick = { navController.popBackStack() },
+                language = language
+            )
         }
     }
 }
