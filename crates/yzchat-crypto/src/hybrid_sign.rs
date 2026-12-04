@@ -205,11 +205,16 @@ impl HybridSign {
 }
 
 impl HybridSignKeypair {
-    /// Get verification key
+    /// Get verification key. If the stored Ed25519 secret has an invalid length,
+    /// the Ed25519 public component is empty so subsequent verification fails closed.
     pub fn verify_key(&self) -> HybridVerifyKey {
+        let ed25519_pk = SigningKey::try_from(self.ed25519_sk.as_slice())
+            .map(|signing_key| signing_key.verifying_key().to_bytes().to_vec())
+            .unwrap_or_default();
+
         HybridVerifyKey {
             dilithium_pk: self.dilithium_pk.clone(),
-            ed25519_pk: Vec::new(), // placeholder - derive from ed25519_sk if needed
+            ed25519_pk,
         }
     }
 
@@ -246,5 +251,42 @@ impl HybridSignKeypair {
             dilithium_sk: sk_bytes[..sizes::DILITHIUM3_PRIVATE].to_vec(),
             ed25519_sk: sk_bytes[sizes::DILITHIUM3_PRIVATE..].to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HybridSign;
+
+    #[test]
+    fn generated_verify_key_contains_matching_ed25519_public_key() {
+        let keypair = HybridSign::generate().expect("key generation should succeed");
+        let message = b"key binding test";
+        let domain = b"yzchat/test/v1";
+        let signature = HybridSign::sign(&keypair, message, domain)
+            .expect("signing should succeed");
+        let verify_key = keypair.verify_key();
+
+        HybridSign::verify(&verify_key, message, &signature, domain)
+            .expect("generated hybrid key must verify its own signature");
+
+        let encoded = keypair.verify_key_bytes();
+        let decoded = HybridSign::verify_key_from_bytes(&encoded)
+            .expect("generated verification key should round-trip");
+        HybridSign::verify(&decoded, message, &signature, domain)
+            .expect("round-tripped hybrid key must verify its own signature");
+    }
+
+    #[test]
+    fn malformed_ed25519_secret_yields_nonverifying_public_component() {
+        let mut keypair = HybridSign::generate().expect("key generation should succeed");
+        keypair.ed25519_sk.clear();
+        let other_keypair = HybridSign::generate().expect("second key generation should succeed");
+        let signature = HybridSign::sign(&other_keypair, b"message", b"domain")
+            .expect("second key should sign");
+
+        let error = HybridSign::verify(&keypair.verify_key(), b"message", &signature, b"domain")
+            .expect_err("invalid key must fail closed");
+        assert!(matches!(error, crate::CryptoError::InvalidKeyFormat));
     }
 }
