@@ -1,8 +1,6 @@
 package org.yzchat.navigation
 
 import androidx.compose.runtime.Composable
-import androidx.lifecycle.viewmodel.compose.viewModel
-import org.yzchat.YzchatViewModel
 import org.yzchat.ui.call.CallType
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -44,9 +42,7 @@ fun AppNavHost() {
             ChatScreen(
                 contactName = contactName,
                 onBackClick = { navController.popBackStack() },
-                onCallClick = { navController.navigate("call/$contactName/voice") },
-                onVideoClick = { navController.navigate("call/$contactName/video") },
-                onSendMessage = { text -> /* Send via yzchatCore */ }
+                onSendMessage = { _ -> false }
             )
         }
 

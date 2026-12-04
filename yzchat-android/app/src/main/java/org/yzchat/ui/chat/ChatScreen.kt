@@ -69,14 +69,12 @@ import androidx.compose.ui.text.style.TextOverflow
 fun ChatScreen(
     contactName: String,
     contactAvatar: String? = null,
-    isOnline: Boolean = true,
+    messages: List<MessageItem> = emptyList(),
     onBackClick: () -> Unit,
-    onCallClick: () -> Unit,
-    onVideoClick: () -> Unit,
-    onSendMessage: (String) -> Unit
+    onSendMessage: (String) -> Boolean
 ) {
     var messageText by remember { mutableStateOf("") }
-    val scrollState = rememberScrollState()
+    var sendStatus by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -86,13 +84,12 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Avatar
                         Box(
                             modifier = Modifier.size(40.dp).clip(CircleShape)
                                 .background(getAvatarColor(contactName))
                         ) {
                             Text(
-                                text = contactName.first().uppercase(),
+                                text = contactName.firstOrNull()?.uppercase() ?: "?",
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -108,13 +105,9 @@ fun ChatScreen(
                                 fontWeight = FontWeight.Medium
                             )
                             Text(
-                                text = if (isOnline) "online" else "offline",
+                                text = "Presence unavailable",
                                 fontSize = 12.sp,
-                                color = if (isOnline) {
-                                    androidx.compose.material3.MaterialTheme.colorScheme.tertiary
-                                } else {
-                                    androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
-                                }
+                                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -122,17 +115,6 @@ fun ChatScreen(
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onVideoClick) {
-                        Icon(Icons.Default.Videocam, contentDescription = "Video call")
-                    }
-                    IconButton(onClick = onCallClick) {
-                        Icon(Icons.Default.Call, contentDescription = "Voice call")
-                    }
-                    IconButton(onClick = { /* More options */ }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "More")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -146,7 +128,6 @@ fun ChatScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Messages list
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -156,27 +137,45 @@ fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 8.dp)
             ) {
-                items(messages) { message ->
-                    MessageBubble(message)
+                if (messages.isEmpty()) {
+                    item {
+                        Text(
+                            text = "Messaging isn't connected yet; no chat history is loaded.",
+                            modifier = Modifier.fillMaxWidth().padding(24.dp),
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    items(items = messages, key = { it.id }) { message ->
+                        MessageBubble(message)
+                    }
                 }
+            }
+
+            sendStatus?.let { status ->
+                Text(
+                    text = status,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    color = androidx.compose.material3.MaterialTheme.colorScheme.error
+                )
             }
 
             Divider(
                 color = androidx.compose.material3.MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
             )
 
-            // Input area
             MessageInput(
                 messageText = messageText,
-                onMessageTextChange = { messageText = it },
-                onSendClick = {
-                    if (messageText.isNotBlank()) {
-                        onSendMessage(messageText)
-                        messageText = ""
-                    }
+                onMessageTextChange = {
+                    messageText = it
+                    sendStatus = null
                 },
-                onAttachClick = { /* Attach file */ },
-                onMicClick = { /* Voice message */ }
+                onSendClick = {
+                    val state = attemptMessageSend(messageText, onSendMessage)
+                    messageText = state.draft
+                    sendStatus = state.status
+                }
             )
         }
     }
@@ -187,9 +186,7 @@ fun ChatScreen(
 fun MessageInput(
     messageText: String,
     onMessageTextChange: (String) -> Unit,
-    onSendClick: () -> Unit,
-    onAttachClick: () -> Unit,
-    onMicClick: () -> Unit
+    onSendClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -197,12 +194,6 @@ fun MessageInput(
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconButton(onClick = onAttachClick) {
-            Icon(Icons.Default.AttachFile, contentDescription = "Attach")
-        }
-
-        androidx.compose.foundation.layout.Spacer(modifier = Modifier.width(4.dp))
-
         androidx.compose.material3.TextField(
             value = messageText,
             onValueChange = onMessageTextChange,
@@ -220,14 +211,7 @@ fun MessageInput(
             shape = RoundedCornerShape(24.dp)
         )
 
-        androidx.compose.foundation.layout.Spacer(modifier = Modifier.width(4.dp))
-
-        if (messageText.isBlank()) {
-            IconButton(onClick = onMicClick) {
-                Icon(Icons.Default.Mic, contentDescription = "Voice message",
-                    tint = androidx.compose.material3.MaterialTheme.colorScheme.primary)
-            }
-        } else {
+        if (messageText.isNotBlank()) {
             IconButton(onClick = onSendClick) {
                 Icon(Icons.Default.Send, contentDescription = "Send",
                     tint = androidx.compose.material3.MaterialTheme.colorScheme.primary)
@@ -253,16 +237,27 @@ data class MessageItem(
 enum class MessageType { Text, Image, Video, File, Voice, Call }
 enum class MessageStatus { Sending, Sent, Delivered, Read, Failed }
 
-// Sample messages
-val messages = listOf(
-    MessageItem("1", "Alice", "Hey! How are you?", "10:30", false),
-    MessageItem("2", "You", "I'm doing great! Thanks for asking.", "10:31", true, status = MessageStatus.Read),
-    MessageItem("3", "Alice", "That's awesome to hear 😊", "10:32", false),
-    MessageItem("4", "You", "How about you?", "10:32", true, status = MessageStatus.Read),
-    MessageItem("5", "Alice", "Pretty good! Just finished a project.", "10:33", false),
-    MessageItem("6", "Alice", "IMG_2024.jpg", "10:34", false, type = MessageType.Image),
-    MessageItem("7", "You", "Nice photo! Where was this taken?", "10:35", true, status = MessageStatus.Delivered),
-)
+internal data class MessageDraftState(val draft: String, val status: String?)
+
+internal fun attemptMessageSend(
+    draft: String,
+    onSendMessage: (String) -> Boolean
+): MessageDraftState {
+    if (draft.isBlank()) return MessageDraftState(draft, null)
+
+    val accepted = try {
+        onSendMessage(draft)
+    } catch (_: Exception) {
+        false
+    }
+
+    return if (accepted) {
+        MessageDraftState("", null)
+    } else {
+        MessageDraftState(draft, "Message not sent. Your draft is still here.")
+    }
+}
+
 
 // Helper function
 fun getAvatarColor(name: String): Color {
