@@ -51,7 +51,12 @@ pub mod sizes {
     pub const KYBER768_CIPHERTEXT: usize = 1088;
     pub const KYBER768_SHARED: usize = 32;
     pub const DILITHIUM3_PUBLIC: usize = 1952;
-    pub const DILITHIUM3_PRIVATE: usize = 4000;
+    /// Serialized secret-key length used by pqcrypto-dilithium 0.5's Dilithium3 format.
+    /// Keep this fixed for the v1 export format; older Dilithium3 encodings used 4000 bytes.
+    pub const DILITHIUM3_PRIVATE: usize = 4032;
+    // Fail the build if the dependency's representation changes; that needs a deliberate
+    // export-version/compatibility decision rather than silently changing the v1 byte layout.
+    const _: () = assert!(DILITHIUM3_PRIVATE == pqcrypto_dilithium::dilithium3::secret_key_bytes());
     pub const DILITHIUM3_SIGNATURE: usize = 3309;
     pub const HYBRID_KEM_PUBLIC: usize = KYBER768_PUBLIC + X25519_PUBLIC;
     pub const HYBRID_KEM_PRIVATE: usize = KYBER768_PRIVATE + X25519_PRIVATE;
