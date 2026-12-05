@@ -39,19 +39,13 @@ pub fn candidate_identity_fingerprint(public_key_bytes: &[u8]) -> Result<String>
         .chain_update(public_key_bytes)
         .finalize();
 
-    let mut encoded = [0u8; 64];
-    for (index, byte) in digest.iter().enumerate() {
-        encoded[index * 2] = HEX[(byte >> 4) as usize];
-        encoded[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
-    }
-
     let mut display = String::with_capacity(79);
-    for (index, group) in encoded.chunks_exact(4).enumerate() {
-        if index != 0 {
+    for (index, byte) in digest.iter().enumerate() {
+        if index != 0 && index & 1 == 0 {
             display.push(' ');
         }
-        // Every byte comes from the ASCII HEX table above.
-        display.push_str(std::str::from_utf8(group).expect("uppercase hex is ASCII"));
+        display.push(HEX[(byte >> 4) as usize] as char);
+        display.push(HEX[(byte & 0x0f) as usize] as char);
     }
     Ok(display)
 }
