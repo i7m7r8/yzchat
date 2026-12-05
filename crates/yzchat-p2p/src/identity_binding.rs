@@ -1,10 +1,12 @@
 //! Versioned identity-to-Noise static-key bindings for the experimental channel.
 //!
 //! A signature only proves control of the supplied identity signing key. It does
-//! not establish that the key belongs to a person. Callers MUST construct
-//! [`OutOfBandIdentityPin`] only from a contact identity they already verified
-//! out of band (for example, by comparing fingerprints in person). This module
-//! is not connected to Android contact storage or the app's key enrollment.
+//! not establish that the key belongs to a person. [`extract_untrusted_identity_candidate`]
+//! exposes that self-asserted key only as an untrusted candidate for out-of-band
+//! comparison. Callers MUST construct [`OutOfBandIdentityPin`] only from a contact
+//! identity they independently verified (for example, by comparing fingerprints
+//! in person). This module is not connected to Android contact storage or the
+//! app's key enrollment; candidate extraction never enrolls or persists a key.
 //!
 //! The binding is a fixed, canonical binary transcript with explicit format and
 //! algorithm IDs, bounded ASCII scope fields, exact key/signature lengths, and a
@@ -124,6 +126,42 @@ impl VerifiedNoisePeerPin {
     }
 }
 
+/// A self-asserted identity key extracted from a valid binding, explicitly not trusted.
+///
+/// The signature proves only that whoever produced this binding controls the
+/// included identity signing key. It does not identify a person, verify a
+/// contact, prove control of the Noise private key, or authenticate a live
+/// connection. Bindings have no expiry and may be replayed. Compare
+/// `identity_public_key_bytes` with an independently obtained fingerprint/key
+/// out of band before creating any [`OutOfBandIdentityPin`]. No automatic
+/// conversion to a verified pin is provided. A caller can still misuse the
+/// pin constructor by passing these bytes without independent verification.
+/// This value is never persisted by this module.
+#[derive(Clone, Debug)]
+pub struct UntrustedIdentityCandidate {
+    identity_key: Vec<u8>,
+    scope: BindingScope,
+    noise_static: [u8; NOISE_STATIC_KEY_LEN],
+}
+
+impl UntrustedIdentityCandidate {
+    /// Self-asserted hybrid identity public key bytes for out-of-band comparison.
+    pub fn identity_public_key_bytes(&self) -> &[u8] {
+        &self.identity_key
+    }
+
+    /// Noise static key covered by the self-asserted identity's valid signature.
+    /// This is not approved for use in a session until separately authenticated.
+    pub fn noise_static_public_key(&self) -> &[u8; NOISE_STATIC_KEY_LEN] {
+        &self.noise_static
+    }
+
+    /// Scope asserted by the binding and checked against the caller's expectation.
+    pub fn scope(&self) -> &BindingScope {
+        &self.scope
+    }
+}
+
 /// In-memory conflict guard for a contact identity's context/device binding.
 ///
 /// Callers still need durable, authenticated storage for pins across restarts.
@@ -211,6 +249,30 @@ pub fn issue_binding(
     Ok(encoded)
 }
 
+/// Extract a self-asserted identity candidate from a binding after checking its
+/// canonical encoding, proof of possession, and exact independently expected scope.
+///
+/// `expected_scope` must come from the caller's protocol/contact context, not
+/// from the untrusted binding. Success is not authentication: the included key
+/// is not compared to a verified contact identity, and the result is not a pin.
+/// It is only suitable for displaying/comparing an out-of-band fingerprint.
+pub fn extract_untrusted_identity_candidate(
+    encoded_binding: &[u8],
+    expected_scope: &BindingScope,
+) -> Result<UntrustedIdentityCandidate> {
+    let parsed = decode_binding(encoded_binding)?;
+    ensure!(
+        parsed.scope == *expected_scope,
+        "binding context/device scope mismatch"
+    );
+    verify_binding_proof(&parsed)?;
+    Ok(UntrustedIdentityCandidate {
+        identity_key: parsed.identity_key,
+        scope: parsed.scope,
+        noise_static: parsed.noise_static,
+    })
+}
+
 /// Verify a binding only against a separately supplied identity pin and exact
 /// expected context/device scope. A self-signed identity from the input is
 /// never trusted. The returned pin can be used by the Noise channel wrappers.
@@ -228,16 +290,21 @@ fn verify_binding(
         parsed.scope == *expected_scope,
         "binding context/device scope mismatch"
     );
-    let verify_key: HybridVerifyKey = HybridSign::verify_key_from_bytes(&parsed.identity_key)
-        .context("parsing bound hybrid identity verification key")?;
-    let unsigned = encode_unsigned(&parsed.identity_key, &parsed.scope, &parsed.noise_static)?;
-    HybridSign::verify(&verify_key, &unsigned, &parsed.signature, SIGNATURE_DOMAIN)
-        .context("identity-to-Noise-key proof-of-possession verification failed")?;
+    verify_binding_proof(&parsed)?;
     Ok(VerifiedNoisePeerPin {
         identity_key: parsed.identity_key,
         scope: parsed.scope,
         noise_static: parsed.noise_static,
     })
+}
+
+/// Shared signature check; callers must perform their own trust checks first.
+fn verify_binding_proof(parsed: &ParsedBinding) -> Result<()> {
+    let verify_key: HybridVerifyKey = HybridSign::verify_key_from_bytes(&parsed.identity_key)
+        .context("parsing bound hybrid identity verification key")?;
+    let unsigned = encode_unsigned(&parsed.identity_key, &parsed.scope, &parsed.noise_static)?;
+    HybridSign::verify(&verify_key, &unsigned, &parsed.signature, SIGNATURE_DOMAIN)
+        .context("identity-to-Noise-key proof-of-possession verification failed")
 }
 
 struct ParsedBinding {
@@ -380,8 +447,8 @@ fn validate_noise_key(key: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        issue_binding, verify_binding, BindingPinSet, BindingScope, OutOfBandIdentityPin,
-        MAX_BINDING_BYTES,
+        extract_untrusted_identity_candidate, issue_binding, verify_binding, BindingPinSet,
+        BindingScope, OutOfBandIdentityPin, MAX_BINDING_BYTES,
     };
     use yzchat_crypto::HybridSign;
 
@@ -433,6 +500,64 @@ mod tests {
         )
         .is_err());
         assert!(BindingScope::new("yzchat/p2p/noise-ik/25519/v2", DEVICE).is_err());
+    }
+
+    #[test]
+    fn candidate_extraction_returns_only_an_untrusted_self_assertion() {
+        let identity = HybridSign::generate().unwrap();
+        let encoded = issue_binding(&identity, &scope(), &noise_key(6)).unwrap();
+        let candidate = extract_untrusted_identity_candidate(&encoded, &scope()).unwrap();
+
+        let expected_identity_key = identity.verify_key_bytes();
+        assert_eq!(
+            candidate.identity_public_key_bytes(),
+            expected_identity_key.as_slice()
+        );
+        assert_eq!(candidate.noise_static_public_key(), &noise_key(6));
+        assert_eq!(candidate.scope(), &scope());
+
+        // A valid attacker-controlled candidate must still fail the separately
+        // pinned contact identity check; self-signature is not contact trust.
+        let contact = HybridSign::generate().unwrap();
+        let contact_pin =
+            OutOfBandIdentityPin::from_verified_contact_key(&contact.verify_key_bytes()).unwrap();
+        let pins = BindingPinSet::default();
+        assert!(pins
+            .verify_and_pin(&encoded, &contact_pin, &scope())
+            .is_err());
+        assert!(pins.pins.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn candidate_extraction_rejects_malformed_wrong_scope_and_bad_proof() {
+        let identity = HybridSign::generate().unwrap();
+        let encoded = issue_binding(&identity, &scope(), &noise_key(5)).unwrap();
+
+        assert!(
+            extract_untrusted_identity_candidate(&encoded[..encoded.len() - 1], &scope()).is_err()
+        );
+        assert!(extract_untrusted_identity_candidate(
+            &encoded,
+            &BindingScope::new(CONTEXT, "device:other-phone").unwrap()
+        )
+        .is_err());
+
+        let mut tampered_transcript = encoded.clone();
+        let noise_start = 8
+            + 2
+            + yzchat_crypto::sizes::HYBRID_SIGN_PUBLIC
+            + 2
+            + CONTEXT.len()
+            + 2
+            + DEVICE.len()
+            + 2;
+        tampered_transcript[noise_start] ^= 1;
+        assert!(extract_untrusted_identity_candidate(&tampered_transcript, &scope()).is_err());
+
+        let mut wrong_signature = encoded;
+        let signature_start = wrong_signature.len() - yzchat_crypto::sizes::HYBRID_SIGNATURE + 2;
+        wrong_signature[signature_start] ^= 1;
+        assert!(extract_untrusted_identity_candidate(&wrong_signature, &scope()).is_err());
     }
 
     #[test]
