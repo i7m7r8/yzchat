@@ -12,6 +12,8 @@ import org.yzchat.data.YzchatDatabase
 import org.yzchat.data.dao.*
 import org.yzchat.data.security.AndroidKeystoreSecretStringCipher
 import org.yzchat.data.security.SecretStorageMigration
+import org.yzchat.data.security.PeerIdentityBindingMigration
+import org.yzchat.data.security.PeerIdentityBindingGuard
 import org.yzchat.data.security.SecretStringCipher
 
 @Module
@@ -29,7 +31,8 @@ object DatabaseModule {
             context,
             YzchatDatabase::class.java,
             "yzchat.db"
-        ).addMigrations(SecretStorageMigration).build()
+        ).addMigrations(SecretStorageMigration, PeerIdentityBindingMigration)
+            .addCallback(PeerIdentityBindingGuard).build()
     }
 
     @Provides
