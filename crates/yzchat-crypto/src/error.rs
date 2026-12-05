@@ -37,6 +37,9 @@ pub enum CryptoError {
     #[error("Missing DH ratchet for key derivation")]
     MissingDhRatchet,
 
+    #[error("Ratchet operations are unavailable until the protocol is verified")]
+    RatchetUnavailable,
+
     #[error("Ratchet state corrupted")]
     RatchetStateCorrupted,
 
