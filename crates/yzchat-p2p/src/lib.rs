@@ -8,6 +8,7 @@
 //! deprecated `net` module is resolved. The crate compiles cleanly.
 
 pub mod authenticated_channel;
+pub mod identity_fingerprint;
 pub mod identity_binding;
 
 use dashmap::DashMap;
