@@ -9,6 +9,8 @@ import org.yzchat.data.dao.*
 import org.yzchat.data.entity.*
 import org.yzchat.data.converter.Converters
 import org.yzchat.data.security.SecretStorageMigration
+import org.yzchat.data.security.PeerIdentityBindingMigration
+import org.yzchat.data.security.PeerIdentityBindingGuard
 
 @Database(
     entities = [
@@ -22,8 +24,9 @@ import org.yzchat.data.security.SecretStorageMigration
         PreKeyEntity::class,
         IdentityEntity::class,
         EncryptionKeyPairEntity::class,
+        PeerIdentityBindingEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -34,6 +37,7 @@ abstract class YzchatDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun groupDao(): GroupDao
     abstract fun settingsDao(): SettingsDao
+    abstract fun peerIdentityBindingDao(): PeerIdentityBindingDao
 
     companion object {
         @Suppress("UNUSED_PARAMETER")
@@ -45,7 +49,8 @@ abstract class YzchatDatabase : RoomDatabase() {
                     context.applicationContext,
                     YzchatDatabase::class.java,
                     "yzchat.db"
-                ).addMigrations(SecretStorageMigration).build()
+                ).addMigrations(SecretStorageMigration, PeerIdentityBindingMigration)
+                    .addCallback(PeerIdentityBindingGuard).build()
                 INSTANCE = instance
                 instance
             }
