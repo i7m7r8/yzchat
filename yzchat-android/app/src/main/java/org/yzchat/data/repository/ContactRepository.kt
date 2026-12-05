@@ -2,8 +2,6 @@ package org.yzchat.data.repository
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.decodeFromString
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import org.yzchat.data.dao.ContactDao
@@ -24,15 +22,8 @@ class ContactRepository @Inject constructor(
             identityKey = identity.toHexString(),
             alias = alias,
             isOnline = false,
-            capabilities = PeerCapabilities(
-                supportsVoice = true,
-                supportsVideo = true,
-                supportsScreenShare = true,
-                supportsFileTransfer = true,
-                supportsGroups = true,
-                maxVideoResolution = "P4K",
-                supportedCodecs = listOf("AV1", "VP9", "OPUS")
-            ).toJsonString()
+            // Capabilities must come from a verified peer negotiation; none exists yet.
+            capabilities = null
         )
         contactDao.insert(entity)
     }
@@ -66,21 +57,14 @@ class ContactRepository @Inject constructor(
     }
 }
 
-private fun ContactEntity.toContact(): Contact {
+internal fun ContactEntity.toContact(): Contact {
     return Contact(
         identity = identityPublicKeyFromHexString(identityKey),
         alias = alias,
         isOnline = isOnline,
         lastSeen = lastSeen?.toInstant(TimeZone.UTC)?.toEpochMilliseconds(),
-        capabilities = capabilities?.let { peerCapabilitiesFromJsonString(it) } ?: PeerCapabilities(
-            supportsVoice = true,
-            supportsVideo = true,
-            supportsScreenShare = true,
-            supportsFileTransfer = true,
-            supportsGroups = true,
-            maxVideoResolution = "P4K",
-            supportedCodecs = listOf("AV1", "VP9", "OPUS")
-        )
+        // Ignore legacy cached values: these were locally fabricated, not peer-verified.
+        capabilities = PeerCapabilities()
     )
 }
 
@@ -91,12 +75,4 @@ private fun IdentityPublicKey.toHexString(): String {
 private fun identityPublicKeyFromHexString(hex: String): IdentityPublicKey {
     require(hex.length % 2 == 0) { "Identity public key hex must have an even length" }
     return IdentityPublicKey(hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray())
-}
-
-private fun PeerCapabilities.toJsonString(): String {
-    return kotlinx.serialization.json.Json.encodeToString(this)
-}
-
-private fun peerCapabilitiesFromJsonString(json: String): PeerCapabilities {
-    return kotlinx.serialization.json.Json.decodeFromString(json)
 }
