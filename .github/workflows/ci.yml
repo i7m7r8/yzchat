@@ -177,10 +177,15 @@ jobs:
             echo "::error::KVM device is unavailable on this runner."
             exit 1
           fi
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          test -r /dev/kvm && test -w /dev/kvm || { echo "::error::KVM is not accessible to the runner."; exit 1; }
+          runner_user="$(id -un)"
+          # Grant only this ephemeral runner account access; avoid world-writable KVM.
+          sudo chown "$runner_user" /dev/kvm
+          sudo chmod u+rw /dev/kvm
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            ls -l /dev/kvm
+            echo "::error::KVM is not accessible to runner user '$runner_user'."
+            exit 1
+          fi
 
       - name: Run Android instrumentation tests
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
