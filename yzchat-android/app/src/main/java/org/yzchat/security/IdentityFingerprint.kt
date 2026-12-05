@@ -3,7 +3,7 @@ package org.yzchat.security
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 
-// Rust's HybridVerifyKey encoding is ML-DSA-65 public bytes followed by Ed25519.
+// Rust's HybridVerifyKey encoding is Dilithium3 public bytes followed by Ed25519.
 private const val DILITHIUM3_PUBLIC_KEY_BYTES = 1_952
 private const val ED25519_PUBLIC_KEY_BYTES = 32
 private const val HYBRID_SIGN_PUBLIC_KEY_BYTES =
