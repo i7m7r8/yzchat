@@ -9,6 +9,9 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 dashmap = { workspace = true }
 rand = { workspace = true }
+yzchat-crypto = { path = "../yzchat-crypto" }
+# Reuse the same reviewed Noise framework used by yzchat-crypto.
+snow = { version = "0.9" }
 
 [features]
 default = ["std"]
