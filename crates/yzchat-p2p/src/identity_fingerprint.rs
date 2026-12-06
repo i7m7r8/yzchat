@@ -63,7 +63,7 @@ pub fn parse_identity_public_key_hex(encoded: &str) -> Result<Vec<u8>> {
     );
 
     let mut decoded = Vec::with_capacity(IDENTITY_PUBLIC_KEY_BYTES);
-    for pair in encoded.as_bytes().chunks_exact(2) {
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
         let high = hex_nibble(pair[0]).ok_or_else(|| {
             anyhow::anyhow!("identity public key hex contains a non-hex character")
         })?;
@@ -178,7 +178,7 @@ mod tests {
             assert!(parse_identity_public_key_hex(&malformed).is_err());
         }
 
-        for invalid_byte in [b'G', b' ', b':', b'\t'] {
+        for invalid_byte in *b"G :\t" {
             let mut bad_ascii = valid.clone().into_bytes();
             bad_ascii[0] = invalid_byte;
             assert!(
