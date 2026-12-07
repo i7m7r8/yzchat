@@ -61,17 +61,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.unit.sp
-
-/** A conversation summary from the local inbox state; this UI never invents sample chats. */
-data class ChatItem(
-    val id: String,
-    val name: String,
-    val preview: String,
-    val timeLabel: String,
-    val unreadCount: Int = 0,
-    val isMuted: Boolean = false
-)
 
 private data class MainTab(
     val index: Int,
@@ -85,8 +77,9 @@ fun MainScreen(
     onChatClick: (conversationId: String) -> Unit,
     onNewChatClick: (() -> Unit)? = null,
     onSettingsClick: () -> Unit,
-    chats: List<ChatItem> = emptyList()
+    inboxViewModel: SavedConversationInboxViewModel = hiltViewModel()
 ) {
+    val inboxState by inboxViewModel.state.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var searchVisible by rememberSaveable { mutableStateOf(false) }
     val tabs = remember {
@@ -156,9 +149,10 @@ fun MainScreen(
     ) { innerPadding ->
         when (selectedTab) {
             0 -> ChatsTab(
-                chats = chats,
+                state = inboxState,
                 searchVisible = searchVisible,
                 onChatClick = onChatClick,
+                onRetry = inboxViewModel::refresh,
                 modifier = Modifier.padding(innerPadding)
             )
             1 -> EmptySection(
