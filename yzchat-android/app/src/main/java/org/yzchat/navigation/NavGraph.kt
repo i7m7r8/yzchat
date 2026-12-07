@@ -6,7 +6,7 @@ import org.yzchat.ui.call.CallState
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import org.yzchat.ui.call.CallScreen
-import org.yzchat.ui.chat.ChatScreen
+import org.yzchat.ui.chat.ConversationLookupScreen
 import org.yzchat.ui.main.MainScreen
 import org.yzchat.ui.settings.SettingsScreen
 import org.yzchat.ui.settings.NotificationSettingsScreen
@@ -33,8 +33,8 @@ fun AppNavHost(
 
         composable("main") {
             MainScreen(
-                onChatClick = { conversationId, displayName ->
-                    ChatDestination.routeFor(conversationId, displayName)?.let { route ->
+                onChatClick = { conversationId ->
+                    ChatDestination.routeFor(conversationId)?.let { route ->
                         navController.navigate(route)
                     }
                 },
@@ -47,40 +47,16 @@ fun AppNavHost(
             arguments = listOf(
                 androidx.navigation.navArgument(ChatDestination.ARGUMENT) {
                     type = androidx.navigation.NavType.StringType
-                },
-                androidx.navigation.navArgument(ChatDestination.DISPLAY_NAME_ARGUMENT) {
-                    type = androidx.navigation.NavType.StringType
-                    defaultValue = "Conversation"
                 }
             )
         ) { backStackEntry ->
             val conversationId = backStackEntry.arguments
                 ?.getString(ChatDestination.ARGUMENT)
-                ?.takeIf { it.isNotBlank() }
-            if (conversationId != null) {
-                val displayName = backStackEntry.arguments
-                    ?.getString(ChatDestination.DISPLAY_NAME_ARGUMENT)
-                    ?.takeIf { it.isNotBlank() }
-                    ?: "Conversation"
-                ChatScreen(
-                    conversationId = conversationId,
-                    conversationTitle = displayName,
-                    onBackClick = { navController.popBackStack() },
-                    onSendMessage = { _ -> false },
-                    canSendMessage = false
-                )
-            } else {
-                androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { navController.popBackStack() },
-                    title = { androidx.compose.material3.Text("Conversation unavailable") },
-                    text = { androidx.compose.material3.Text("This conversation has no valid local ID.") },
-                    confirmButton = {
-                        androidx.compose.material3.TextButton(onClick = { navController.popBackStack() }) {
-                            androidx.compose.material3.Text("Back")
-                        }
-                    }
-                )
-            }
+                .orEmpty()
+            ConversationLookupScreen(
+                conversationId = conversationId,
+                onBackClick = { navController.popBackStack() }
+            )
         }
 
         composable(
