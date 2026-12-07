@@ -26,6 +26,9 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id")
     suspend fun get(id: String): ConversationEntity?
 
+    @Query("SELECT * FROM conversations WHERE id = :id")
+    fun observeById(id: String): Flow<ConversationEntity?>
+
     @Query("SELECT * FROM conversations WHERE isArchived = 0 ORDER BY updatedAt DESC")
     fun getAllActive(): Flow<List<ConversationEntity>>
 
