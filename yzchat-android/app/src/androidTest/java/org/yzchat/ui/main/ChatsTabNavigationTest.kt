@@ -19,21 +19,21 @@ class ChatsTabNavigationTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun clickingChatEmitsStableLocalIdAndSeparateDisplayName() {
+    fun clickingChatEmitsOnlyStableLocalId() {
         val conversation = ChatItem(
             id = "local-conversation-7",
             name = "Alice",
             preview = "Preview only",
             timeLabel = "Today"
         )
-        var clicked: Pair<String, String>? = null
+        var clicked: String? = null
 
         composeRule.setContent {
             MaterialTheme {
                 ChatsTab(
                     chats = listOf(conversation),
                     searchVisible = false,
-                    onChatClick = { id, name -> clicked = id to name }
+                    onChatClick = { id -> clicked = id }
                 )
             }
         }
@@ -42,6 +42,6 @@ class ChatsTabNavigationTest {
             .onNode(hasText("Alice", substring = true) and hasClickAction())
             .performClick()
 
-        assertEquals(conversation.id to conversation.name, clicked)
+        assertEquals(conversation.id, clicked)
     }
 }
