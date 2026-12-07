@@ -5,18 +5,13 @@ import java.nio.charset.StandardCharsets
 
 /** Builds navigation paths from a local conversation key, never from a contact name. */
 internal object ChatDestination {
-    const val ROUTE = "chat/{conversationId}?displayName={displayName}"
+    const val ROUTE = "chat/{conversationId}"
     const val ARGUMENT = "conversationId"
-    const val DISPLAY_NAME_ARGUMENT = "displayName"
 
-    /** Keeps the ID in the path and the presentation-only label in a separately encoded query. */
-    fun routeFor(conversationId: String, displayName: String): String? {
+    /** Route only the opaque local key; display names never belong in navigation arguments. */
+    fun routeFor(conversationId: String): String? {
         if (conversationId.isBlank()) return null
-
-        val encodedId = encode(conversationId)
-        val safeDisplayName = displayName.takeIf { it.isNotBlank() } ?: "Conversation"
-        val encodedDisplayName = encode(safeDisplayName)
-        return "chat/$encodedId?$DISPLAY_NAME_ARGUMENT=$encodedDisplayName"
+        return "chat/${encode(conversationId)}"
     }
 
     private fun encode(value: String): String =
