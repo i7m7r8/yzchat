@@ -210,6 +210,7 @@ fun MessageInput(
         androidx.compose.material3.TextField(
             value = messageText,
             onValueChange = onMessageTextChange,
+            enabled = canSendMessage,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
