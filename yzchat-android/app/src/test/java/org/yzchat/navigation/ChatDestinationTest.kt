@@ -10,26 +10,22 @@ import org.junit.Test
 
 class ChatDestinationTest {
     @Test
-    fun routeKeepsIdInPathAndDisplayNameInSeparateEncodedQuery() {
+    fun routeEncodesOnlyOpaqueConversationId() {
         val conversationId = "local/conversation %2F?tab=chat#draft"
-        val displayName = "Alice /? #1"
-        val route = ChatDestination.routeFor(conversationId, displayName)
+        val route = requireNotNull(ChatDestination.routeFor(conversationId))
 
-        assertEquals("chat", route?.substringBefore('/'))
-        val encodedId = requireNotNull(route).substringAfter("chat/").substringBefore('?')
-        val encodedDisplayName = route.substringAfter("displayName=")
+        assertEquals("chat", route.substringBefore('/'))
+        val encodedId = route.substringAfter("chat/")
         assertFalse(encodedId.contains('/'))
-        assertFalse(encodedDisplayName.contains('/'))
         assertTrue(encodedId.contains("%2F"))
-        assertTrue(encodedDisplayName.contains("%2F"))
+        assertFalse(route.contains("displayName"))
         assertEquals(conversationId, decode(encodedId))
-        assertEquals(displayName, decode(encodedDisplayName))
     }
 
     @Test
     fun missingConversationIdDoesNotProduceDestination() {
-        assertNull(ChatDestination.routeFor("", "Alice"))
-        assertNull(ChatDestination.routeFor("   ", "Alice"))
+        assertNull(ChatDestination.routeFor(""))
+        assertNull(ChatDestination.routeFor("   "))
     }
 
     private fun decode(value: String): String =
