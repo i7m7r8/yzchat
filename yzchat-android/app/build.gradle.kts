@@ -79,6 +79,7 @@ dependencies {
 
     val compose_bom = platform("androidx.compose:compose-bom:2024.02.00")
     implementation(compose_bom)
+    androidTestImplementation(compose_bom)
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
