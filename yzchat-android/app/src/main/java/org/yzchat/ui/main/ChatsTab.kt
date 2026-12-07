@@ -67,7 +67,7 @@ import androidx.compose.ui.unit.sp
 fun ChatsTab(
     chats: List<ChatItem> = emptyList(),
     searchVisible: Boolean = true,
-    onChatClick: (conversationId: String, displayName: String) -> Unit,
+    onChatClick: (conversationId: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -156,7 +156,7 @@ fun ChatsTab(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 items(items = filteredChats, key = { it.id }) { chat ->
-                    ChatRow(chat = chat, onClick = { onChatClick(chat.id, chat.name) })
+                    ChatRow(chat = chat, onClick = { onChatClick(chat.id) })
                 }
             }
         }
