@@ -1,0 +1,617 @@
+/*
+ * yzchat UniFFI Interface Definitions
+ * 
+ * Complete FFI surface for Android Kotlin ↔ Rust communication.
+ * All types use Uint8Array for binary data, Records for structured data.
+ * Error handling via Result<T, E> with descriptive error variants.
+ */
+
+namespace yzchat;
+
+// ============================================================================
+// ERROR TYPES
+// ============================================================================
+
+error CryptoError {
+    InvalidKeySize { expected: u32, actual: u32 },
+    InvalidKeyFormat,
+    InvalidCiphertextSize { expected: u32, actual: u32 },
+    InvalidCiphertextFormat,
+    InvalidSignatureSize { expected: u32, actual: u32 },
+    InvalidSignatureFormat,
+    DecapsulationFailed,
+    EncryptionFailed,
+    DecryptionFailed,
+    SignatureVerificationFailed { reason: string },
+    MissingDhRatchet,
+    RatchetUnavailable,
+    RatchetStateCorrupted,
+    MaxSkipExceeded,
+    NoiseError { reason: string },
+    SerializationError { reason: string },
+    Other { reason: string },
+}
+
+error P2PError {
+    NotStarted,
+    AlreadyStarted,
+    ConnectionFailed { reason: string },
+    PeerNotFound,
+    PeerNotConnected,
+    SendFailed { reason: string },
+    TransportError { reason: string },
+    DhtError { reason: string },
+    NatTraversalFailed { reason: string },
+}
+
+error MediaError {
+    NotInitialized,
+    EncoderError { reason: string },
+    DecoderError { reason: string },
+    CaptureError { reason: string },
+    RenderError { reason: string },
+    UnsupportedFormat,
+    CodecError { reason: string },
+}
+
+error CallError {
+    InvalidState { current: string, expected: string },
+    PeerUnavailable,
+    SignalingFailed { reason: string },
+    MediaNegotiationFailed { reason: string },
+    IceFailed { reason: string },
+    Timeout,
+    Ended,
+}
+
+error SignalingError {
+    NotStarted,
+    PeerNotFound,
+    InvalidState { current: string, expected: string },
+    SerializationError { reason: string },
+    SendFailed { reason: string },
+}
+
+// ============================================================================
+// CRYPTO TYPES
+// ============================================================================
+
+record IdentityPublicKey {
+    bytes: Uint8Array;
+}
+
+record IdentitySecretKey {
+    bytes: Uint8Array;
+}
+
+record EncryptionPublicKey {
+    bytes: Uint8Array;
+}
+
+record PreKey {
+    key_id: i32,
+    public_key: EncryptionPublicKey,
+    secret_key: Uint8Array,
+}
+
+record SignedPreKey {
+    key_id: i32,
+    public_key: EncryptionPublicKey,
+    signature: Uint8Array,
+}
+
+record KeyBundle {
+    identity_key: IdentityPublicKey,
+    signed_pre_key: SignedPreKey,
+    one_time_pre_keys: PreKey[],
+    timestamp: i64,
+}
+
+record HybridKemPublicKey {
+    kyber_pk: Uint8Array,
+    x25519_pk: Uint8Array,
+}
+
+record HybridKemSecretKey {
+    kyber_sk: Uint8Array,
+    x25519_sk: Uint8Array,
+}
+
+record HybridKemKeypair {
+    public_key: HybridKemPublicKey,
+    secret_key: HybridKemSecretKey,
+}
+
+record HybridKemCiphertext {
+    kyber_ct: Uint8Array,
+    x25519_ephemeral_pk: Uint8Array,
+}
+
+record HybridKemSharedSecret {
+    bytes: Uint8Array,
+}
+
+record HybridSignKeypair {
+    dilithium_pk: Uint8Array,
+    dilithium_sk: Uint8Array,
+    ed25519_sk: Uint8Array,
+}
+
+record HybridVerifyKey {
+    dilithium_pk: Uint8Array,
+    ed25519_pk: Uint8Array,
+}
+
+record HybridSignature {
+    dilithium_sig: Uint8Array,
+    ed25519_sig: Uint8Array,
+}
+
+// Double Ratchet types
+record RatchetHeader {
+    dh_public: HybridKemPublicKey,
+    message_number: u32,
+    previous_chain_length: u32,
+}
+
+record RatchetMessage {
+    header: RatchetHeader,
+    ciphertext: Uint8Array,
+}
+
+record RatchetState {
+    root_key: Uint8Array,
+    send_chain_key: Uint8Array,
+    send_message_number: u32,
+    send_chain_length: u32,
+    recv_chain_key: Uint8Array,
+    recv_message_number: u32,
+    recv_chain_length: u32,
+    next_dh_ratchet: HybridKemKeypair?,
+    skipped_keys: SkippedMessageKey[],
+    max_skip: u32,
+}
+
+record SkippedMessageKey {
+    dh_public: HybridKemPublicKey,
+    message_number: u32,
+    message_key: Uint8Array,
+}
+
+// ============================================================================
+// P2P TYPES
+// ============================================================================
+
+record Peer {
+    node_id: Uint8Array,
+    name: string?,
+    connected_at: u64?,
+}
+
+record IncomingMessage {
+    from: Uint8Array,
+    payload: Uint8Array,
+}
+
+enum P2PEvent {
+    PeerConnected { peer: Peer },
+    PeerDisconnected { node_id: Uint8Array },
+    IncomingStream { from: Uint8Array, stream_id: u64 },
+    IncomingMessage { message: IncomingMessage },
+    Error { error: P2PError },
+}
+
+// ============================================================================
+// MEDIA TYPES
+// ============================================================================
+
+record AudioFrame {
+    sequence: u64,
+    timestamp: u64,
+    payload: Uint8Array,
+    sample_rate: u32,
+    channels: u16,
+}
+
+record VideoFrame {
+    sequence: u64,
+    timestamp: u64,
+    payload: Uint8Array,
+    width: u32,
+    height: u32,
+    keyframe: boolean,
+}
+
+record ScreenShareFrame {
+    frame: VideoFrame,
+    region: Region?,
+}
+
+record Region {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+enum MediaEvent {
+    AudioFrameReady { call_id: string, frame: AudioFrame },
+    VideoFrameReady { call_id: string, frame: VideoFrame },
+    ScreenShareFrameReady { call_id: string, frame: ScreenShareFrame },
+    AudioFrameDecoded { call_id: string, samples: Int16Array },
+    VideoFrameDecoded { call_id: string, y: Uint8Array, u: Uint8Array, v: Uint8Array },
+    Error { call_id: string, error: MediaError },
+}
+
+record CallConfig {
+    call_id: string,
+    peer_id: Uint8Array,
+    audio_enabled: boolean,
+    video_enabled: boolean,
+    screen_share_enabled: boolean,
+    audio_sample_rate: u32,
+    audio_channels: u16,
+    video_width: u32,
+    video_height: u32,
+    video_bitrate_kbps: u32,
+}
+
+// ============================================================================
+// CALL TYPES
+// ============================================================================
+
+enum CallType {
+    Voice,
+    Video,
+}
+
+enum CallState {
+    Idle,
+    Initiating,
+    Ringing,
+    Connecting,
+    Connected,
+    Holding,
+    Ending,
+    Ended,
+    Failed,
+}
+
+enum CallEvent {
+    StateChanged { call_id: string, state: CallState },
+    IncomingCall { call_id: string, from: Uint8Array, call_type: CallType },
+    RemoteAnswered { call_id: string },
+    RemoteRejected { call_id: string },
+    RemoteEnded { call_id: string },
+    MediaStarted { call_id: string },
+    MediaStopped { call_id: string },
+    Error { call_id: string, error: CallError },
+}
+
+// ============================================================================
+// SIGNALING TYPES
+// ============================================================================
+
+record IceCandidate {
+    candidate: string,
+    sdp_mid: string,
+    sdp_mline_index: u16,
+    username_fragment: string?,
+}
+
+record CallInfo {
+    call_id: string,
+    peer_id: Uint8Array,
+    call_type: CallType,
+    state: CallState,
+    local_sdp: string?,
+    remote_sdp: string?,
+    local_ice_candidates: IceCandidate[],
+    remote_ice_candidates: IceCandidate[],
+    created_at: u64,
+    connected_at: u64?,
+    ended_at: u64?,
+}
+
+enum SignalingEvent {
+    IncomingCall { call_info: CallInfo },
+    CallAccepted { call_id: string },
+    CallRejected { call_id: string, reason: string },
+    CallEnded { call_id: string },
+    CallStateChanged { call_id: string, state: CallState },
+    IceCandidateReceived { call_id: string, candidate: IceCandidate },
+    SdpReceived { call_id: string, sdp: string },
+    Error { call_id: string, error: SignalingError },
+}
+
+interface SignalingManager {
+    // Call control
+    initiate_call(peer_id: Uint8Array, call_type: CallType, local_sdp: string, local_ice_candidates: IceCandidate[]): Result<string, SignalingError>;
+    accept_call(call_id: string, local_sdp: string, local_ice_candidates: IceCandidate[]): Result<void, SignalingError>;
+    reject_call(call_id: string, reason: string): Result<void, SignalingError>;
+    end_call(call_id: string): Result<void, SignalingError>;
+    hold_call(call_id: string, hold: boolean): Result<void, SignalingError>;
+    send_ice_candidate(call_id: string, candidate: IceCandidate): Result<void, SignalingError>;
+    renegotiate(call_id: string, new_sdp: string): Result<void, SignalingError>;
+    
+    // State queries
+    get_call(call_id: string): CallInfo?;
+    list_calls(): CallInfo[];
+    active_calls(): CallInfo[];
+    
+    // Event stream
+    set_event_callback(callback: SignalingEventCallback): void;
+}
+
+callback interface SignalingEventCallback {
+    on_event(event: SignalingEvent): void;
+}
+
+// ============================================================================
+// MESSAGING TYPES
+// ============================================================================
+
+enum MessageType {
+    Text,
+    Image,
+    Video,
+    File,
+    Voice,
+    Call,
+    GroupMessage,
+}
+
+enum MessageStatus {
+    Sending,
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+}
+
+record Message {
+    id: string,
+    conversation_id: string,
+    sender: IdentityPublicKey,
+    content: string,
+    message_type: MessageType,
+    timestamp: i64,
+    is_read: boolean,
+    is_delivered: boolean,
+    attachments: string[]?,
+    ratchet_header: RatchetHeader?,
+}
+
+record Conversation {
+    id: string,
+    peer_id: Uint8Array,
+    last_message: Message?,
+    unread_count: u32,
+    updated_at: i64,
+}
+
+// ============================================================================
+// CONTACT TYPES
+// ============================================================================
+
+record PeerCapabilities {
+    supports_voice: boolean,
+    supports_video: boolean,
+    supports_screen_share: boolean,
+    supports_file_transfer: boolean,
+    supports_groups: boolean,
+    max_video_resolution: string,
+    supported_codecs: string[],
+}
+
+record Contact {
+    identity: IdentityPublicKey,
+    alias: string,
+    is_online: boolean,
+    last_seen: i64?,
+    capabilities: PeerCapabilities,
+}
+
+// ============================================================================
+// GROUP TYPES
+// ============================================================================
+
+enum GroupRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+record GroupMember {
+    identity: IdentityPublicKey,
+    alias: string,
+    role: GroupRole,
+    joined_at: i64,
+}
+
+record Group {
+    id: string,
+    name: string,
+    creator: IdentityPublicKey,
+    members: GroupMember[],
+    created_at: i64,
+    updated_at: i64,
+}
+
+// ============================================================================
+// MAIN INTERFACES
+// ============================================================================
+
+interface CryptoManager {
+    // Version
+    version(): string;
+
+    // Identity management
+    generate_identity(): HybridSignKeypair;
+    export_identity_public(key: HybridSignKeypair): IdentityPublicKey;
+    export_identity_secret(key: HybridSignKeypair): IdentitySecretKey;
+    import_identity(pub: IdentityPublicKey, sec: IdentitySecretKey): HybridSignKeypair;
+    verify_identity(verify_key: HybridVerifyKey, message: Uint8Array, signature: HybridSignature, domain: Uint8Array): boolean;
+
+    // Hybrid KEM
+    generate_kem_keypair(): HybridKemKeypair;
+    kem_encapsulate(pk: HybridKemPublicKey): [HybridKemCiphertext, HybridKemSharedSecret];
+    kem_decapsulate(sk: HybridKemSecretKey, ct: HybridKemCiphertext): HybridKemSharedSecret;
+
+    // Pre-keys (X3DH)
+    generate_pre_keys(count: u32): PreKey[];
+    sign_pre_key(identity: HybridSignKeypair, prekey: PreKey): SignedPreKey;
+    create_key_bundle(identity: HybridSignKeypair, signed_pre_key: SignedPreKey, one_time_pre_keys: PreKey[]): KeyBundle;
+
+    // X3DH Session establishment
+    x3dh_initiate(our_identity: HybridSignKeypair, our_kem_keypair: HybridKemKeypair, their_bundle: KeyBundle): [RatchetState, Uint8Array]; // returns state + initial message
+    x3dh_respond(our_identity: HybridSignKeypair, our_kem_keypair: HybridKemKeypair, their_identity_pk: IdentityPublicKey, initial_message: Uint8Array): RatchetState;
+
+    // Double Ratchet
+    ratchet_initialize(shared_secret: HybridKemSharedSecret, is_initiator: boolean): RatchetState;
+    ratchet_dh(state: RatchetState, their_dh_pub: HybridKemPublicKey): RatchetState;
+    ratchet_encrypt(state: RatchetState, plaintext: Uint8Array, associated_data: Uint8Array): RatchetMessage;
+    ratchet_decrypt(state: RatchetState, message: RatchetMessage, associated_data: Uint8Array): Uint8Array;
+    ratchet_serialize(state: RatchetState): Uint8Array;
+    ratchet_deserialize(data: Uint8Array): RatchetState;
+
+    // Symmetric encryption
+    chacha20poly1305_encrypt(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array;
+    chacha20poly1305_decrypt(key: Uint8Array, nonce: Uint8Array, ciphertext: Uint8Array, aad: Uint8Array): Uint8Array;
+
+    // Random
+    random_bytes(len: u32): Uint8Array;
+    constant_time_eq(a: Uint8Array, b: Uint8Array): boolean;
+}
+
+interface P2PManager {
+    // Lifecycle
+    start(): Result<void, P2PError>;
+    stop(): Result<void, P2PError>;
+    is_running(): boolean;
+
+    // Identity
+    node_id(): Uint8Array;
+    export_node_keypair(): [Uint8Array, Uint8Array]; // [pk, sk]
+    import_node_keypair(pk: Uint8Array, sk: Uint8Array): Result<void, P2PError>;
+
+    // Connections
+    connect(peer_node_id: Uint8Array): Result<void, P2PError>;
+    disconnect(peer_node_id: Uint8Array): Result<void, P2PError>;
+    is_connected(peer_node_id: Uint8Array): boolean;
+    connected_peers(): Peer[];
+
+    // Messaging
+    send(peer_node_id: Uint8Array, payload: Uint8Array): Result<void, P2PError>;
+    broadcast(payload: Uint8Array): Result<void, P2PError>;
+
+    // Signaling
+    signaling(): SignalingManager;
+
+    // Event stream (callback-based for UniFFI)
+    set_event_callback(callback: P2PEventCallback): void;
+}
+
+callback interface P2PEventCallback {
+    on_event(event: P2PEvent): void;
+}
+
+interface MediaManager {
+    // Audio
+    init_audio(sample_rate: u32, channels: u16): Result<void, MediaError>;
+    encode_audio(samples: Int16Array): Uint8Array;
+    decode_audio(payload: Uint8Array): Int16Array;
+
+    // Video
+    init_video_encoder(width: u32, height: u32, bitrate_kbps: u32): Result<void, MediaError>;
+    encode_video(y: Uint8Array, u: Uint8Array, v: Uint8Array, keyframe: boolean): Uint8Array;
+    decode_video(payload: Uint8Array): [Uint8Array, Uint8Array, Uint8Array]; // [y, u, v]
+
+    // Call media
+    start_call_media(config: CallConfig): Result<void, MediaError>;
+    stop_call_media(call_id: string): Result<void, MediaError>;
+    set_audio_muted(call_id: string, muted: boolean): void;
+    set_video_muted(call_id: string, muted: boolean): void;
+    switch_camera(call_id: string): void;
+
+    // Event stream
+    set_event_callback(callback: MediaEventCallback): void;
+}
+
+callback interface MediaEventCallback {
+    on_event(event: MediaEvent): void;
+}
+
+interface CallManager {
+    // Call control
+    initiate_call(peer_id: Uint8Array, call_type: CallType, config: CallConfig): Result<string, CallError>; // returns call_id
+    accept_call(call_id: string): Result<void, CallError>;
+    reject_call(call_id: string): Result<void, CallError>;
+    end_call(call_id: string): Result<void, CallError>;
+    hold_call(call_id: string): Result<void, CallError>;
+    resume_call(call_id: string): Result<void, CallError>;
+
+    // State queries
+    call_state(call_id: string): CallState;
+    active_calls(): string[]; // call_ids
+
+    // Event stream
+    set_event_callback(callback: CallEventCallback): void;
+}
+
+callback interface CallEventCallback {
+    on_event(event: CallEvent): void;
+}
+
+interface MessageManager {
+    // Message operations
+    send_message(conversation_id: string, message: Message): Result<void, CryptoError>;
+    receive_message(ciphertext: Uint8Array, from: IdentityPublicKey): Result<Message, CryptoError>;
+    
+    // Conversation management
+    create_conversation(peer_id: Uint8Array): string; // conversation_id
+    get_conversation(conversation_id: string): Conversation?;
+    list_conversations(): Conversation[];
+    
+    // History
+    get_messages(conversation_id: string, limit: u32, before_id: string?): Message[];
+    
+    // Contact sync
+    add_contact(contact: Contact): void;
+    remove_contact(peer_id: Uint8Array): void;
+    get_contact(peer_id: Uint8Array): Contact?;
+    list_contacts(): Contact[];
+}
+
+interface GroupManager {
+    create_group(name: string, members: GroupMember[]): Group;
+    add_member(group_id: string, member: GroupMember): Result<void, CryptoError>;
+    remove_member(group_id: string, member_id: IdentityPublicKey): Result<void, CryptoError>;
+    update_member_role(group_id: string, member_id: IdentityPublicKey, role: GroupRole): Result<void, CryptoError>;
+    get_group(group_id: string): Group?;
+    list_groups(): Group[];
+}
+
+// ============================================================================
+// MAIN ENTRY POINT
+// ============================================================================
+
+interface Yzchat {
+    crypto(): CryptoManager;
+    p2p(): P2PManager;
+    media(): MediaManager;
+    calls(): CallManager;
+    messages(): MessageManager;
+    groups(): GroupManager;
+    signaling(): SignalingManager;
+    
+    // Global initialization
+    initialize(data_dir: string): Result<void, CryptoError>;
+    shutdown(): void;
+    
+    // Version
+    version(): string;
+}
+
+// Factory function
+Yzchat create_yzchat();

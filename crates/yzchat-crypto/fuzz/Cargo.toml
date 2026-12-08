@@ -1,0 +1,10 @@
+[package]
+name = "yzchat-crypto-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+yzchat-crypto = { path = ".." }
+libfuzzer-sys = "0.4"
+serde_json = "1.0"

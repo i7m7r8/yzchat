@@ -6,11 +6,14 @@ description = "Media engine for yzchat: audio/video calls and screenshare"
 
 [dependencies]
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 uuid = { workspace = true }
-
 opus = { workspace = true }
+rav1e = { version = "0.7", features = ["asm"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.21", features = ["invocation"] }

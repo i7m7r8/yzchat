@@ -5,14 +5,33 @@ edition = "2021"
 description = "UniFFI bindings for yzchat: Kotlin ↔ Rust FFI"
 
 [dependencies]
-uniffi = { workspace = true }
+uniffi = { workspace = true, features = ["serde"] }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+dashmap = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
 
 yzchat-crypto = { path = "../yzchat-crypto" }
+yzchat-p2p = { path = "../yzchat-p2p" }
+yzchat-media = { path = "../yzchat-media" }
 
 [lib]
 crate-type = ["cdylib", "staticlib"]
+
+[build-dependencies]
+uniffi_build = { workspace = true }
 
 [features]
 default = ["std"]
 std = []
 android = []
+
+# UniFFI scaffolding
+[package.metadata.uniffi]
+scaffolding = "yzchat"

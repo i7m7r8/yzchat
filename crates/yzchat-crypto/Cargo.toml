@@ -27,6 +27,9 @@ pqcrypto-traits = { workspace = true }
 # Noise protocol framework
 snow = { version = "0.9" }
 
+[dev-dependencies]
+proptest = "1.4"
+
 [features]
 default = ["std"]
 std = []

@@ -17,6 +17,8 @@ serde_json = "1.0"
 hex = "0.4"
 dashmap = "5.5"
 uuid = { version = "1.8", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 
 # Crypto (versions pinned so rand_core matches x25519-dalek/elliptic_curve)
 ed25519-dalek = "2"
@@ -35,6 +37,7 @@ pqcrypto-traits = { version = "0.3" }
 
 # Media
 opus = "0.4"
+rav1e = { version = "0.7", features = ["asm"] }
 
 # FFI / UniFFI (Android Kotlin bindings)
 uniffi = "0.28"

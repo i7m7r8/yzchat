@@ -6,6 +6,8 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main, develop, ci/android-build-diagnostics]
+  schedule:
+    - cron: '0 2 * * *'  # Nightly at 2 AM UTC
 
 permissions:
   contents: read
@@ -19,7 +21,7 @@ env:
 
 jobs:
   # ============================================
-  # Rust Checks
+  # Rust Checks (lint, format, test)
   # ============================================
   rust-check:
     name: Rust Check
@@ -43,12 +45,15 @@ jobs:
             libfreetype6-dev \
             libxcb1-dev \
             libxcb-render0-dev \
-            libxcb-xfixes0-dev
+            libxcb-xfixes0-dev \
+            clang \
+            llvm \
+            libssl-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
           targets: aarch64-linux-android, x86_64-linux-android
 
       - name: Cache cargo
@@ -62,8 +67,8 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run clippy (pedantic)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo
 
       - name: Build workspace
         run: cargo build --workspace --all-targets --all-features
@@ -72,12 +77,111 @@ jobs:
         run: cargo test --workspace --all-targets --all-features
 
   # ============================================
+  # Security Audit
+  # ============================================
+  security-audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Run cargo-audit
+        run: cargo audit
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+
+      - name: Run cargo-deny (advisories)
+        run: cargo deny check advisories
+
+      - name: Run cargo-deny (licenses)
+        run: cargo deny check licenses
+
+      - name: Run cargo-deny (bans)
+        run: cargo deny check bans
+
+  # ============================================
+  # Fuzzing
+  # ============================================
+  fuzz:
+    name: Fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz ratchet message parsing
+        run: |
+          cd crates/yzchat-crypto
+          cargo fuzz run parse_ratchet_message -- -max_total_time=300 -runs=10000
+
+      - name: Fuzz noise handshake
+        run: |
+          cd crates/yzchat-crypto
+          cargo fuzz run noise_handshake -- -max_total_time=300 -runs=10000
+
+      - name: Fuzz KEM operations
+        run: |
+          cd crates/yzchat-crypto
+          cargo fuzz run kem_operations -- -max_total_time=300 -runs=10000
+
+  # ============================================
+  # Property-based Testing
+  # ============================================
+  property-tests:
+    name: Property Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run property tests
+        run: cargo test --workspace --all-targets --all-features proptest
+
+  # ============================================
   # Android Build
   # ============================================
   android-build:
     name: Android Build
     runs-on: ubuntu-latest
-    needs: rust-check
+    needs: [rust-check, security-audit]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -144,6 +248,12 @@ jobs:
           cp target/aarch64-linux-android/release/libyzchat_ffi.so yzchat-android/app/src/main/jniLibs/arm64-v8a/
           cp target/x86_64-linux-android/release/libyzchat_ffi.so yzchat-android/app/src/main/jniLibs/x86_64/
 
+      - name: Generate UniFFI bindings
+        run: |
+          cd crates/yzchat-ffi
+          cargo install uniffi_bindgen --version 0.28.3
+          uniffi-bindgen generate --library ../../target/aarch64-linux-android/release/libyzchat_ffi.so --language kotlin --out-dir ../../yzchat-android/app/src/main/java
+
       - name: Build Android App (Debug)
         id: debug_build
         run: |
@@ -178,7 +288,6 @@ jobs:
             exit 1
           fi
           runner_user="$(id -un)"
-          # Grant only this ephemeral runner account access; avoid world-writable KVM.
           sudo chown "$runner_user" /dev/kvm
           sudo chmod u+rw /dev/kvm
           if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then

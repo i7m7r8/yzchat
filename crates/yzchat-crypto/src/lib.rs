@@ -11,6 +11,7 @@ pub mod hybrid_kem;
 pub mod hybrid_sign;
 pub mod noise;
 pub mod ratchet;
+pub mod ratchet_proptest;
 pub mod types;
 
 pub use error::{CryptoError, Result};
