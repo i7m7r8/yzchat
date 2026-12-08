@@ -67,6 +67,8 @@ fn signaling_error_to_uniffi(err: P2PSignalingError) -> SignalingError {
         P2PSigErr::InvalidState { current, expected } => UniSignalingError::InvalidState { current, expected },
         P2PSigErr::SerializationError { reason } => UniSignalingError::SerializationError { reason },
         P2PSigErr::SendFailed { reason } => UniSignalingError::SendFailed { reason },
+        P2PSigErr::Iroh(e) => UniSignalingError::Other { reason: e.to_string() },
+        P2PSigErr::Other(e) => UniSignalingError::Other { reason: e.to_string() },
     }
 }
 

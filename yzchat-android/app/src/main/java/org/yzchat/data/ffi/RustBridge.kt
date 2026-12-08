@@ -51,6 +51,10 @@ import org.yzchat.AudioFrame
 import org.yzchat.VideoFrame
 import org.yzchat.ScreenShareFrame
 import org.yzchat.Region
+import org.yzchat.SignalingManager
+import org.yzchat.SignalingEvent
+import org.yzchat.CallInfo
+import org.yzchat.IceCandidate
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -73,6 +77,7 @@ class RustBridge private constructor(private val context: Context) {
     private val callManager: CallManager = yzchat.calls()
     private val messageManager: MessageManager = yzchat.messages()
     private val groupManager: GroupManager = yzchat.groups()
+    private val signalingManager: SignalingManager = yzchat.signaling()
 
     // P2P event callback
     private val p2pEventCallback = object : org.yzchat.P2PEventCallback {
@@ -177,10 +182,43 @@ class RustBridge private constructor(private val context: Context) {
         }
     }
 
+    // Signaling event callback
+    private val signalingEventCallback = object : org.yzchat.SignalingEventCallback {
+        override fun onEvent(event: SignalingEvent) {
+            when (event) {
+                is SignalingEvent.IncomingCall -> {
+                    Log.d(TAG, "Incoming call: ${event.callInfo.callId} from ${event.callInfo.peerId.toHexString()}")
+                }
+                is SignalingEvent.CallAccepted -> {
+                    Log.d(TAG, "Call accepted: ${event.callId}")
+                }
+                is SignalingEvent.CallRejected -> {
+                    Log.d(TAG, "Call rejected: ${event.callId}, reason: ${event.reason}")
+                }
+                is SignalingEvent.CallEnded -> {
+                    Log.d(TAG, "Call ended: ${event.callId}")
+                }
+                is SignalingEvent.CallStateChanged -> {
+                    Log.d(TAG, "Call state changed: ${event.callId} -> ${event.state}")
+                }
+                is SignalingEvent.IceCandidateReceived -> {
+                    Log.d(TAG, "ICE candidate received: ${event.callId}")
+                }
+                is SignalingEvent.SdpReceived -> {
+                    Log.d(TAG, "SDP received: ${event.callId}")
+                }
+                is SignalingEvent.Error -> {
+                    Log.e(TAG, "Signaling error for ${event.callId}: ${event.error}")
+                }
+            }
+        }
+    }
+
     private fun setupCallbacks() {
         p2pManager.setEventCallback(p2pEventCallback)
         mediaManager.setEventCallback(mediaEventCallback)
         callManager.setEventCallback(callEventCallback)
+        signalingManager.setEventCallback(signalingEventCallback)
     }
 
     private fun startP2P() {
@@ -323,6 +361,74 @@ class RustBridge private constructor(private val context: Context) {
     }
     
     fun getContacts(): List<Contact> = messageManager.listContacts()
+
+    // Signaling operations
+    fun initiateCallSignaling(peerId: kotlin.ByteArray, callType: CallType, localSdp: String, iceCandidates: List<IceCandidate>): String {
+        return signalingManager.initiateCall(peerId, callType, localSdp, iceCandidates) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "Call signaling initiated: ${result.getOrNull()}")
+                is kotlin.Result.Failure -> Log.e(TAG, "Initiate call signaling failed", result.exception)
+            }
+        }?.getOrNull() ?: ""
+    }
+    
+    fun acceptCallSignaling(callId: String, localSdp: String, iceCandidates: List<IceCandidate>) {
+        signalingManager.acceptCall(callId, localSdp, iceCandidates) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "Call signaling accepted")
+                is kotlin.Result.Failure -> Log.e(TAG, "Accept call signaling failed", result.exception)
+            }
+        }
+    }
+    
+    fun rejectCallSignaling(callId: String, reason: String) {
+        signalingManager.rejectCall(callId, reason) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "Call signaling rejected")
+                is kotlin.Result.Failure -> Log.e(TAG, "Reject call signaling failed", result.exception)
+            }
+        }
+    }
+    
+    fun endCallSignaling(callId: String) {
+        signalingManager.endCall(callId) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "Call signaling ended")
+                is kotlin.Result.Failure -> Log.e(TAG, "End call signaling failed", result.exception)
+            }
+        }
+    }
+    
+    fun holdCallSignaling(callId: String, hold: Boolean) {
+        signalingManager.holdCall(callId, hold) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "Call hold: $hold")
+                is kotlin.Result.Failure -> Log.e(TAG, "Hold call failed", result.exception)
+            }
+        }
+    }
+    
+    fun sendIceCandidate(callId: String, candidate: IceCandidate) {
+        signalingManager.sendIceCandidate(callId, candidate) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "ICE candidate sent")
+                is kotlin.Result.Failure -> Log.e(TAG, "Send ICE candidate failed", result.exception)
+            }
+        }
+    }
+    
+    fun renegotiateCall(callId: String, newSdp: String) {
+        signalingManager.renegotiate(callId, newSdp) { result ->
+            when (result) {
+                is kotlin.Result.Success -> Log.d(TAG, "Call renegotiated")
+                is kotlin.Result.Failure -> Log.e(TAG, "Renegotiate call failed", result.exception)
+            }
+        }
+    }
+    
+    fun getCallInfo(callId: String): CallInfo? = signalingManager.getCall(callId)
+    
+    fun getActiveCalls(): List<CallInfo> = signalingManager.activeCalls()
 
     // Shutdown
     fun shutdown() {

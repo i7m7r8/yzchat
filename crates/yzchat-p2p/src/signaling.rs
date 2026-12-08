@@ -3,7 +3,7 @@
 //! Implements WebRTC-style offer/answer with ICE candidates
 //! exchanged over QUIC streams.
 
-use crate::{Error, Result, IncomingMessage, P2PEvent};
+use crate::{Error, Result, SignalingError, SignalingResult, IncomingMessage, P2PEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -179,7 +179,7 @@ impl SignalingManager {
         call_type: CallType,
         local_sdp: String,
         local_ice_candidates: Vec<IceCandidate>,
-    ) -> Result<String> {
+    ) -> SignalingResult<String> {
         let call_id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp() as u64;
 
@@ -222,7 +222,7 @@ impl SignalingManager {
         call_id: &str,
         local_sdp: String,
         local_ice_candidates: Vec<IceCandidate>,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         let call = calls.get_mut(call_id).ok_or(Error::PeerNotFound)?;
 
@@ -251,7 +251,7 @@ impl SignalingManager {
     }
 
     /// Reject an incoming call
-    pub async fn reject_call(&self, call_id: &str, reason: String) -> Result<()> {
+    pub async fn reject_call(&self, call_id: &str, reason: String) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
         let peer_id = call.peer_id.clone();
@@ -271,7 +271,7 @@ impl SignalingManager {
     }
 
     /// End an active call
-    pub async fn end_call(&self, call_id: &str) -> Result<()> {
+    pub async fn end_call(&self, call_id: &str) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
         let peer_id = call.peer_id.clone();
@@ -291,7 +291,7 @@ impl SignalingManager {
     }
 
     /// Hold/resume a call
-    pub async fn hold_call(&self, call_id: &str, hold: bool) -> Result<()> {
+    pub async fn hold_call(&self, call_id: &str, hold: bool) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         let call = calls.get_mut(call_id).ok_or(Error::PeerNotFound)?;
 
@@ -316,7 +316,7 @@ impl SignalingManager {
     }
 
     /// Send ICE candidate (trickle ICE)
-    pub async fn send_ice_candidate(&self, call_id: &str, candidate: IceCandidate) -> Result<()> {
+    pub async fn send_ice_candidate(&self, call_id: &str, candidate: IceCandidate) -> SignalingResult<()> {
         let calls = self.calls.read().await;
         let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
 
@@ -338,7 +338,7 @@ impl SignalingManager {
     }
 
     /// Renegotiate media (e.g., add video, change resolution)
-    pub async fn renegotiate(&self, call_id: &str, new_sdp: String) -> Result<()> {
+    pub async fn renegotiate(&self, call_id: &str, new_sdp: String) -> SignalingResult<()> {
         let calls = self.calls.read().await;
         let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
 
@@ -367,7 +367,7 @@ impl SignalingManager {
     }
 
     /// Handle incoming signaling message
-    pub async fn handle_signaling_message(&self, message: IncomingMessage) -> Result<()> {
+    pub async fn handle_signaling_message(&self, message: IncomingMessage) -> SignalingResult<()> {
         let payload = String::from_utf8(message.payload.clone())
             .map_err(|_| Error::Serialization(serde_json::Error::custom("Invalid UTF-8")))?;
 
@@ -414,7 +414,7 @@ impl SignalingManager {
         call_type: CallType,
         sdp: String,
         ice_candidates: Vec<IceCandidate>,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let now = chrono::Utc::now().timestamp() as u64;
 
         let call_info = CallInfo {
@@ -445,7 +445,7 @@ impl SignalingManager {
         from: Vec<u8>,
         sdp: String,
         ice_candidates: Vec<IceCandidate>,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.remote_sdp = Some(sdp.clone());
@@ -472,7 +472,7 @@ impl SignalingManager {
         call_id: String,
         from: Vec<u8>,
         candidate: IceCandidate,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.remote_ice_candidates.push(candidate.clone());
@@ -490,7 +490,7 @@ impl SignalingManager {
         &self,
         call_id: String,
         from: Vec<u8>,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.state = CallState::Connecting;
@@ -507,7 +507,7 @@ impl SignalingManager {
         call_id: String,
         from: Vec<u8>,
         reason: String,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.state = CallState::Ended;
@@ -526,7 +526,7 @@ impl SignalingManager {
         &self,
         call_id: String,
         from: Vec<u8>,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.state = CallState::Ended;
@@ -543,7 +543,7 @@ impl SignalingManager {
         call_id: String,
         from: Vec<u8>,
         hold: bool,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.state = if hold { CallState::Holding } else { CallState::Connected };
@@ -560,7 +560,7 @@ impl SignalingManager {
         call_id: String,
         from: Vec<u8>,
         sdp: String,
-    ) -> Result<()> {
+    ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
         if let Some(call) = calls.get_mut(&call_id) {
             call.remote_sdp = Some(sdp.clone());
@@ -573,7 +573,7 @@ impl SignalingManager {
         Ok(())
     }
 
-    async fn send_signaling_message(&self, peer_id: Vec<u8>, message: SignalingMessage) -> Result<()> {
+    async fn send_signaling_message(&self, peer_id: Vec<u8>, message: SignalingMessage) -> SignalingResult<()> {
         let json = serde_json::to_vec(&message).map_err(Error::Serialization)?;
         // This would be called by the P2PManager to actually send
         // For now, we emit an event that the P2P layer should handle

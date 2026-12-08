@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 
-pub use error::{Error, Result};
+pub use error::{Error, Result, SignalingError, SignalingResult};
 pub use signaling::{CallInfo, CallState, SignalingEvent};
 
 /// Application-layer protocol ALPN for yzchat over the P2P transport.
