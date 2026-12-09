@@ -5,7 +5,7 @@ on:
     branches: [main, develop]
     tags: ['v*']
   pull_request:
-    branches: [main, develop, ci/android-build-diagnostics]
+    branches: [main, develop, ci/android-build-diagnostics, security/pinned-noise-transport]
 
 env:
   CARGO_TERM_COLOR: always
