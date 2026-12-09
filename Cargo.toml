@@ -41,6 +41,7 @@ rav1e = { version = "0.7", features = ["asm"] }
 
 # FFI / UniFFI (Android Kotlin bindings)
 uniffi = "0.28"
+uniffi_build = "0.28"
 
 [profile.release]
 lto = true

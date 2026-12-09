@@ -4,6 +4,7 @@
 //! exchanged over QUIC streams.
 
 use crate::{Error, Result, SignalingError, SignalingResult, IncomingMessage, P2PEvent};
+use crate::signaling::SignalingError as SigErr;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -224,10 +225,10 @@ impl SignalingManager {
         local_ice_candidates: Vec<IceCandidate>,
     ) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
-        let call = calls.get_mut(call_id).ok_or(Error::PeerNotFound)?;
+        let call = calls.get_mut(call_id).ok_or(SigErr::PeerNotFound)?;
 
         if call.state != CallState::Ringing {
-            return Err(Error::InvalidState {
+            return Err(SigErr::InvalidState {
                 current: format!("{:?}", call.state),
                 expected: "Ringing".into(),
             });
@@ -273,7 +274,7 @@ impl SignalingManager {
     /// End an active call
     pub async fn end_call(&self, call_id: &str) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
-        let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
+        let call = calls.get(call_id).ok_or(SigErr::PeerNotFound)?;
         let peer_id = call.peer_id.clone();
 
         let end = SignalingMessage::End {
@@ -293,10 +294,10 @@ impl SignalingManager {
     /// Hold/resume a call
     pub async fn hold_call(&self, call_id: &str, hold: bool) -> SignalingResult<()> {
         let mut calls = self.calls.write().await;
-        let call = calls.get_mut(call_id).ok_or(Error::PeerNotFound)?;
+        let call = calls.get_mut(call_id).ok_or(SigErr::PeerNotFound)?;
 
         if call.state != CallState::Connected && call.state != CallState::Holding {
-            return Err(Error::InvalidState {
+            return Err(SigErr::InvalidState {
                 current: format!("{:?}", call.state),
                 expected: "Connected or Holding".into(),
             });
@@ -318,7 +319,7 @@ impl SignalingManager {
     /// Send ICE candidate (trickle ICE)
     pub async fn send_ice_candidate(&self, call_id: &str, candidate: IceCandidate) -> SignalingResult<()> {
         let calls = self.calls.read().await;
-        let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
+        let call = calls.get(call_id).ok_or(SigErr::PeerNotFound)?;
 
         let ice_msg = SignalingMessage::IceCandidate {
             call_id: call_id.to_string(),
@@ -340,10 +341,10 @@ impl SignalingManager {
     /// Renegotiate media (e.g., add video, change resolution)
     pub async fn renegotiate(&self, call_id: &str, new_sdp: String) -> SignalingResult<()> {
         let calls = self.calls.read().await;
-        let call = calls.get(call_id).ok_or(Error::PeerNotFound)?;
+        let call = calls.get(call_id).ok_or(SigErr::PeerNotFound)?;
 
         if call.state != CallState::Connected {
-            return Err(Error::InvalidState {
+            return Err(SigErr::InvalidState {
                 current: format!("{:?}", call.state),
                 expected: "Connected".into(),
             });
@@ -369,10 +370,10 @@ impl SignalingManager {
     /// Handle incoming signaling message
     pub async fn handle_signaling_message(&self, message: IncomingMessage) -> SignalingResult<()> {
         let payload = String::from_utf8(message.payload.clone())
-            .map_err(|_| Error::Serialization(serde_json::Error::custom("Invalid UTF-8")))?;
+            .map_err(|_| SigErr::SerializationError { reason: "Invalid UTF-8".into() })?;
 
         let signaling_msg: SignalingMessage = serde_json::from_str(&payload)
-            .map_err(Error::Serialization)?;
+            .map_err(|e| SigErr::SerializationError { reason: e.to_string() })?;
 
         match signaling_msg {
             SignalingMessage::Offer { call_id, from, call_type, sdp, ice_candidates } => {
