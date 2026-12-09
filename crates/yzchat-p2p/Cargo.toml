@@ -16,7 +16,7 @@ tracing = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 
 # iroh for P2P QUIC transport
-iroh = { version = "0.96", features = ["magic-endpoint", "net", "discovery", "dht"] }
+iroh = { version = "0.96", features = ["magic-endpoint", "net", "address-lookup-mdns", "address-lookup-pkarr-dht"] }
 
 [features]
 default = ["std"]

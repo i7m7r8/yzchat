@@ -37,7 +37,6 @@ pqcrypto-traits = { version = "0.3" }
 
 # Media
 opus = "0.4"
-rav1e = { version = "0.7", features = ["asm"] }
 
 # FFI / UniFFI (Android Kotlin bindings)
 uniffi = "0.28"
