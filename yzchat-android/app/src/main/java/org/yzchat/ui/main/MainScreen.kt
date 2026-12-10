@@ -82,7 +82,7 @@ private data class MainTab(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
-    onChatClick: (String) -> Unit,
+    onChatClick: (conversationId: String) -> Unit,
     onNewChatClick: (() -> Unit)? = null,
     onSettingsClick: () -> Unit,
     chats: List<ChatItem> = emptyList()

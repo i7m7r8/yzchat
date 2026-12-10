@@ -67,15 +67,17 @@ import androidx.compose.ui.text.style.TextOverflow
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
-    contactName: String,
+    /** Stable local storage/navigation key; not an authenticated peer identity. */
+    conversationId: String,
+    conversationTitle: String = "Conversation",
     contactAvatar: String? = null,
     messages: List<MessageItem> = emptyList(),
     onBackClick: () -> Unit,
     onSendMessage: (String) -> Boolean,
     canSendMessage: Boolean = false
 ) {
-    var messageText by remember { mutableStateOf("") }
-    var sendStatus by remember { mutableStateOf<String?>(null) }
+    var messageText by remember(conversationId) { mutableStateOf("") }
+    var sendStatus by remember(conversationId) { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -87,10 +89,10 @@ fun ChatScreen(
                     ) {
                         Box(
                             modifier = Modifier.size(40.dp).clip(CircleShape)
-                                .background(getAvatarColor(contactName))
+                                .background(getAvatarColor(conversationTitle))
                         ) {
                             Text(
-                                text = contactName.firstOrNull()?.uppercase() ?: "?",
+                                text = conversationTitle.firstOrNull()?.uppercase() ?: "?",
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
@@ -101,7 +103,7 @@ fun ChatScreen(
                         androidx.compose.foundation.layout.Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = contactName,
+                                text = conversationTitle,
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Medium
                             )
@@ -208,6 +210,7 @@ fun MessageInput(
         androidx.compose.material3.TextField(
             value = messageText,
             onValueChange = onMessageTextChange,
+            enabled = canSendMessage,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
