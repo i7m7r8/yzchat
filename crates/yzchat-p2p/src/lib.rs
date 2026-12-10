@@ -9,7 +9,7 @@ pub mod signaling;
 
 use crate::signaling::{CallType, IceCandidate, SessionDescription, SdpType, SignalingManager, SignalingMessage};
 use dashmap::DashMap;
-use iroh::{Endpoint, NodeId, SecretKey, protocol::Router, net::magic_endpoint::MagicEndpoint};
+use iroh::{Endpoint, NodeId, SecretKey, protocol::Router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -158,9 +158,8 @@ impl P2PManager {
         let node_id = NodeId::from_bytes(&peer_node_id)
             .map_err(|_| Error::Other(anyhow::anyhow!("Invalid peer node ID")))?;
 
-        // Use magic endpoint for NAT traversal
-        let magic = MagicEndpoint::new(endpoint.clone());
-        let connection = magic.connect(node_id, YZCHAT_ALPN).await
+        // Connect directly using the endpoint
+        let connection = endpoint.connect(node_id, YZCHAT_ALPN).await
             .map_err(|e| Error::ConnectionFailed { reason: e.to_string() })?;
 
         // Open a bidirectional stream for yzchat protocol
