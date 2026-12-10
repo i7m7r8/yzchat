@@ -13,7 +13,7 @@ use pqcrypto_traits::sign::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const SECRET_EXPORT_MAGIC: &[u8; 4] = b"YZHS";
 const SECRET_EXPORT_VERSION: u8 = 1;
@@ -232,8 +232,9 @@ impl HybridSignKeypair {
     }
 
     /// Export a versioned hybrid key bundle (sensitive!). The public ML-DSA key
-    /// is included so imports can verify that it matches the secret key.
-    pub fn secret_key_bytes(&self) -> Result<Vec<u8>> {
+    /// is included so imports can verify that it matches the secret key. The
+    /// returned buffer is zeroized when dropped.
+    pub fn secret_key_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         if self.dilithium_pk.len() != sizes::DILITHIUM3_PUBLIC {
             return Err(CryptoError::InvalidKeySize {
                 expected: sizes::DILITHIUM3_PUBLIC,
@@ -256,7 +257,7 @@ impl HybridSignKeypair {
         SigningKey::try_from(self.ed25519_sk.as_slice())
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
 
-        let mut bytes = Vec::with_capacity(sizes::HYBRID_SIGN_SECRET_EXPORT);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(sizes::HYBRID_SIGN_SECRET_EXPORT));
         bytes.extend_from_slice(SECRET_EXPORT_MAGIC);
         bytes.push(SECRET_EXPORT_VERSION);
         bytes.extend_from_slice(&self.dilithium_pk);
