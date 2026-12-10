@@ -44,19 +44,29 @@ pub mod sizes {
     pub const X25519_SHARED: usize = 32;
     pub const ED25519_PUBLIC: usize = 32;
     pub const ED25519_PRIVATE: usize = 64;
+    /// Seed representation used by `ed25519-dalek::SigningKey`.
+    pub const ED25519_SEED: usize = 32;
     pub const ED25519_SIGNATURE: usize = 64;
     pub const KYBER768_PUBLIC: usize = 1184;
     pub const KYBER768_PRIVATE: usize = 2400;
     pub const KYBER768_CIPHERTEXT: usize = 1088;
     pub const KYBER768_SHARED: usize = 32;
     pub const DILITHIUM3_PUBLIC: usize = 1952;
-    pub const DILITHIUM3_PRIVATE: usize = 4000;
+    /// Serialized secret-key length used by pqcrypto-dilithium 0.5's Dilithium3 format.
+    /// Keep this fixed for the v1 export format; older Dilithium3 encodings used 4000 bytes.
+    pub const DILITHIUM3_PRIVATE: usize = 4032;
+    // Fail the build if the dependency's representation changes; that needs a deliberate
+    // export-version/compatibility decision rather than silently changing the v1 byte layout.
+    const _: () = assert!(DILITHIUM3_PRIVATE == pqcrypto_dilithium::dilithium3::secret_key_bytes());
     pub const DILITHIUM3_SIGNATURE: usize = 3309;
     pub const HYBRID_KEM_PUBLIC: usize = KYBER768_PUBLIC + X25519_PUBLIC;
     pub const HYBRID_KEM_PRIVATE: usize = KYBER768_PRIVATE + X25519_PRIVATE;
     pub const HYBRID_KEM_CIPHERTEXT: usize = KYBER768_CIPHERTEXT + X25519_PUBLIC;
     pub const HYBRID_SIGN_PUBLIC: usize = DILITHIUM3_PUBLIC + ED25519_PUBLIC;
-    pub const HYBRID_SIGN_PRIVATE: usize = DILITHIUM3_PRIVATE + ED25519_PRIVATE;
+    /// Private material stored by the hybrid signing keypair (ML-DSA secret + Ed25519 seed).
+    pub const HYBRID_SIGN_PRIVATE: usize = DILITHIUM3_PRIVATE + ED25519_SEED;
+    /// Versioned export length: magic/version, ML-DSA public key, and both secrets.
+    pub const HYBRID_SIGN_SECRET_EXPORT: usize = 5 + DILITHIUM3_PUBLIC + HYBRID_SIGN_PRIVATE;
     pub const HYBRID_SIGNATURE: usize = DILITHIUM3_SIGNATURE + ED25519_SIGNATURE;
     pub const CHACHA20POLY1305_KEY: usize = 32;
     pub const CHACHA20POLY1305_NONCE: usize = 12;
