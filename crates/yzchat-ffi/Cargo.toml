@@ -5,7 +5,7 @@ edition = "2021"
 description = "UniFFI bindings for yzchat: Kotlin ↔ Rust FFI"
 
 [dependencies]
-uniffi = { workspace = true, features = ["serde"] }
+uniffi = { workspace = true, features = ["default", "bindgen"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
