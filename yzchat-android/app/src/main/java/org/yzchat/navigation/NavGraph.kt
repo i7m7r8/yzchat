@@ -6,7 +6,7 @@ import org.yzchat.ui.call.CallState
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import org.yzchat.ui.call.CallScreen
-import org.yzchat.ui.chat.ChatScreen
+import org.yzchat.ui.chat.ConversationLookupScreen
 import org.yzchat.ui.main.MainScreen
 import org.yzchat.ui.settings.SettingsScreen
 import org.yzchat.ui.settings.NotificationSettingsScreen
@@ -33,21 +33,29 @@ fun AppNavHost(
 
         composable("main") {
             MainScreen(
-                onChatClick = { name -> navController.navigate("chat/$name") },
+                onChatClick = { conversationId ->
+                    ChatDestination.routeFor(conversationId)?.let { route ->
+                        navController.navigate(route)
+                    }
+                },
                 onSettingsClick = { navController.navigate("settings") }
             )
         }
 
         composable(
-            route = "chat/{contactName}",
-            arguments = listOf(androidx.navigation.navArgument("contactName") { type = androidx.navigation.NavType.StringType })
+            route = ChatDestination.ROUTE,
+            arguments = listOf(
+                androidx.navigation.navArgument(ChatDestination.ARGUMENT) {
+                    type = androidx.navigation.NavType.StringType
+                }
+            )
         ) { backStackEntry ->
-            val contactName = backStackEntry.arguments?.getString("contactName") ?: ""
-            ChatScreen(
-                contactName = contactName,
-                onBackClick = { navController.popBackStack() },
-                onSendMessage = { _ -> false },
-                canSendMessage = false
+            val conversationId = backStackEntry.arguments
+                ?.getString(ChatDestination.ARGUMENT)
+                .orEmpty()
+            ConversationLookupScreen(
+                conversationId = conversationId,
+                onBackClick = { navController.popBackStack() }
             )
         }
 
