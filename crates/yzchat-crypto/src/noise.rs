@@ -1,8 +1,10 @@
-//! Noise Protocol Framework for yzchat
+//! Experimental Noise protocol helpers for yzchat.
 //!
-//! Standard Noise pattern: `Noise_IK_25519_ChaChaPoly_BLAKE2s` for the
-//! transport handshake, layered with the hybrid KEM/signatures at the
-//! application level for quantum resistance.
+//! These helpers are not an integrated or authenticated peer transport. In
+//! particular, the `NoiseSession` convenience constructors below used to
+//! simulate handshake traffic locally and must fail closed until they are
+//! replaced by a real two-peer handshake with identity binding. This Noise
+//! pattern is classical X25519 and does not provide post-quantum protection.
 
 use crate::{sizes, CryptoError, Result};
 use anyhow::Context;
@@ -18,50 +20,20 @@ pub struct NoiseSession {
 }
 
 impl NoiseSession {
-    /// Initiate a Noise handshake as initiator using a 32-byte X25519 static private key.
-    pub async fn initiate(local_static_sk: &[u8; 32]) -> Result<Self> {
-        let builder = Builder::new(NOISE_PROTOCOL.parse().map_err(CryptoError::NoiseError)?);
-
-        let mut handshake = builder
-            .local_private_key(local_static_sk)
-            .build_initiator()?;
-
-        // Write message 1
-        let mut msg1 = vec![0u8; 4096];
-        let len = handshake.write_message(&[], &mut msg1)?;
-        msg1.truncate(len);
-
-        // Read message 2 (simulated loopback for structure; real impl uses network)
-        let mut msg2 = vec![0u8; 4096];
-        let len = handshake.read_message(&msg1, &mut msg2)?;
-        msg2.truncate(len);
-
-        // Write message 3
-        let mut msg3 = vec![0u8; 4096];
-        let len = handshake.write_message(&[], &mut msg3)?;
-        msg3.truncate(len);
-
-        let transport = handshake.into_transport_mode()?;
-
-        Ok(Self { transport })
+    /// Initiate a Noise handshake.
+    ///
+    /// Unavailable until this API can exchange real handshake messages with a
+    /// peer and bind the peer's Noise static key to a verified yzchat identity.
+    pub async fn initiate(_local_static_sk: &[u8; 32]) -> Result<Self> {
+        Err(CryptoError::NoiseTransportUnavailable)
     }
 
-    /// Respond to a Noise handshake as responder using a 32-byte X25519 static private key.
-    pub async fn respond(local_static_sk: &[u8; 32]) -> Result<Self> {
-        let builder = Builder::new(NOISE_PROTOCOL.parse().map_err(CryptoError::NoiseError)?);
-
-        let mut handshake = builder
-            .local_private_key(local_static_sk)
-            .build_responder()?;
-
-        // Read message 1, write message 2, read message 3
-        let msg1 = vec![0u8; 4096];
-        let len = handshake.read_message(&msg1, &mut [])?; // placeholder read
-        let _ = len;
-
-        let transport = handshake.into_transport_mode()?;
-
-        Ok(Self { transport })
+    /// Respond to a Noise handshake.
+    ///
+    /// Unavailable until this API can exchange real handshake messages with a
+    /// peer and bind the peer's Noise static key to a verified yzchat identity.
+    pub async fn respond(_local_static_sk: &[u8; 32]) -> Result<Self> {
+        Err(CryptoError::NoiseTransportUnavailable)
     }
 
     /// Encrypt a plaintext message
@@ -185,5 +157,41 @@ impl fmt::Debug for NoiseHandshakeState {
         f.debug_struct("NoiseHandshakeState")
             .field("role", &self.role)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NoiseSession;
+    use crate::CryptoError;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    // These constructors are immediate fail-closed guards, not network I/O.
+    fn poll_ready<F: Future>(future: F) -> F::Output {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = std::pin::pin!(future);
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("fail-closed constructor unexpectedly yielded"),
+        }
+    }
+
+    #[test]
+    fn initiator_does_not_create_a_session_without_a_real_peer_handshake() {
+        let key = [0u8; 32];
+        let result = poll_ready(NoiseSession::initiate(&key));
+
+        assert!(matches!(result, Err(CryptoError::NoiseTransportUnavailable)));
+    }
+
+    #[test]
+    fn responder_does_not_create_a_session_without_a_real_peer_handshake() {
+        let key = [0u8; 32];
+        let result = poll_ready(NoiseSession::respond(&key));
+
+        assert!(matches!(result, Err(CryptoError::NoiseTransportUnavailable)));
     }
 }
