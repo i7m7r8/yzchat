@@ -4,10 +4,11 @@
 # separately. This file exists so those checks run honestly against the
 # committed Cargo.lock instead of failing on a missing config.
 #
-# Advisories: no ignores. The dependency migration (iroh 1.7,
-# ed25519/x25519-dalek 3.0, snow 0.10, pqcrypto-mlkem/mldsa) removed
-# the vulnerable curve25519-dalek, hickory, and pqcrypto-dilithium
-# versions outright; if a future advisory fires, fix the dependency,
+# Advisories: no ignores. The dependency migrations (iroh 1.7,
+# ed25519/x25519-dalek 3.0, snow 0.10, and RustCrypto ml-kem/ml-dsa
+# replacing the unmaintained pqcrypto-* family) removed the
+# vulnerable curve25519-dalek, hickory, and pqcrypto versions
+# outright; if a future advisory fires, fix the dependency,
 # do not add an ignore here without a written justification.
 [advisories]
 ignore = []

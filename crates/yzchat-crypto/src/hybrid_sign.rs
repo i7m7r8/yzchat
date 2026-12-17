@@ -2,13 +2,22 @@
 //!
 //! Both signatures must verify for acceptance. Provides defense-in-depth:
 //! if either classical or PQ scheme breaks, the other still holds.
+//!
+//! ML-DSA is `RustCrypto`'s `ml-dsa` crate (FIPS 204). The stored
+//! ML-DSA secret is the 32-byte seed, not the expanded 4032-byte
+//! secret key the previous `pqcrypto-mldsa` implementation stored;
+//! public keys (1952 B) and signatures (3309 B) are the standard
+//! FIPS 204 encodings and unchanged. Domain separation: the
+//! caller's domain tag is passed as the FIPS 204 context string
+//! (`ctx`, at most 255 bytes) for ML-DSA, and folded into the
+//! BLAKE3 pre-hash for Ed25519, which has no context parameter.
 
 use crate::{sizes, CryptoError, Result};
 use blake3::Hasher;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use pqcrypto_mldsa::mldsa65;
-use pqcrypto_traits::sign::{
-    DetachedSignature as PqDetachedSignature, PublicKey as PqPublicKey, SecretKey as PqSecretKey,
+use ml_dsa::{
+    Generate, KeyExport, Keypair, MlDsa65, Signature as MlDsaSignature,
+    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -83,7 +92,10 @@ impl HybridSign {
     /// Currently infallible; returns `Result` for API stability if
     /// key generation gains a failure mode.
     pub fn generate() -> Result<HybridSignKeypair> {
-        let (sig_public, sig_secret) = mldsa65::keypair();
+        // ML-DSA-65 keypair (OS RNG); the secret is stored as its
+        // 32-byte seed.
+        let sig_secret = MlDsaSigningKey::<MlDsa65>::generate();
+        let sig_public = sig_secret.verifying_key();
 
         // Ed25519 keypair from OS randomness
         let mut ed25519_seed = [0u8; sizes::ED25519_PRIVATE]; // 32-byte seed
@@ -91,8 +103,8 @@ impl HybridSign {
         let ed25519_sk = SigningKey::from_bytes(&ed25519_seed);
 
         Ok(HybridSignKeypair {
-            mldsa_pk: sig_public.as_bytes().to_vec(),
-            mldsa_sk: sig_secret.as_bytes().to_vec(),
+            mldsa_pk: sig_public.to_bytes().to_vec(),
+            mldsa_sk: sig_secret.to_bytes().to_vec(),
             ed25519_sk: ed25519_sk.to_bytes().to_vec(),
         })
     }
@@ -106,24 +118,40 @@ impl HybridSign {
         message: &[u8],
         domain_tag: &[u8],
     ) -> Result<HybridSignature> {
-        // Reconstruct keys from bytes
-        let mldsa_sk = mldsa65::SecretKey::from_bytes(&sk.mldsa_sk)
+        if domain_tag.len() > 255 {
+            return Err(CryptoError::Other(anyhow::anyhow!(
+                "domain tag exceeds the 255-byte FIPS 204 context limit"
+            )));
+        }
+        // Reconstruct keys from bytes: the ML-DSA secret is the
+        // 32-byte seed, expanded back into the signing key.
+        let mldsa_seed: [u8; sizes::MLDSA65_PRIVATE] = sk
+            .mldsa_sk
+            .as_slice()
+            .try_into()
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
+        let mldsa_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&mldsa_seed.into());
         let ed25519_sk =
             SigningKey::try_from(&sk.ed25519_sk[..]).map_err(|_| CryptoError::InvalidKeyFormat)?;
 
-        // Domain-separated hash for each scheme
-        let mldsa_msg = Self::domain_separated_hash(message, domain_tag, b"mldsa65");
+        // Ed25519 has no context parameter, so its domain separation
+        // stays in the pre-hash; ML-DSA takes the domain tag as the
+        // FIPS 204 context string and signs the message directly.
         let ed25519_msg = Self::domain_separated_hash(message, domain_tag, b"ed25519");
 
-        // ML-DSA-65 signature
-        let mldsa_sig = mldsa65::detached_sign(&mldsa_msg, &mldsa_sk);
+        // ML-DSA-65 signature, hedged (randomized) variant with OS
+        // randomness, as FIPS 204 recommends.
+        let mut rng = getrandom::SysRng;
+        let mldsa_sig = mldsa_sk
+            .expanded_key()
+            .sign_randomized(message, domain_tag, &mut rng)
+            .map_err(|_| CryptoError::Other(anyhow::anyhow!("ML-DSA-65 signing failed")))?;
 
         // Ed25519 signature (infallible via Signer trait)
         let ed25519_sig = ed25519_sk.sign(&ed25519_msg);
 
         Ok(HybridSignature {
-            mldsa_sig: mldsa_sig.as_bytes().to_vec(),
+            mldsa_sig: mldsa_sig.encode().to_vec(),
             ed25519_sig: ed25519_sig.to_bytes().to_vec(),
         })
     }
@@ -139,23 +167,34 @@ impl HybridSign {
         sig: &HybridSignature,
         domain_tag: &[u8],
     ) -> Result<()> {
+        if domain_tag.len() > 255 {
+            return Err(CryptoError::Other(anyhow::anyhow!(
+                "domain tag exceeds the 255-byte FIPS 204 context limit"
+            )));
+        }
         // Reconstruct keys from bytes
-        let mldsa_pk = mldsa65::PublicKey::from_bytes(&vk.mldsa_pk)
+        let mldsa_pk_bytes: [u8; sizes::MLDSA65_PUBLIC] = vk
+            .mldsa_pk
+            .as_slice()
+            .try_into()
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
+        let mldsa_pk = MlDsaVerifyingKey::<MlDsa65>::decode(&mldsa_pk_bytes.into());
         let ed25519_pk = VerifyingKey::try_from(&vk.ed25519_pk[..])
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
 
-        let mldsa_msg = Self::domain_separated_hash(message, domain_tag, b"mldsa65");
         let ed25519_msg = Self::domain_separated_hash(message, domain_tag, b"ed25519");
 
-        let mldsa_sig = mldsa65::DetachedSignature::from_bytes(&sig.mldsa_sig)
+        let mldsa_sig = MlDsaSignature::<MlDsa65>::try_from(sig.mldsa_sig.as_slice())
             .map_err(|_| CryptoError::InvalidSignatureFormat)?;
         let ed25519_sig = Signature::from_slice(&sig.ed25519_sig)
             .map_err(|_| CryptoError::InvalidSignatureFormat)?;
 
-        // Verify ML-DSA-65
-        mldsa65::verify_detached_signature(&mldsa_sig, &mldsa_msg, &mldsa_pk)
-            .map_err(|_| CryptoError::SignatureVerificationFailed("ML-DSA-65".into()))?;
+        // Verify ML-DSA-65 under the same context string. The
+        // ml-dsa verifier rejects non-conforming signatures (the
+        // check pqcrypto-mldsa's avx2 path lacked, RUSTSEC-2026-0586).
+        if !mldsa_pk.verify_with_context(message, domain_tag, &mldsa_sig) {
+            return Err(CryptoError::SignatureVerificationFailed("ML-DSA-65".into()));
+        }
 
         // Verify Ed25519
         ed25519_pk
@@ -261,11 +300,10 @@ impl HybridSignKeypair {
     /// Import from bytes: `pk_bytes` is the ML-DSA-65 public key (as
     /// exported in the first `MLDSA65_PUBLIC` bytes of
     /// [`HybridSign::verify_key_to_bytes`]) and `sk_bytes` is
-    /// [`Self::secret_key_bytes`]. The ML-DSA public key cannot be
-    /// recovered from the expanded secret key, so it must be supplied;
-    /// the previous version silently used the first bytes of the secret
-    /// key as the public key, producing a keypair that could never
-    /// verify its own signatures.
+    /// [`Self::secret_key_bytes`] (ML-DSA seed || Ed25519 seed). The
+    /// public key is cross-checked against the one derived from the
+    /// ML-DSA seed, so a mismatched pair is rejected instead of
+    /// producing a keypair that can never verify its own signatures.
     ///
     /// # Errors
     /// Returns a crypto error if the key, signature or input
@@ -283,11 +321,15 @@ impl HybridSignKeypair {
                 actual: sk_bytes.len(),
             });
         }
-        // Validate keys can be reconstructed
-        let _mldsa_pk =
-            mldsa65::PublicKey::from_bytes(pk_bytes).map_err(|_| CryptoError::InvalidKeyFormat)?;
-        let _mldsa_sk = mldsa65::SecretKey::from_bytes(&sk_bytes[..sizes::MLDSA65_PRIVATE])
+        // Validate keys can be reconstructed and that the supplied
+        // ML-DSA public key matches the seed.
+        let mldsa_seed: [u8; sizes::MLDSA65_PRIVATE] = sk_bytes[..sizes::MLDSA65_PRIVATE]
+            .try_into()
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
+        let mldsa_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&mldsa_seed.into());
+        if mldsa_sk.verifying_key().to_bytes().as_slice() != pk_bytes {
+            return Err(CryptoError::InvalidKeyFormat);
+        }
         let _ed25519_sk = SigningKey::try_from(&sk_bytes[sizes::MLDSA65_PRIVATE..])
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
 
@@ -341,6 +383,63 @@ mod tests {
             .expect("generated verification key should round-trip");
         HybridSign::verify(&decoded, message, &signature, domain)
             .expect("round-tripped hybrid key must verify its own signature");
+    }
+
+    #[test]
+    fn tampered_signature_rejected() {
+        let keypair = HybridSign::generate().expect("key generation should succeed");
+        let message = b"tamper test";
+        let domain = b"yzchat/test/v1";
+        let mut signature =
+            HybridSign::sign(&keypair, message, domain).expect("signing should succeed");
+        signature.mldsa_sig[100] ^= 0x01;
+        assert!(
+            HybridSign::verify(&keypair.verify_key(), message, &signature, domain).is_err(),
+            "tampered ML-DSA signature must not verify"
+        );
+
+        let mut signature =
+            HybridSign::sign(&keypair, message, domain).expect("signing should succeed");
+        signature.ed25519_sig[0] ^= 0x01;
+        assert!(
+            HybridSign::verify(&keypair.verify_key(), message, &signature, domain).is_err(),
+            "tampered Ed25519 signature must not verify"
+        );
+    }
+
+    #[test]
+    fn wrong_domain_and_wrong_key_rejected() {
+        let keypair = HybridSign::generate().expect("key generation should succeed");
+        let other = HybridSign::generate().expect("key generation should succeed");
+        let signature =
+            HybridSign::sign(&keypair, b"message", b"yzchat/test/v1").expect("signing succeeds");
+        assert!(
+            HybridSign::verify(
+                &keypair.verify_key(),
+                b"message",
+                &signature,
+                b"yzchat/other/v1"
+            )
+            .is_err(),
+            "signature must not verify under a different domain tag"
+        );
+        assert!(
+            HybridSign::verify(
+                &other.verify_key(),
+                b"message",
+                &signature,
+                b"yzchat/test/v1"
+            )
+            .is_err(),
+            "signature must not verify under a different key"
+        );
+    }
+
+    #[test]
+    fn oversized_domain_tag_rejected() {
+        let keypair = HybridSign::generate().expect("key generation should succeed");
+        let domain = vec![b'x'; 256];
+        assert!(HybridSign::sign(&keypair, b"message", &domain).is_err());
     }
 
     #[test]

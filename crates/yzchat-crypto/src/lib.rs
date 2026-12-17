@@ -48,13 +48,23 @@ pub mod sizes {
     pub const ED25519_PRIVATE: usize = 32;
     pub const ED25519_SIGNATURE: usize = 64;
     pub const MLKEM768_PUBLIC: usize = 1184;
-    pub const MLKEM768_PRIVATE: usize = 2400;
+    /// Stored ML-KEM-768 secret: the 64-byte FIPS 203 seed.
+    ///
+    /// The seed (`d || z`) expands into the decapsulation key. This
+    /// replaces the 2400-byte expanded decapsulation key stored by
+    /// the previous `pqcrypto-mlkem` implementation; old stored
+    /// secret keys are not importable and must be regenerated.
+    pub const MLKEM768_PRIVATE: usize = 64;
     pub const MLKEM768_CIPHERTEXT: usize = 1088;
     pub const MLKEM768_SHARED: usize = 32;
     pub const MLDSA65_PUBLIC: usize = 1952;
-    /// FIPS 204 ML-DSA-65 expanded secret key. This is 4032 bytes, not
-    /// the 4000 bytes of pre-standard Dilithium3.
-    pub const MLDSA65_PRIVATE: usize = 4032;
+    /// Stored ML-DSA-65 secret: the 32-byte FIPS 204 seed.
+    ///
+    /// The seed (`xi`) expands into the signing key. This replaces
+    /// the 4032-byte expanded secret key stored by the previous
+    /// `pqcrypto-mldsa` implementation; old stored secret keys are
+    /// not importable and identities must be regenerated.
+    pub const MLDSA65_PRIVATE: usize = 32;
     pub const MLDSA65_SIGNATURE: usize = 3309;
     pub const HYBRID_KEM_PUBLIC: usize = MLKEM768_PUBLIC + X25519_PUBLIC;
     pub const HYBRID_KEM_PRIVATE: usize = MLKEM768_PRIVATE + X25519_PRIVATE;

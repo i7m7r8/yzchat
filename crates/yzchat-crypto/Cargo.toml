@@ -24,9 +24,10 @@ chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
-pqcrypto-mlkem = { workspace = true }
-pqcrypto-mldsa = { workspace = true }
-pqcrypto-traits = { workspace = true }
+ml-kem = { workspace = true }
+ml-dsa = { workspace = true }
+# OS RNG (rand_core 0.10) for hedged ML-DSA signing
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 # Noise protocol framework (0.10 pulls curve25519-dalek ^5.1;
 # 0.9 pinned the vulnerable curve25519-dalek 4.x / 5.0.0-pre.1)

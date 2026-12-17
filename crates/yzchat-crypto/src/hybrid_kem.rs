@@ -2,11 +2,20 @@
 //!
 //! Combines classical X25519 ECDH with ML-KEM-768 for quantum resistance.
 //! The shared secret is HKDF(ML-KEM-SS || X25519-SS, salt, info).
+//!
+//! ML-KEM is `RustCrypto`'s `ml-kem` crate (FIPS 203). The stored
+//! ML-KEM secret is the 64-byte seed, not the expanded 2400-byte
+//! decapsulation key the previous `pqcrypto-mlkem` implementation
+//! stored; public keys (1184 B) and ciphertexts (1088 B) are the
+//! standard FIPS 203 encodings and unchanged.
 
 use crate::{domain, sizes, CryptoError, Result};
 use hkdf::Hkdf;
-use pqcrypto_mlkem::mlkem768;
-use pqcrypto_traits::kem::{Ciphertext, PublicKey, SecretKey, SharedSecret};
+use ml_kem::{
+    kem::{Decapsulate, Encapsulate, Kem, KeyExport},
+    ml_kem_768::{Ciphertext, DecapsulationKey, EncapsulationKey},
+    MlKem768,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fmt;
@@ -111,16 +120,17 @@ impl HybridKem {
     /// Currently infallible; returns `Result` for API stability if
     /// key generation gains a failure mode.
     pub fn generate() -> Result<HybridKemKeypair> {
-        // ML-KEM-768 keypair
-        let (kem_public, kem_secret) = mlkem768::keypair();
+        // ML-KEM-768 keypair (OS RNG via the `getrandom` feature);
+        // the secret is stored as its 64-byte seed.
+        let (kem_secret, kem_public) = MlKem768::generate_keypair();
 
         // X25519 keypair (OS RNG via getrandom)
         let dh_secret = X25519StaticSecret::random();
         let dh_public = X25519PublicKey::from(&dh_secret);
 
         Ok(HybridKemKeypair {
-            mlkem_pk: kem_public.as_bytes().to_vec(),
-            mlkem_sk: kem_secret.as_bytes().to_vec(),
+            mlkem_pk: kem_public.to_bytes().to_vec(),
+            mlkem_sk: kem_secret.to_bytes().to_vec(),
             x25519_pk: dh_public.to_bytes().to_vec(),
             x25519_sk: dh_secret.to_bytes().to_vec(),
         })
@@ -135,8 +145,15 @@ impl HybridKem {
     pub fn encapsulate(
         pk: &HybridKemPublicKey,
     ) -> Result<(HybridKemCiphertext, HybridKemSharedSecret)> {
-        // Reconstruct ML-KEM public key from bytes
-        let kem_public = mlkem768::PublicKey::from_bytes(&pk.mlkem_pk)
+        // Reconstruct ML-KEM public key from bytes. `EncapsulationKey::new`
+        // performs the FIPS 203 encapsulation-key input check (modulus
+        // check), rejecting non-canonical encodings.
+        let kem_public_bytes: [u8; sizes::MLKEM768_PUBLIC] = pk
+            .mlkem_pk
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidKeyFormat)?;
+        let kem_public = EncapsulationKey::new(&kem_public_bytes.into())
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
         let x25519_arr: [u8; 32] = pk
             .x25519_pk
@@ -145,8 +162,8 @@ impl HybridKem {
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
         let dh_public = X25519PublicKey::from(x25519_arr);
 
-        // ML-KEM encapsulation
-        let (kem_shared, kem_ciphertext) = mlkem768::encapsulate(&kem_public);
+        // ML-KEM encapsulation (OS RNG via the `getrandom` feature)
+        let (kem_ciphertext, kem_shared) = kem_public.encapsulate();
 
         // X25519 ephemeral key generation + DH
         let eph_secret = EphemeralSecret::random();
@@ -155,14 +172,14 @@ impl HybridKem {
 
         // Combine shared secrets via HKDF
         let combined_ss = Self::combine_shared_secrets(
-            kem_shared.as_bytes(),
+            kem_shared.as_slice(),
             dh_shared.as_bytes(),
             domain::KEY_EXCHANGE,
         )?;
 
         Ok((
             HybridKemCiphertext {
-                mlkem_ct: kem_ciphertext.as_bytes().to_vec(),
+                mlkem_ct: kem_ciphertext.to_vec(),
                 x25519_ephemeral_pk: eph_public.to_bytes().to_vec(),
             },
             combined_ss,
@@ -180,10 +197,18 @@ impl HybridKem {
         sk: &HybridKemSecretKey,
         ct: &HybridKemCiphertext,
     ) -> Result<HybridKemSharedSecret> {
-        // Reconstruct keys from bytes
-        let kem_secret = mlkem768::SecretKey::from_bytes(&sk.mlkem_sk)
+        // Reconstruct keys from bytes: the ML-KEM secret is the
+        // 64-byte seed, expanded back into the decapsulation key.
+        let kem_seed: [u8; sizes::MLKEM768_PRIVATE] = sk
+            .mlkem_sk
+            .as_slice()
+            .try_into()
             .map_err(|_| CryptoError::InvalidKeyFormat)?;
-        let kem_ciphertext = mlkem768::Ciphertext::from_bytes(&ct.mlkem_ct)
+        let kem_secret = DecapsulationKey::from_seed(kem_seed.into());
+        let kem_ciphertext: Ciphertext = ct
+            .mlkem_ct
+            .as_slice()
+            .try_into()
             .map_err(|_| CryptoError::InvalidCiphertextFormat)?;
         let x25519_arr: [u8; 32] = sk
             .x25519_sk
@@ -198,15 +223,17 @@ impl HybridKem {
             .map_err(|_| CryptoError::InvalidCiphertextFormat)?;
         let eph_public = X25519PublicKey::from(x25519_arr);
 
-        // ML-KEM decapsulation
-        let kem_shared = mlkem768::decapsulate(&kem_ciphertext, &kem_secret);
+        // ML-KEM decapsulation. FIPS 203 decapsulation never fails:
+        // a wrong key or tampered ciphertext yields an implicit-
+        // rejection secret that simply will not match the sender's.
+        let kem_shared = kem_secret.decapsulate(&kem_ciphertext);
 
         // X25519 DH
         let dh_shared = dh_secret.diffie_hellman(&eph_public);
 
         // Combine
         Self::combine_shared_secrets(
-            kem_shared.as_bytes(),
+            kem_shared.as_slice(),
             dh_shared.as_bytes(),
             domain::KEY_EXCHANGE,
         )
@@ -381,6 +408,43 @@ mod tests {
         let receiver_secret = HybridKem::decapsulate(&keypair.secret_key(), &ciphertext)
             .expect("decapsulation should succeed");
         assert_eq!(sender_secret.as_ref(), receiver_secret.as_ref());
+    }
+
+    #[test]
+    fn wrong_key_decapsulation_yields_different_secret() {
+        let keypair = HybridKem::generate().expect("key generation should succeed");
+        let other = HybridKem::generate().expect("key generation should succeed");
+        let (ciphertext, sender_secret) =
+            HybridKem::encapsulate(&keypair.public_key()).expect("encapsulation should succeed");
+
+        // Implicit rejection: no error, but a different secret.
+        let wrong_secret = HybridKem::decapsulate(&other.secret_key(), &ciphertext)
+            .expect("decapsulation is infallible under FIPS 203");
+        assert_ne!(sender_secret.as_ref(), wrong_secret.as_ref());
+    }
+
+    #[test]
+    fn tampered_ciphertext_yields_different_secret() {
+        let keypair = HybridKem::generate().expect("key generation should succeed");
+        let (mut ciphertext, sender_secret) =
+            HybridKem::encapsulate(&keypair.public_key()).expect("encapsulation should succeed");
+        ciphertext.mlkem_ct[0] ^= 0x01;
+
+        let tampered_secret = HybridKem::decapsulate(&keypair.secret_key(), &ciphertext)
+            .expect("decapsulation is infallible under FIPS 203");
+        assert_ne!(sender_secret.as_ref(), tampered_secret.as_ref());
+    }
+
+    #[test]
+    fn noncanonical_public_key_rejected() {
+        // All-0xFF is not a canonical FIPS 203 encapsulation key
+        // (12-bit coefficients must be < q); the input check that
+        // pqcrypto-mlkem lacked (RUSTSEC-2026-0585) must reject it.
+        let pk = super::HybridKemPublicKey {
+            mlkem_pk: vec![0xFF; sizes::MLKEM768_PUBLIC],
+            x25519_pk: vec![0u8; sizes::X25519_PUBLIC],
+        };
+        assert!(HybridKem::encapsulate(&pk).is_err());
     }
 
     #[test]

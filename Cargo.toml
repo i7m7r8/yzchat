@@ -39,12 +39,12 @@ blake3 = "1.5"
 rand = { version = "0.8" }
 zeroize = { version = "1.7", features = ["derive"] }
 subtle = "2.5"
-# Post-quantum (NIST FIPS 203 ML-KEM / FIPS 204 ML-DSA; the pre-standard
-# pqcrypto-kyber / pqcrypto-dilithium crates are unmaintained and
-# pqcrypto-dilithium carries RUSTSEC-2026-0593 with no fix)
-pqcrypto-mlkem = { version = "0.1" }
-pqcrypto-mldsa = { version = "0.1" }
-pqcrypto-traits = { version = "0.3" }
+# Post-quantum (NIST FIPS 203 ML-KEM / FIPS 204 ML-DSA).
+# RustCrypto's maintained pure-Rust implementations. The whole
+# pqcrypto-* family (PQClean wrappers) is unmaintained, and its
+# mlkem/mldsa crates carry RUSTSEC-2026-0585/0586/0657 with no fix.
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 
 # Media
 opus = "0.4"
