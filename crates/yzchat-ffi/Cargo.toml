@@ -15,7 +15,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
 tokio = { workspace = true }
 chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
@@ -24,9 +23,9 @@ x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 hex = { workspace = true }
 
-yzchat-crypto = { path = "../yzchat-crypto" }
-yzchat-p2p = { path = "../yzchat-p2p" }
-yzchat-media = { path = "../yzchat-media" }
+yzchat-crypto = { version = "0.1.0", path = "../yzchat-crypto" }
+yzchat-p2p = { version = "0.1.0", path = "../yzchat-p2p" }
+yzchat-media = { version = "0.1.0", path = "../yzchat-media" }
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]

@@ -73,6 +73,12 @@ use core::{CoreEvent, Error as CoreStoreError, Store};
 // Error conversions (exhaustive; no catch-all hiding)
 // ============================================================================
 
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 impl From<RustCryptoError> for CryptoError {
     fn from(err: RustCryptoError) -> Self {
         match err {
@@ -1318,7 +1324,7 @@ impl CryptoManager {
             key_id,
             public_key,
             signature,
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: now_millis(),
         }))
     }
 
@@ -1339,7 +1345,7 @@ impl CryptoManager {
             key_id,
             public_key,
             signature,
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: now_millis(),
         }))
     }
 
@@ -1354,7 +1360,7 @@ impl CryptoManager {
             identity_key: crypto_types::IdentityPublicKey(identity.verify_key_bytes()),
             signed_pre_key: signed_prekey_from_dto(signed_pre_key),
             one_time_pre_keys: one_time_pre_keys.into_iter().map(prekey_from_dto).collect(),
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: now_millis(),
         };
         // Fail closed: never publish a bundle whose pre-key
         // signatures do not verify against the identity.

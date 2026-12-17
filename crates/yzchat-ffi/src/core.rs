@@ -66,7 +66,9 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn now_millis() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn new_id() -> String {

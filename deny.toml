@@ -11,7 +11,20 @@
 # outright; if a future advisory fires, fix the dependency,
 # do not add an ignore here without a written justification.
 [advisories]
-ignore = []
+# Ignored advisories are unmaintained-only (not vulnerabilities),
+# transitive-only, and have no safe upgrade; each is revisited when
+# its upstream parent updates. New advisories still fail CI.
+ignore = [
+    # chrono via iroh -> netwatch/portmapper (our own chrono use was
+    # removed in favour of std::time). No safe upgrade available.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, transitive via iroh/netwatch, no safe upgrade" },
+    # paste via rav1e and uniffi_core (proc-macro, build-time only).
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained, transitive proc-macro via rav1e/uniffi, no safe upgrade" },
+    # bincode via uniffi_macros (proc-macro, build-time only).
+    { id = "RUSTSEC-2025-0141", reason = "unmaintained, transitive proc-macro via uniffi, no safe upgrade" },
+    # basic-toml via uniffi_bindgen -> askama (build-time only).
+    { id = "RUSTSEC-2026-0374", reason = "unmaintained, transitive build dep via uniffi_bindgen/askama, no safe upgrade" },
+]
 
 [licenses]
 # Allow-list covers exactly the SPDX licenses present in the resolved
@@ -51,3 +64,5 @@ confidence-threshold = 0.8
 # than fail. Wildcard version requirements are banned.
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace-internal path dependencies are not registry wildcards.
+allow-wildcard-paths = true

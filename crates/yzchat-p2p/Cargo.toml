@@ -16,7 +16,6 @@ dashmap = { workspace = true }
 uuid = { workspace = true }
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tracing = { workspace = true }
-chrono = { version = "0.4", features = ["serde"] }
 
 # iroh for P2P QUIC transport. 1.x split address lookup out of the main
 # crate: the old address-lookup-mdns / address-lookup-pkarr-dht features

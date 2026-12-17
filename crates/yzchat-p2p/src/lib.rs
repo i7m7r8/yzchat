@@ -473,7 +473,9 @@ impl Default for P2PManager {
 }
 
 fn now_unix() -> u64 {
-    u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Write one length-prefixed, frame-typed payload to a peer on a
