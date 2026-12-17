@@ -95,6 +95,9 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
 
+    // UniFFI-generated Kotlin bindings (org.yzchat) call into Rust via JNA.
+    implementation("net.java.dev.jna:jna:5.14.0@aar")
+
     // Navigation and Hilt-backed Compose ViewModels used by the app sources.
     implementation("androidx.navigation:navigation-compose:2.7.7")
     implementation("androidx.hilt:hilt-navigation-compose:1.2.0")
