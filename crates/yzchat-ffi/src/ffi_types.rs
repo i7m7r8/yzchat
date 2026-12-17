@@ -355,7 +355,7 @@ pub struct Peer {
 }
 
 #[derive(Debug, Clone)]
-pub struct IncomingMessage {
+pub struct RawIncomingMessage {
     pub from: Vec<u8>,
     pub payload: Vec<u8>,
 }
@@ -371,7 +371,7 @@ pub enum P2PEvent {
     PeerConnected { peer: Peer },
     PeerDisconnected { node_id: Vec<u8> },
     IncomingStream { from: Vec<u8>, stream_id: u64 },
-    IncomingMessage { message: IncomingMessage },
+    IncomingMessage { message: RawIncomingMessage },
     Signaling { event: SignalingEvent },
     Error { error: P2PError },
 }

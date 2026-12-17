@@ -283,7 +283,7 @@ dictionary Peer {
     u64? connected_at;
 };
 
-dictionary IncomingMessage {
+dictionary RawIncomingMessage {
     bytes from;
     bytes payload;
 };
@@ -298,7 +298,7 @@ interface P2PEvent {
     PeerConnected(Peer peer);
     PeerDisconnected(bytes node_id);
     IncomingStream(bytes from, u64 stream_id);
-    IncomingMessage(IncomingMessage message);
+    IncomingMessage(RawIncomingMessage message);
     Signaling(SignalingEvent event);
     Error(P2PError error);
 };

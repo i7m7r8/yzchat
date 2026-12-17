@@ -1026,7 +1026,7 @@ impl Core {
                     }
                     Err(CoreError::NotInitialized) => {
                         self.emit_p2p_event(P2PEvent::IncomingMessage {
-                            message: IncomingMessage {
+                            message: RawIncomingMessage {
                                 from: message.from,
                                 payload: message.payload,
                             },
@@ -1035,7 +1035,7 @@ impl Core {
                     Err(e) => {
                         tracing::warn!("incoming envelope rejected: {e:?}");
                         self.emit_p2p_event(P2PEvent::IncomingMessage {
-                            message: IncomingMessage {
+                            message: RawIncomingMessage {
                                 from: message.from,
                                 payload: message.payload,
                             },
