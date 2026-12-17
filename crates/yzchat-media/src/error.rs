@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum Error {
     #[error("Media manager not initialized")]
     NotInitialized,
@@ -26,13 +26,31 @@ pub enum Error {
     CodecError { reason: String },
 
     #[error("Opus error: {0}")]
-    Opus(#[from] opus::Error),
+    Opus(String),
 
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(String),
 
     #[error("Other error: {0}")]
-    Other(#[from] anyhow::Error),
+    Other(String),
+}
+
+impl From<opus::Error> for Error {
+    fn from(e: opus::Error) -> Self {
+        Self::Opus(e.to_string())
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(format!("{e:#}"))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

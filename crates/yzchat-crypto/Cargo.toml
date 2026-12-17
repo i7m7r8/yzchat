@@ -2,6 +2,10 @@
 name = "yzchat-crypto"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Quantum-resistant hybrid cryptography for yzchat"
 
 [dependencies]
@@ -20,12 +24,13 @@ chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 sha2 = { workspace = true }
 blake3 = { workspace = true }
-pqcrypto-kyber = { workspace = true }
-pqcrypto-dilithium = { workspace = true }
+pqcrypto-mlkem = { workspace = true }
+pqcrypto-mldsa = { workspace = true }
 pqcrypto-traits = { workspace = true }
 
-# Noise protocol framework
-snow = { version = "0.9" }
+# Noise protocol framework (0.10 pulls curve25519-dalek ^5.1;
+# 0.9 pinned the vulnerable curve25519-dalek 4.x / 5.0.0-pre.1)
+snow = { version = "0.10" }
 
 [dev-dependencies]
 proptest = "1.4"

@@ -2,27 +2,34 @@
 name = "yzchat-ffi"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "UniFFI bindings for yzchat: Kotlin ↔ Rust FFI"
 
 [dependencies]
-uniffi = { workspace = true, features = ["default", "bindgen"] }
-anyhow = { workspace = true }
+uniffi = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-dashmap = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
-rand = { workspace = true }
 tokio = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+hex = { workspace = true }
 
 yzchat-crypto = { path = "../yzchat-crypto" }
 yzchat-p2p = { path = "../yzchat-p2p" }
 yzchat-media = { path = "../yzchat-media" }
 
 [lib]
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [build-dependencies]
 uniffi_build = { workspace = true }
@@ -31,6 +38,13 @@ uniffi_build = { workspace = true }
 default = ["std"]
 std = []
 android = []
+# Enables the uniffi-bindgen CLI binary below (CI Kotlin generation).
+bindgen-cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
 
 # UniFFI scaffolding
 [package.metadata.uniffi]

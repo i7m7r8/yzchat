@@ -2,215 +2,176 @@ package org.yzchat.data.ffi
 
 import android.content.Context
 import android.util.Log
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.supervisorScope
-import org.yzchat.Yzchat
-import org.yzchat.YzchatImpl
-import org.yzchat.CryptoManager
-import org.yzchat.P2PManager
-import org.yzchat.MediaManager
+import org.yzchat.CallConfig
+import org.yzchat.CallEvent
+import org.yzchat.CallInfo
 import org.yzchat.CallManager
-import org.yzchat.MessageManager
+import org.yzchat.CallType
+import org.yzchat.Contact
+import org.yzchat.Conversation
+import org.yzchat.CryptoManager
 import org.yzchat.GroupManager
-import org.yzchat.IdentityPublicKey
-import org.yzchat.IdentitySecretKey
-import org.yzchat.EncryptionPublicKey
-import org.yzchat.PreKey
-import org.yzchat.SignedPreKey
-import org.yzchat.KeyBundle
+import org.yzchat.HybridKemCiphertext
 import org.yzchat.HybridKemKeypair
 import org.yzchat.HybridKemPublicKey
 import org.yzchat.HybridKemSecretKey
-import org.yzchat.HybridKemCiphertext
 import org.yzchat.HybridKemSharedSecret
 import org.yzchat.HybridSignKeypair
-import org.yzchat.HybridVerifyKey
-import org.yzchat.HybridSignature
-import org.yzchat.RatchetState
-import org.yzchat.RatchetHeader
-import org.yzchat.RatchetMessage
-import org.yzchat.SkippedMessageKey
-import org.yzchat.MessageType
-import org.yzchat.MessageStatus
-import org.yzchat.Message
-import org.yzchat.Conversation
-import org.yzchat.PeerCapabilities
-import org.yzchat.Contact
-import org.yzchat.GroupRole
-import org.yzchat.GroupMember
-import org.yzchat.Group
-import org.yzchat.CallType
-import org.yzchat.CallState
-import org.yzchat.CallConfig
-import org.yzchat.MediaEvent
-import org.yzchat.P2PEvent
-import org.yzchat.CallEvent
-import org.yzchat.AudioFrame
-import org.yzchat.VideoFrame
-import org.yzchat.ScreenShareFrame
-import org.yzchat.Region
-import org.yzchat.SignalingManager
-import org.yzchat.SignalingEvent
-import org.yzchat.CallInfo
 import org.yzchat.IceCandidate
-import java.util.concurrent.atomic.AtomicReference
+import org.yzchat.IdentityPublicKey
+import org.yzchat.KeyBundle
+import org.yzchat.MediaEvent
+import org.yzchat.MediaManager
+import org.yzchat.Message
+import org.yzchat.MessageEvent
+import org.yzchat.MessageManager
+import org.yzchat.P2pEvent
+import org.yzchat.P2pManager
+import org.yzchat.Peer
+import org.yzchat.SignalingEvent
+import org.yzchat.SignalingManager
+import org.yzchat.Yzchat
+import org.yzchat.createYzchat
 
 /**
- * Bridge between Android Kotlin code and Rust UniFFI bindings.
- * 
- * This class provides a singleton instance of the yzchat Rust library
- * and exposes all the managers for crypto, P2P, media, calls, messages, and groups.
+ * Bridge between Android Kotlin code and the Rust UniFFI bindings.
+ *
+ * UniFFI Kotlin bindings are synchronous and throw typed exceptions
+ * (CoreException, P2PException, ...); this bridge keeps that shape
+ * and lets callers decide threading. Incoming chat envelopes are
+ * decrypted and stored inside the Rust core; message events arrive
+ * through the MessageEventCallback registered here.
  */
-class RustBridge private constructor(private val context: Context) {
+class RustBridge private constructor(context: Context) {
 
-    private val TAG = "RustBridge"
-    
-    // Singleton instance of the Rust library
-    private val yzchat: YzchatImpl = YzchatImpl.create_yzchat()
-    
-    // Lazy-initialized managers
+    private val tag = "RustBridge"
+
+    private val yzchat: Yzchat = createYzchat()
+
     private val cryptoManager: CryptoManager = yzchat.crypto()
-    private val p2pManager: P2PManager = yzchat.p2p()
+    private val p2pManager: P2pManager = yzchat.p2p()
     private val mediaManager: MediaManager = yzchat.media()
     private val callManager: CallManager = yzchat.calls()
     private val messageManager: MessageManager = yzchat.messages()
     private val groupManager: GroupManager = yzchat.groups()
     private val signalingManager: SignalingManager = yzchat.signaling()
 
-    // P2P event callback
-    private val p2pEventCallback = object : org.yzchat.P2PEventCallback {
-        override fun onEvent(event: P2PEvent) {
+    private val p2pEventCallback = object : org.yzchat.P2pEventCallback {
+        override fun onEvent(event: P2pEvent) {
             when (event) {
-                is P2PEvent.PeerConnected -> {
-                    Log.d(TAG, "Peer connected: ${event.peer.nodeId.toHexString()}")
-                    // Notify observers
-                }
-                is P2PEvent.PeerDisconnected -> {
-                    Log.d(TAG, "Peer disconnected: ${event.nodeId.toHexString()}")
-                }
-                is P2PEvent.IncomingStream -> {
-                    Log.d(TAG, "Incoming stream from: ${event.from.toHexString()}")
-                }
-                is P2PEvent.IncomingMessage -> {
-                    Log.d(TAG, "Incoming message from: ${event.message.from.toHexString()}, size: ${event.message.payload.size}")
-                    // Handle incoming message
-                    CoroutineScope(Dispatchers.IO).launch {
-                        handleIncomingMessage(event.message)
-                    }
-                }
-                is P2PEvent.Error -> {
-                    Log.e(TAG, "P2P error: ${event.error}")
-                }
+                is P2pEvent.PeerConnected ->
+                    Log.d(tag, "Peer connected: ${event.peer.nodeId.toHexString()}")
+                is P2pEvent.PeerDisconnected ->
+                    Log.d(tag, "Peer disconnected: ${event.nodeId.toHexString()}")
+                is P2pEvent.IncomingStream ->
+                    Log.d(tag, "Incoming stream from: ${event.from.toHexString()}")
+                is P2pEvent.IncomingMessage ->
+                    // Non-envelope payloads only: chat envelopes are
+                    // handled inside the Rust core and surface as
+                    // MessageEvents.
+                    Log.d(
+                        tag,
+                        "Incoming raw message from: ${event.message.from.toHexString()}, " +
+                            "size: ${event.message.payload.size}"
+                    )
+                is P2pEvent.Signaling ->
+                    Log.d(tag, "Signaling event: ${event.event}")
+                is P2pEvent.Error ->
+                    Log.e(tag, "P2P error: ${event.error}")
             }
         }
     }
 
-    // Media event callback
     private val mediaEventCallback = object : org.yzchat.MediaEventCallback {
         override fun onEvent(event: MediaEvent) {
             when (event) {
-                is MediaEvent.AudioFrameReady -> {
-                    // Handle audio frame for playback
-                }
-                is MediaEvent.VideoFrameReady -> {
-                    // Handle video frame for rendering
-                }
-                is MediaEvent.ScreenShareFrameReady -> {
-                    // Handle screen share frame
-                }
-                is MediaEvent.AudioFrameDecoded -> {
-                    // Handle decoded audio samples
-                }
-                is MediaEvent.VideoFrameDecoded -> {
-                    // Handle decoded video frames
-                }
-                is MediaEvent.Error -> {
-                    Log.e(TAG, "Media error for call ${event.callId}: ${event.error}")
-                }
+                is MediaEvent.AudioFrameReady ->
+                    Log.d(tag, "Audio frame ready for call ${event.callId}")
+                is MediaEvent.VideoFrameReady ->
+                    Log.d(tag, "Video frame ready for call ${event.callId}")
+                is MediaEvent.ScreenShareFrameReady ->
+                    Log.d(tag, "Screen share frame ready for call ${event.callId}")
+                is MediaEvent.AudioFrameDecoded ->
+                    Log.d(tag, "Audio decoded for call ${event.callId}: ${event.samples.size} samples")
+                is MediaEvent.Error ->
+                    Log.e(tag, "Media error for call ${event.callId}: ${event.error}")
             }
         }
     }
 
-    // Call event callback
     private val callEventCallback = object : org.yzchat.CallEventCallback {
         override fun onEvent(event: CallEvent) {
             when (event) {
-                is CallEvent.StateChanged -> {
-                    Log.d(TAG, "Call ${event.callId} state: ${event.state}")
-                }
-                is CallEvent.IncomingCall -> {
-                    Log.d(TAG, "Incoming call from: ${event.from.toHexString()}, type: ${event.callType}")
-                }
-                is CallEvent.RemoteAnswered -> {
-                    Log.d(TAG, "Remote answered call: ${event.callId}")
-                }
-                is CallEvent.RemoteRejected -> {
-                    Log.d(TAG, "Remote rejected call: ${event.callId}")
-                }
-                is CallEvent.RemoteEnded -> {
-                    Log.d(TAG, "Remote ended call: ${event.callId}")
-                }
-                is CallEvent.MediaStarted -> {
-                    Log.d(TAG, "Media started for call: ${event.callId}")
-                }
-                is CallEvent.MediaStopped -> {
-                    Log.d(TAG, "Media stopped for call: ${event.callId}")
-                }
-                is CallEvent.Error -> {
-                    Log.e(TAG, "Call error for ${event.callId}: ${event.error}")
-                }
+                is CallEvent.StateChanged ->
+                    Log.d(tag, "Call ${event.callId} state: ${event.state}")
+                is CallEvent.IncomingCall ->
+                    Log.d(tag, "Incoming call from: ${event.from.toHexString()}, type: ${event.callType}")
+                is CallEvent.RemoteAnswered ->
+                    Log.d(tag, "Remote answered call: ${event.callId}")
+                is CallEvent.RemoteRejected ->
+                    Log.d(tag, "Remote rejected call: ${event.callId}")
+                is CallEvent.RemoteEnded ->
+                    Log.d(tag, "Remote ended call: ${event.callId}")
+                is CallEvent.MediaStarted ->
+                    Log.d(tag, "Media started for call: ${event.callId}")
+                is CallEvent.MediaStopped ->
+                    Log.d(tag, "Media stopped for call: ${event.callId}")
+                is CallEvent.Error ->
+                    Log.e(tag, "Call error for ${event.callId}: ${event.error}")
+            }
+        }
+    }
+
+    private val signalingEventCallback = object : org.yzchat.SignalingEventCallback {
+        override fun onEvent(event: SignalingEvent) {
+            when (event) {
+                is SignalingEvent.IncomingCall ->
+                    Log.d(tag, "Incoming call: ${event.callInfo.callId} from ${event.callInfo.peerId.toHexString()}")
+                is SignalingEvent.CallAccepted ->
+                    Log.d(tag, "Call accepted: ${event.callId}")
+                is SignalingEvent.CallRejected ->
+                    Log.d(tag, "Call rejected: ${event.callId}, reason: ${event.reason}")
+                is SignalingEvent.CallEnded ->
+                    Log.d(tag, "Call ended: ${event.callId}")
+                is SignalingEvent.CallStateChanged ->
+                    Log.d(tag, "Call state changed: ${event.callId} -> ${event.state}")
+                is SignalingEvent.IceCandidateReceived ->
+                    Log.d(tag, "ICE candidate received: ${event.callId}")
+                is SignalingEvent.SdpReceived ->
+                    Log.d(tag, "SDP received: ${event.callId}")
+                is SignalingEvent.Error ->
+                    Log.e(tag, "Signaling error for ${event.callId}: ${event.error}")
+            }
+        }
+    }
+
+    private val messageEventCallback = object : org.yzchat.MessageEventCallback {
+        override fun onEvent(event: MessageEvent) {
+            when (event) {
+                is MessageEvent.MessageReceived ->
+                    Log.d(tag, "Message received in ${event.message.conversationId}")
+                is MessageEvent.ConversationUpdated ->
+                    Log.d(tag, "Conversation updated: ${event.conversation.id}")
+                is MessageEvent.MessageStatusChanged ->
+                    Log.d(tag, "Message ${event.messageId} status: ${event.status}")
+                is MessageEvent.GroupUpdated ->
+                    Log.d(tag, "Group updated: ${event.group.id}")
             }
         }
     }
 
     init {
-        // Initialize the Rust library with app data directory
-        val dataDir = context.filesDir.absolutePath
-        yzchat.initialize(dataDir) { result ->
-            when (result) {
-                is kotlin.Result.Success -> {
-                    Log.i(TAG, "Rust library initialized successfully")
-                    setupCallbacks()
-                    startP2P()
-                }
-                is kotlin.Result.Failure -> {
-                    Log.e(TAG, "Failed to initialize Rust library", result.exception)
-                }
-            }
-        }
-    }
-
-    // Signaling event callback
-    private val signalingEventCallback = object : org.yzchat.SignalingEventCallback {
-        override fun onEvent(event: SignalingEvent) {
-            when (event) {
-                is SignalingEvent.IncomingCall -> {
-                    Log.d(TAG, "Incoming call: ${event.callInfo.callId} from ${event.callInfo.peerId.toHexString()}")
-                }
-                is SignalingEvent.CallAccepted -> {
-                    Log.d(TAG, "Call accepted: ${event.callId}")
-                }
-                is SignalingEvent.CallRejected -> {
-                    Log.d(TAG, "Call rejected: ${event.callId}, reason: ${event.reason}")
-                }
-                is SignalingEvent.CallEnded -> {
-                    Log.d(TAG, "Call ended: ${event.callId}")
-                }
-                is SignalingEvent.CallStateChanged -> {
-                    Log.d(TAG, "Call state changed: ${event.callId} -> ${event.state}")
-                }
-                is SignalingEvent.IceCandidateReceived -> {
-                    Log.d(TAG, "ICE candidate received: ${event.callId}")
-                }
-                is SignalingEvent.SdpReceived -> {
-                    Log.d(TAG, "SDP received: ${event.callId}")
-                }
-                is SignalingEvent.Error -> {
-                    Log.e(TAG, "Signaling error for ${event.callId}: ${event.error}")
-                }
-            }
+        // Load (or create) the encrypted core store, register
+        // callbacks, then start the P2P transport. Failures are
+        // logged; managers throw typed exceptions on use if the
+        // store is unavailable.
+        try {
+            yzchat.initialize(context.filesDir.absolutePath)
+            setupCallbacks()
+            p2pManager.start()
+            Log.i(tag, "Rust library initialized, node ID: ${p2pManager.nodeId().toHexString()}")
+        } catch (e: Exception) {
+            Log.e(tag, "Failed to initialize Rust library", e)
         }
     }
 
@@ -219,219 +180,155 @@ class RustBridge private constructor(private val context: Context) {
         mediaManager.setEventCallback(mediaEventCallback)
         callManager.setEventCallback(callEventCallback)
         signalingManager.setEventCallback(signalingEventCallback)
+        messageManager.setEventCallback(messageEventCallback)
     }
-
-    private fun startP2P() {
-        p2pManager.start { result ->
-            when (result) {
-                is kotlin.Result.Success -> {
-                    Log.i(TAG, "P2P started, node ID: ${p2pManager.nodeId().toHexString()}")
-                }
-                is kotlin.Result.Failure -> {
-                    Log.e(TAG, "Failed to start P2P", result.exception)
-                }
-            }
-        }
-    }
-
-    private fun handleIncomingMessage(message: org.yzchat.IncomingMessage) {
-        // Decrypt and process incoming message
-        // This would use the message manager to decrypt and store
-    }
-
-    // ========================================================================
-    // PUBLIC API
-    // ========================================================================
 
     companion object {
-        @Suppress("UNUSED_PARAMETER")
-        private var INSTANCE: RustBridge? = null
-        
+        @Volatile
+        private var instance: RustBridge? = null
+
         fun getInstance(context: Context): RustBridge {
-            return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: RustBridge(context.applicationContext).also { INSTANCE = it }
+            return instance ?: synchronized(this) {
+                instance ?: RustBridge(context.applicationContext).also { instance = it }
             }
         }
     }
 
-    // Crypto operations
+    // Crypto operations (stateless primitives)
     fun generateIdentity(): HybridSignKeypair = cryptoManager.generateIdentity()
-    
+
     fun generateKemKeypair(): HybridKemKeypair = cryptoManager.generateKemKeypair()
-    
+
     fun kemEncapsulate(pk: HybridKemPublicKey): Pair<HybridKemCiphertext, HybridKemSharedSecret> {
-        val (ct, ss) = cryptoManager.kemEncapsulate(pk)
-        return Pair(ct, ss)
+        val encapsulation = cryptoManager.kemEncapsulate(pk)
+        return Pair(encapsulation.ciphertext, encapsulation.sharedSecret)
     }
-    
+
     fun kemDecapsulate(sk: HybridKemSecretKey, ct: HybridKemCiphertext): HybridKemSharedSecret =
         cryptoManager.kemDecapsulate(sk, ct)
 
-    // P2P operations
-    fun getNodeId(): kotlin.ByteArray = p2pManager.nodeId().toByteArray()
-    
-    fun connect(peerNodeId: kotlin.ByteArray) {
-        p2pManager.connect(peerNodeId) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Connected to peer")
-                is kotlin.Result.Failure -> Log.e(TAG, "Connect failed", result.exception)
-            }
-        }
-    }
-    
-    fun sendMessage(peerNodeId: kotlin.ByteArray, payload: kotlin.ByteArray) {
-        p2pManager.send(peerNodeId, payload) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Message sent")
-                is kotlin.Result.Failure -> Log.e(TAG, "Send failed", result.exception)
-            }
-        }
-    }
-    
-    fun getConnectedPeers(): List<org.yzchat.Peer> = p2pManager.connectedPeers()
+    // Identity / session operations (core store)
+    fun identityPublicKey(): IdentityPublicKey = messageManager.identityPublicKey()
 
-    // Call operations
-    fun initiateCall(peerId: kotlin.ByteArray, callType: CallType, config: CallConfig): String {
-        return callManager.initiateCall(peerId, callType, config) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call initiated: ${result.getOrNull()}")
-                is kotlin.Result.Failure -> Log.e(TAG, "Initiate call failed", result.exception)
-            }
-        }?.getOrNull() ?: ""
+    fun createKeyBundle(): KeyBundle = messageManager.createKeyBundle()
+
+    fun establishSession(peerIdentity: IdentityPublicKey, bundle: KeyBundle): String =
+        messageManager.establishSession(peerIdentity, bundle)
+
+    // P2P operations
+    fun getNodeId(): ByteArray = p2pManager.nodeId()
+
+    fun connect(peerNodeId: ByteArray) {
+        p2pManager.connect(peerNodeId)
     }
-    
-    fun acceptCall(callId: String) {
-        callManager.acceptCall(callId) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call accepted")
-                is kotlin.Result.Failure -> Log.e(TAG, "Accept call failed", result.exception)
-            }
-        }
+
+    fun sendRaw(peerNodeId: ByteArray, payload: ByteArray) {
+        p2pManager.send(peerNodeId, payload)
     }
-    
+
+    fun getConnectedPeers(): List<Peer> = p2pManager.connectedPeers()
+
+    // Call operations. SDP/ICE come from the platform WebRTC stack.
+    fun initiateCall(
+        peerId: ByteArray,
+        callType: CallType,
+        config: CallConfig,
+        localSdp: String,
+        localIceCandidates: List<IceCandidate>
+    ): String = callManager.initiateCall(peerId, callType, config, localSdp, localIceCandidates)
+
+    fun acceptCall(
+        callId: String,
+        config: CallConfig,
+        localSdp: String,
+        localIceCandidates: List<IceCandidate>
+    ) {
+        callManager.acceptCall(callId, config, localSdp, localIceCandidates)
+    }
+
+    fun rejectCall(callId: String, reason: String) {
+        callManager.rejectCall(callId, reason)
+    }
+
     fun endCall(callId: String) {
-        callManager.endCall(callId) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call ended")
-                is kotlin.Result.Failure -> Log.e(TAG, "End call failed", result.exception)
-            }
-        }
+        callManager.endCall(callId)
     }
 
     // Media operations
     fun initAudio(sampleRate: Int = 48000, channels: Short = 2) {
-        mediaManager.initAudio(sampleRate, channels) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Audio initialized")
-                is kotlin.Result.Failure -> Log.e(TAG, "Audio init failed", result.exception)
-            }
-        }
-    }
-    
-    fun initVideoEncoder(width: Int, height: Int, bitrateKbps: Int) {
-        mediaManager.initVideoEncoder(width, height, bitrateKbps) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Video encoder initialized")
-                is kotlin.Result.Failure -> Log.e(TAG, "Video encoder init failed", result.exception)
-            }
-        }
+        mediaManager.initAudio(sampleRate.toUInt(), channels.toUShort())
     }
 
-    // Message operations
-    fun sendMessage(conversationId: String, message: Message) {
-        messageManager.sendMessage(conversationId, message) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Message sent")
-                is kotlin.Result.Failure -> Log.e(TAG, "Send message failed", result.exception)
-            }
-        }
+    fun initVideoEncoder(width: Int, height: Int, bitrateKbps: Int) {
+        mediaManager.initVideoEncoder(width.toUInt(), height.toUInt(), bitrateKbps.toUInt())
     }
-    
-    fun createConversation(peerId: kotlin.ByteArray): String = messageManager.createConversation(peerId)
-    
+
+    fun mediaManager(): MediaManager = mediaManager
+
+    // Message operations
+    fun sendMessage(conversationId: String, message: Message): Message =
+        messageManager.sendMessage(conversationId, message)
+
+    fun createConversation(peerIdentity: ByteArray): String =
+        messageManager.createConversation(peerIdentity)
+
     fun getConversations(): List<Conversation> = messageManager.listConversations()
-    
-    fun getMessages(conversationId: String, limit: Int = 50): List<Message> {
-        return messageManager.getMessages(conversationId, limit, null)
+
+    fun getMessages(conversationId: String, limit: Int = 50): List<Message> =
+        messageManager.getMessages(conversationId, limit.toUInt(), null)
+
+    fun markRead(conversationId: String) {
+        messageManager.markRead(conversationId)
     }
 
     // Contact operations
     fun addContact(contact: Contact) {
         messageManager.addContact(contact)
     }
-    
+
     fun getContacts(): List<Contact> = messageManager.listContacts()
 
     // Signaling operations
-    fun initiateCallSignaling(peerId: kotlin.ByteArray, callType: CallType, localSdp: String, iceCandidates: List<IceCandidate>): String {
-        return signalingManager.initiateCall(peerId, callType, localSdp, iceCandidates) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call signaling initiated: ${result.getOrNull()}")
-                is kotlin.Result.Failure -> Log.e(TAG, "Initiate call signaling failed", result.exception)
-            }
-        }?.getOrNull() ?: ""
-    }
-    
+    fun initiateCallSignaling(
+        peerId: ByteArray,
+        callType: CallType,
+        localSdp: String,
+        iceCandidates: List<IceCandidate>
+    ): String = signalingManager.initiateCall(peerId, callType, localSdp, iceCandidates)
+
     fun acceptCallSignaling(callId: String, localSdp: String, iceCandidates: List<IceCandidate>) {
-        signalingManager.acceptCall(callId, localSdp, iceCandidates) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call signaling accepted")
-                is kotlin.Result.Failure -> Log.e(TAG, "Accept call signaling failed", result.exception)
-            }
-        }
+        signalingManager.acceptCall(callId, localSdp, iceCandidates)
     }
-    
+
     fun rejectCallSignaling(callId: String, reason: String) {
-        signalingManager.rejectCall(callId, reason) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call signaling rejected")
-                is kotlin.Result.Failure -> Log.e(TAG, "Reject call signaling failed", result.exception)
-            }
-        }
+        signalingManager.rejectCall(callId, reason)
     }
-    
+
     fun endCallSignaling(callId: String) {
-        signalingManager.endCall(callId) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call signaling ended")
-                is kotlin.Result.Failure -> Log.e(TAG, "End call signaling failed", result.exception)
-            }
-        }
+        signalingManager.endCall(callId)
     }
-    
+
     fun holdCallSignaling(callId: String, hold: Boolean) {
-        signalingManager.holdCall(callId, hold) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call hold: $hold")
-                is kotlin.Result.Failure -> Log.e(TAG, "Hold call failed", result.exception)
-            }
-        }
+        signalingManager.holdCall(callId, hold)
     }
-    
+
     fun sendIceCandidate(callId: String, candidate: IceCandidate) {
-        signalingManager.sendIceCandidate(callId, candidate) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "ICE candidate sent")
-                is kotlin.Result.Failure -> Log.e(TAG, "Send ICE candidate failed", result.exception)
-            }
-        }
+        signalingManager.sendIceCandidate(callId, candidate)
     }
-    
+
     fun renegotiateCall(callId: String, newSdp: String) {
-        signalingManager.renegotiate(callId, newSdp) { result ->
-            when (result) {
-                is kotlin.Result.Success -> Log.d(TAG, "Call renegotiated")
-                is kotlin.Result.Failure -> Log.e(TAG, "Renegotiate call failed", result.exception)
-            }
-        }
+        signalingManager.renegotiate(callId, newSdp)
     }
-    
+
     fun getCallInfo(callId: String): CallInfo? = signalingManager.getCall(callId)
-    
+
     fun getActiveCalls(): List<CallInfo> = signalingManager.activeCalls()
 
-    // Shutdown
     fun shutdown() {
         yzchat.shutdown()
     }
 }
+
+/** Lowercase hex encoding for node/identity ids in logs. */
+fun ByteArray.toHexString(): String =
+    joinToString(separator = "") { byte -> "%02x".format(byte) }

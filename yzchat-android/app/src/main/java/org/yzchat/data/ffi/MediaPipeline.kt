@@ -20,12 +20,12 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.yzchat.AudioFrame
 import org.yzchat.CallConfig
 import org.yzchat.MediaManager
 import org.yzchat.VideoFrame
-import org.yzchat.YzchatImpl
 import java.nio.ByteBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -57,6 +57,11 @@ class MediaPipeline(
     private var audioPlaybackExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var isCapturingAudio = false
     private var isPlayingAudio = false
+    @Volatile private var audioMuted = false
+    @Volatile private var videoMuted = false
+    private var useFrontCamera = true
+    private var videoSequence = 0uL
+    private var audioSequence = 0uL
     
     // Video encoding
     private var videoWidth = 640
@@ -77,30 +82,32 @@ class MediaPipeline(
         this.previewView = previewView
         
         return try {
-            // Initialize Rust media manager
-            mediaManager.initAudio(callConfig.audioSampleRate, callConfig.audioChannels) { result ->
-                when (result) {
-                    is kotlin.Result.Success -> Log.d(TAG, "Rust audio initialized")
-                    is kotlin.Result.Failure -> Log.e(TAG, "Rust audio init failed", result.exception)
-                }
-            }
-            
-            mediaManager.initVideoEncoder(callConfig.videoWidth, callConfig.videoHeight, callConfig.videoBitrateKbps) { result ->
-                when (result) {
-                    is kotlin.Result.Success -> Log.d(TAG, "Rust video encoder initialized")
-                    is kotlin.Result.Failure -> Log.e(TAG, "Rust video encoder init failed", result.exception)
-                }
-            }
+            // Initialize Rust media manager (synchronous UniFFI
+            // calls; failures throw MediaException)
+            mediaManager.initAudio(callConfig.audioSampleRate, callConfig.audioChannels)
+            Log.d(TAG, "Rust audio initialized")
+            mediaManager.initVideoEncoder(
+                callConfig.videoWidth,
+                callConfig.videoHeight,
+                callConfig.videoBitrateKbps
+            )
+            Log.d(TAG, "Rust video encoder initialized")
             
             // Start camera if video enabled
             if (callConfig.videoEnabled) {
-                startCamera(callConfig.videoWidth, callConfig.videoHeight)
+                startCamera(callConfig.videoWidth.toInt(), callConfig.videoHeight.toInt())
             }
             
             // Start audio capture if audio enabled
             if (callConfig.audioEnabled) {
-                startAudioCapture(callConfig.audioSampleRate, callConfig.audioChannels)
-                startAudioPlayback(callConfig.audioSampleRate, callConfig.audioChannels)
+                startAudioCapture(
+                    callConfig.audioSampleRate.toInt(),
+                    callConfig.audioChannels.toShort()
+                )
+                startAudioPlayback(
+                    callConfig.audioSampleRate.toInt(),
+                    callConfig.audioChannels.toShort()
+                )
             }
             
             true
@@ -153,7 +160,11 @@ class MediaPipeline(
                 }
 
             // Select front camera for video calls
-            val cameraSelector = CameraSelector.DEFAULT_FRONT_CAMERA
+            val cameraSelector = if (useFrontCamera) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
 
             try {
                 provider.unbindAll()
@@ -174,6 +185,10 @@ class MediaPipeline(
      * Process video frame from CameraX and encode via Rust.
      */
     private fun processVideoFrame(imageProxy: ImageProxy) {
+        if (videoMuted) {
+            imageProxy.close()
+            return
+        }
         try {
             // Convert YUV420 to byte arrays
             val yBuffer = imageProxy.planes[0].buffer
@@ -216,28 +231,22 @@ class MediaPipeline(
                 vData.put(rowData)
             }
             
-            // Encode via Rust
-            val encoded = mediaManager.encodeVideo(
+            // Encode via Rust (synchronous; throws MediaException)
+            val payload = mediaManager.encodeVideo(
                 yData.array(),
                 uData.array(),
                 vData.array(),
                 false // keyframe - would be true for first frame or on request
-            ) { result ->
-                when (result) {
-                    is kotlin.Result.Success -> {
-                        val videoFrame = VideoFrame(
-                            sequence = 0, // Would be incremented
-                            timestamp = System.currentTimeMillis(),
-                            payload = result.getOrNull()?.toByteArray() ?: kotlin.ByteArray(0),
-                            width = videoWidth.toUInt(),
-                            height = videoHeight.toUInt(),
-                            keyframe = false
-                        )
-                        videoFrameCallback?.invoke(videoFrame)
-                    }
-                    is kotlin.Result.Failure -> Log.e(TAG, "Video encoding failed", result.exception)
-                }
-            }
+            )
+            val videoFrame = VideoFrame(
+                sequence = videoSequence++,
+                timestamp = System.currentTimeMillis().toULong(),
+                payload = payload,
+                width = videoWidth.toUInt(),
+                height = videoHeight.toUInt(),
+                keyframe = false
+            )
+            videoFrameCallback?.invoke(videoFrame)
             
         } catch (e: Exception) {
             Log.e(TAG, "Video frame processing failed", e)
@@ -250,7 +259,7 @@ class MediaPipeline(
      * Start audio capture using AudioRecord.
      */
     private fun startAudioCapture(sampleRate: Int, channels: Short) {
-        val channelConfig = if (channels == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
+        val channelConfig = if (channels == 1.toShort()) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO
         val bufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
         
         audioRecord = AudioRecord.Builder()
@@ -270,27 +279,26 @@ class MediaPipeline(
             val readBuffer = kotlin.ByteArray(bufferSize)
             while (isCapturingAudio) {
                 val readResult = audioRecord?.read(readBuffer, 0, readBuffer.size)
-                if (readResult != null && readResult > 0) {
-                    val samples = readBuffer.copyOfRange(0, readResult)
-                    
-                    // Convert to Int16Array for Rust
-                    val int16Samples = samples.map { it.toShort() }.toShortArray()
-                    
-                    // Encode via Rust
-                    val encoded = mediaManager.encodeAudio(int16Samples) { result ->
-                        when (result) {
-                            is kotlin.Result.Success -> {
-                                val audioFrame = AudioFrame(
-                                    sequence = 0,
-                                    timestamp = System.currentTimeMillis(),
-                                    payload = result.getOrNull()?.toByteArray() ?: kotlin.ByteArray(0),
-                                    sampleRate = sampleRate.toUInt(),
-                                    channels = channels.toUShort()
-                                )
-                                audioFrameCallback?.invoke(audioFrame)
-                            }
-                            is kotlin.Result.Failure -> Log.e(TAG, "Audio encoding failed", result.exception)
-                        }
+                if (readResult != null && readResult > 0 && !audioMuted) {
+                    // PCM16 little-endian bytes -> samples for Rust
+                    val sampleCount = readResult / 2
+                    val samples = List(sampleCount) { i ->
+                        val lo = readBuffer[2 * i].toInt() and 0xFF
+                        val hi = readBuffer[2 * i + 1].toInt()
+                        ((hi shl 8) or lo).toShort()
+                    }
+                    try {
+                        val payload = mediaManager.encodeAudio(samples)
+                        val audioFrame = AudioFrame(
+                            sequence = audioSequence++,
+                            timestamp = System.currentTimeMillis().toULong(),
+                            payload = payload,
+                            sampleRate = sampleRate.toUInt(),
+                            channels = channels.toUShort()
+                        )
+                        audioFrameCallback?.invoke(audioFrame)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Audio encoding failed", e)
                     }
                 }
             }
@@ -301,7 +309,7 @@ class MediaPipeline(
      * Start audio playback using AudioTrack.
      */
     private fun startAudioPlayback(sampleRate: Int, channels: Short) {
-        val channelConfig = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val channelConfig = if (channels == 1.toShort()) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
         val bufferSize = AudioTrack.getMinBufferSize(sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
         
         audioTrack = AudioTrack.Builder()
@@ -360,7 +368,7 @@ class MediaPipeline(
      * Mute/unmute audio capture.
      */
     fun setAudioMuted(muted: Boolean) {
-        // Implementation would pause/resume audio capture
+        audioMuted = muted
         Log.d(TAG, "Audio muted: $muted")
     }
 
@@ -368,7 +376,7 @@ class MediaPipeline(
      * Mute/unmute video capture.
      */
     fun setVideoMuted(muted: Boolean) {
-        // Implementation would pause/resume camera
+        videoMuted = muted
         Log.d(TAG, "Video muted: $muted")
     }
 
@@ -376,8 +384,11 @@ class MediaPipeline(
      * Switch camera (front/back).
      */
     fun switchCamera() {
-        // Implementation would rebind camera with different selector
-        Log.d(TAG, "Switch camera requested")
+        useFrontCamera = !useFrontCamera
+        Log.d(TAG, "Switch camera: front=$useFrontCamera")
+        if (cameraProvider != null) {
+            bindCameraUseCases()
+        }
     }
 
     /**

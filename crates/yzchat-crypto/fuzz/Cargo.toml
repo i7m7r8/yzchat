@@ -4,7 +4,36 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# cargo-fuzz requires this marker to recognize the crate as a fuzz crate.
+[package.metadata]
+cargo-fuzz = true
+
+# Detach from the parent workspace: cargo-fuzz builds this crate with its
+# own flags (sanitizers, coverage) and its own lockfile.
+[workspace]
+
 [dependencies]
 yzchat-crypto = { path = ".." }
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
+
+[[bin]]
+name = "parse_ratchet_message"
+path = "fuzz_targets/parse_ratchet_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "noise_handshake"
+path = "fuzz_targets/noise_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kem_operations"
+path = "fuzz_targets/kem_operations.rs"
+test = false
+doc = false
+bench = false

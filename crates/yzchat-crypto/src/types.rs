@@ -20,18 +20,23 @@ impl fmt::Debug for IdentityPublicKey {
 }
 
 impl IdentityPublicKey {
+    #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self(bytes.to_vec())
     }
 
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
+    #[must_use]
     pub fn to_hex(&self) -> String {
         hex::encode(&self.0)
     }
 
+    /// # Errors
+    /// Returns [`hex::FromHexError`] if `hex` is not valid hex.
     pub fn from_hex(hex: &str) -> std::result::Result<Self, hex::FromHexError> {
         Ok(Self(hex::decode(hex)?))
     }

@@ -1,7 +1,10 @@
 # Rust
 /target/
 **/*.rs.bk
-Cargo.lock
+# Cargo.lock is committed on purpose: without it CI re-resolves
+# dependencies from scratch, which is how a broken pre-release
+# transitive dependency (ed25519-dalek 3.0.0-pre.1 via iroh 0.96)
+# broke the build with no code change.
 
 # Android
 *.apk

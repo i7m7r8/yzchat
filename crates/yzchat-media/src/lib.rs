@@ -5,12 +5,13 @@
 
 pub mod error;
 
-use anyhow::Context;
-use error::Result;
+// Anonymous import: rav1e::prelude::Context (the encoder context)
+// owns the `Context` name in this module.
+use anyhow::Context as _;
+use error::{Error, Result};
 use rav1e::prelude::*;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
-use uuid::Uuid;
+use tracing::{debug, info};
 
 /// A single Opus-encoded audio frame.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,15 +59,19 @@ pub struct AudioCodec {
 }
 
 impl AudioCodec {
-    /// Create a stereo Opus encoder/decoder at 48 kHz.
+    /// Create an Opus encoder/decoder pair.
+    ///
+    /// # Errors
+    /// Returns an error if `channels_count` is not 1 (mono) or 2
+    /// (stereo), or if libopus rejects the sample rate.
     pub fn new(sample_rate: u32, channels_count: u16) -> anyhow::Result<Self> {
-        let channels_count = channels_count as usize;
-        let opus_channels = if channels_count == 1 {
-            opus::Channels::Mono
-        } else {
-            opus::Channels::Stereo
+        let opus_channels = match channels_count {
+            1 => opus::Channels::Mono,
+            2 => opus::Channels::Stereo,
+            other => anyhow::bail!("unsupported channel count {other}: expected 1 or 2"),
         };
-        let encoder = opus::Encoder::new(sample_rate, opus_channels, opus::Application::Audio)
+        let channels_count = channels_count as usize;
+        let mut encoder = opus::Encoder::new(sample_rate, opus_channels, opus::Application::Audio)
             .context("opus encoder creation failed")?;
         let decoder = opus::Decoder::new(sample_rate, opus_channels)
             .context("opus decoder creation failed")?;
@@ -76,7 +81,7 @@ impl AudioCodec {
         encoder.set_complexity(10).ok();
         encoder.set_signal(opus::Signal::Auto).ok();
         encoder.set_dtx(true).ok();
-        encoder.set_fec(true).ok();
+        encoder.set_inband_fec(true).ok();
         encoder.set_packet_loss_perc(0).ok();
 
         Ok(Self {
@@ -88,6 +93,10 @@ impl AudioCodec {
     }
 
     /// Encode PCM16 samples into an Opus frame.
+    ///
+    /// # Errors
+    /// Returns an error if libopus rejects the frame (e.g. an
+    /// unsupported frame size).
     pub fn encode(&mut self, samples: &[i16]) -> anyhow::Result<Vec<u8>> {
         let mut out = vec![0u8; 4096];
         let len = self
@@ -99,7 +108,22 @@ impl AudioCodec {
         Ok(out)
     }
 
+    /// Sample rate this codec was created with.
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Channel count this codec was created with (1 or 2).
+    #[must_use]
+    pub fn channels(&self) -> u16 {
+        u16::try_from(self.channels).unwrap_or(2)
+    }
+
     /// Decode an Opus frame into PCM16 samples.
+    ///
+    /// # Errors
+    /// Returns an error if the payload is not a valid Opus packet.
     pub fn decode(&mut self, payload: &[u8]) -> anyhow::Result<Vec<i16>> {
         let max_frames = 960; // 20ms @48k
         let mut out = vec![0i16; max_frames * self.channels];
@@ -114,7 +138,7 @@ impl AudioCodec {
 
 /// Rav1e AV1 video encoder.
 pub struct VideoEncoder {
-    encoder: rav1e::Encoder,
+    context: Context<u8>,
     width: u32,
     height: u32,
     frame_count: u64,
@@ -122,39 +146,42 @@ pub struct VideoEncoder {
 
 impl VideoEncoder {
     /// Create a new AV1 encoder with the given resolution.
+    ///
+    /// # Errors
+    /// Returns an error if rav1e rejects the encoder configuration.
     pub fn new(width: u32, height: u32, bitrate_kbps: u32) -> anyhow::Result<Self> {
-        let mut config = rav1e::Config::new();
-        config.width = width as usize;
-        config.height = height as usize;
-        config.bit_depth = 8;
-        config.chroma_sampling = rav1e::ChromaSampling::Cs420;
-        config.chroma_sample_position = rav1e::ChromaSamplePosition::Unknown;
-        config.pixel_range = rav1e::PixelRange::Unspecified;
-        config.color_description = None;
-        config.mastering_display = None;
-        config.content_light = None;
-        config.still_picture = false;
-        config.tiles = 1;
-        config.tile_rows = 0;
-        config.tile_cols = 0;
-        config.speed_settings = rav1e::SpeedSettings::from_preset(6); // Balanced speed/quality
-        config.quantizer = Some(30);
-        config.min_quantizer = Some(10);
-        config.max_quantizer = Some(50);
-        config.quantizer = Some(30);
-        config.bitrate = bitrate_kbps * 1000;
-        config.max_bitrate = (bitrate_kbps * 1500) as usize;
-        config.buffer_size = (bitrate_kbps * 2000) as usize;
-        config.low_latency = true;
-        config.key_frame_interval = 30; // Keyframe every ~1s at 30fps
+        // Speed preset 6: balanced speed/quality.
+        let mut enc = EncoderConfig::with_speed_preset(6);
+        enc.width = width as usize;
+        enc.height = height as usize;
+        enc.bit_depth = 8;
+        enc.chroma_sampling = ChromaSampling::Cs420;
+        enc.chroma_sample_position = ChromaSamplePosition::Unknown;
+        enc.pixel_range = PixelRange::Limited;
+        enc.color_description = None;
+        enc.mastering_display = None;
+        enc.content_light = None;
+        enc.still_picture = false;
+        enc.tiles = 1;
+        enc.tile_rows = 0;
+        enc.tile_cols = 0;
+        enc.quantizer = 30;
+        enc.min_quantizer = 10;
+        enc.bitrate = i32::try_from(bitrate_kbps.saturating_mul(1000)).unwrap_or(i32::MAX);
+        enc.low_latency = true;
+        // Keyframe every ~1s at 30fps.
+        enc.min_key_frame_interval = 30;
+        enc.max_key_frame_interval = 30;
 
-        let encoder = config.new_encoder()
+        let config = Config::new().with_encoder_config(enc);
+        let context = config
+            .new_context()
             .context("rav1e encoder creation failed")?;
 
         info!(width, height, bitrate_kbps, "video encoder initialized");
 
         Ok(Self {
-            encoder,
+            context,
             width,
             height,
             frame_count: 0,
@@ -162,49 +189,113 @@ impl VideoEncoder {
     }
 
     /// Encode a YUV420 frame into AV1.
-    pub fn encode(&mut self, y: &[u8], u: &[u8], v: &[u8], force_keyframe: bool) -> anyhow::Result<Vec<u8>> {
-        let frame = rav1e::Frame::new(self.width as usize, self.height as usize);
-        
-        // Copy YUV data into frame planes
-        let y_stride = self.width as usize;
-        let uv_stride = y_stride / 2;
-        let y_len = y_stride * self.height as usize;
-        let uv_len = uv_stride * (self.height as usize / 2);
-        
-        frame.planes[0].data.copy_from_slice(&y[..y_len.min(frame.planes[0].data.len())]);
-        frame.planes[1].data.copy_from_slice(&u[..uv_len.min(frame.planes[1].data.len())]);
-        frame.planes[2].data.copy_from_slice(&v[..uv_len.min(frame.planes[2].data.len())]);
+    ///
+    /// # Errors
+    /// Returns an error if a plane is smaller than the configured
+    /// resolution requires, or if rav1e encoding fails.
+    pub fn encode(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        force_keyframe: bool,
+    ) -> anyhow::Result<Vec<u8>> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let uv_width = width.div_ceil(2);
 
-        if force_keyframe {
-            self.encoder.set_keyframe_request(true);
+        let expected_y = width * height;
+        let expected_uv = uv_width * height.div_ceil(2);
+        anyhow::ensure!(
+            y.len() >= expected_y && u.len() >= expected_uv && v.len() >= expected_uv,
+            "YUV420 planes too small for {width}x{height}: y={} (need {expected_y}), \
+             u={} v={} (need {expected_uv})",
+            y.len(),
+            u.len(),
+            v.len()
+        );
+
+        let mut frame = self.context.new_frame();
+        frame.planes[0].copy_from_raw_u8(y, width, 1);
+        frame.planes[1].copy_from_raw_u8(u, uv_width, 1);
+        frame.planes[2].copy_from_raw_u8(v, uv_width, 1);
+        for plane in &mut frame.planes {
+            plane.pad(width, height);
         }
 
-        self.encoder.send_frame(frame).context("send frame failed")?;
+        if force_keyframe {
+            let params = FrameParameters {
+                frame_type_override: FrameTypeOverride::Key,
+                ..Default::default()
+            };
+            self.context
+                .send_frame((frame, params))
+                .context("send frame failed")?;
+        } else {
+            self.context
+                .send_frame(frame)
+                .context("send frame failed")?;
+        }
 
         let mut packet_data = Vec::new();
-        while let Ok(packet) = self.encoder.receive_packet() {
-            packet_data.extend_from_slice(&packet.data);
+        loop {
+            match self.context.receive_packet() {
+                Ok(packet) => packet_data.extend_from_slice(&packet.data),
+                Err(EncoderStatus::NeedMoreData) => break,
+                Err(e) => return Err(e).context("receive packet failed"),
+            }
         }
 
         self.frame_count += 1;
-        debug!(frame = self.frame_count, bytes = packet_data.len(), keyframe = force_keyframe, "video frame encoded");
-        
+        debug!(
+            frame = self.frame_count,
+            bytes = packet_data.len(),
+            keyframe = force_keyframe,
+            "video frame encoded"
+        );
+
         Ok(packet_data)
     }
 
-    pub fn width(&self) -> u32 { self.width }
-    pub fn height(&self) -> u32 { self.height }
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
 }
 
 /// Media events for callbacks
 #[derive(Debug, Clone)]
 pub enum MediaEvent {
-    AudioFrameReady { call_id: String, frame: AudioFrame },
-    VideoFrameReady { call_id: String, frame: VideoFrame },
-    ScreenShareFrameReady { call_id: String, frame: ScreenShareFrame },
-    AudioFrameDecoded { call_id: String, samples: Vec<i16> },
-    VideoFrameDecoded { call_id: String, y: Vec<u8>, u: Vec<u8>, v: Vec<u8> },
-    Error { call_id: String, error: error::Error },
+    AudioFrameReady {
+        call_id: String,
+        frame: AudioFrame,
+    },
+    VideoFrameReady {
+        call_id: String,
+        frame: VideoFrame,
+    },
+    ScreenShareFrameReady {
+        call_id: String,
+        frame: ScreenShareFrame,
+    },
+    AudioFrameDecoded {
+        call_id: String,
+        samples: Vec<i16>,
+    },
+    VideoFrameDecoded {
+        call_id: String,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+    },
+    Error {
+        call_id: String,
+        error: error::Error,
+    },
 }
 
 /// Media manager: owns audio/video codecs for active calls.
@@ -214,12 +305,26 @@ pub struct MediaManager {
     active_calls: std::collections::HashMap<String, CallMediaState>,
 }
 
+/// Which camera feeds the video encoder for a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraFacing {
+    /// Front (selfie) camera.
+    Front,
+    /// Back camera.
+    Back,
+}
+
 struct CallMediaState {
     config: CallConfig,
     audio_encoder: Option<AudioCodec>,
     video_encoder: Option<VideoEncoder>,
     video_frame_interval: std::time::Duration,
     last_video_frame: std::time::Instant,
+    audio_muted: bool,
+    video_muted: bool,
+    camera_facing: CameraFacing,
+    audio_sequence: u64,
+    video_sequence: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,6 +342,7 @@ pub struct CallConfig {
 }
 
 impl MediaManager {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             audio_codec: None,
@@ -246,67 +352,110 @@ impl MediaManager {
     }
 
     /// Initialize global audio codec (shared across calls).
+    ///
+    /// # Errors
+    /// Returns an error if the channel count or sample rate is
+    /// unsupported.
     pub fn init_audio(&mut self, sample_rate: u32, channels: u16) -> Result<()> {
         self.audio_codec = Some(AudioCodec::new(sample_rate, channels)?);
         Ok(())
     }
 
     /// Initialize global video encoder (shared across calls).
+    ///
+    /// # Errors
+    /// Returns an error if rav1e rejects the configuration.
     pub fn init_video_encoder(&mut self, width: u32, height: u32, bitrate_kbps: u32) -> Result<()> {
         self.video_encoder = Some(VideoEncoder::new(width, height, bitrate_kbps)?);
         Ok(())
     }
 
     /// Start media for a call.
+    ///
+    /// # Errors
+    /// Returns an error if the audio or video codec for the call
+    /// cannot be created.
     pub fn start_call_media(&mut self, config: CallConfig) -> Result<()> {
         let mut audio_encoder = None;
         let mut video_encoder = None;
 
         if config.audio_enabled {
-            audio_encoder = Some(AudioCodec::new(config.audio_sample_rate, config.audio_channels)?);
+            audio_encoder = Some(AudioCodec::new(
+                config.audio_sample_rate,
+                config.audio_channels,
+            )?);
         }
 
         if config.video_enabled {
-            video_encoder = Some(VideoEncoder::new(config.video_width, config.video_height, config.video_bitrate_kbps)?);
+            video_encoder = Some(VideoEncoder::new(
+                config.video_width,
+                config.video_height,
+                config.video_bitrate_kbps,
+            )?);
         }
 
+        let call_id = config.call_id.clone();
         let state = CallMediaState {
-            config: config.clone(),
+            config,
             audio_encoder,
             video_encoder,
             video_frame_interval: std::time::Duration::from_millis(33), // ~30fps
             last_video_frame: std::time::Instant::now(),
+            audio_muted: false,
+            video_muted: false,
+            camera_facing: CameraFacing::Front,
+            audio_sequence: 0,
+            video_sequence: 0,
         };
 
-        self.active_calls.insert(config.call_id.clone(), state);
-        info!(call_id = %config.call_id, "call media started");
+        self.active_calls.insert(call_id.clone(), state);
+        info!(call_id = %call_id, "call media started");
         Ok(())
     }
 
     /// Stop media for a call.
+    ///
+    /// # Errors
+    /// Currently infallible; returns `Result` for API stability.
     pub fn stop_call_media(&mut self, call_id: &str) -> Result<()> {
         self.active_calls.remove(call_id);
         info!(call_id, "call media stopped");
         Ok(())
     }
 
-    /// Encode audio for a call.
+    /// Encode audio for a call. When the call is audio-muted the
+    /// samples are replaced with silence before encoding, so the
+    /// peer hears nothing while the stream (and its timing) stays
+    /// alive.
+    ///
+    /// # Errors
+    /// Returns an error if the call is unknown, audio is not enabled
+    /// for it, or Opus encoding fails.
     pub fn encode_audio(&mut self, call_id: &str, samples: &[i16]) -> Result<AudioFrame> {
-        let state = self.active_calls.get_mut(call_id)
-            .ok_or_else(|| anyhow::anyhow!("Call not found"))?;
-        
-        let encoder = state.audio_encoder.as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Audio not enabled for this call"))?;
-        
+        let state = self
+            .active_calls
+            .get_mut(call_id)
+            .ok_or_else(|| Error::Other(format!("call not found: {call_id}")))?;
+
+        let encoder = state
+            .audio_encoder
+            .as_mut()
+            .ok_or_else(|| Error::Other(format!("audio not enabled for call: {call_id}")))?;
+
+        let silence;
+        let samples = if state.audio_muted {
+            silence = vec![0i16; samples.len()];
+            &silence
+        } else {
+            samples
+        };
         let payload = encoder.encode(samples)?;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let sequence = state.audio_sequence;
+        state.audio_sequence = state.audio_sequence.wrapping_add(1);
 
         Ok(AudioFrame {
-            sequence: state.config.call_id.parse().unwrap_or(0), // Simplified
-            timestamp,
+            sequence,
+            timestamp: now_millis(),
             payload,
             sample_rate: state.config.audio_sample_rate,
             channels: state.config.audio_channels,
@@ -314,33 +463,68 @@ impl MediaManager {
     }
 
     /// Decode audio for a call.
+    ///
+    /// # Errors
+    /// Returns an error if the call is unknown, audio is not enabled
+    /// for it, or Opus decoding fails.
     pub fn decode_audio(&mut self, call_id: &str, payload: &[u8]) -> Result<Vec<i16>> {
-        let state = self.active_calls.get_mut(call_id)
-            .ok_or_else(|| anyhow::anyhow!("Call not found"))?;
-        
-        let encoder = state.audio_encoder.as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Audio not enabled for this call"))?;
-        
-        encoder.decode(payload)
+        let state = self
+            .active_calls
+            .get_mut(call_id)
+            .ok_or_else(|| Error::Other(format!("call not found: {call_id}")))?;
+
+        let encoder = state
+            .audio_encoder
+            .as_mut()
+            .ok_or_else(|| Error::Other(format!("audio not enabled for call: {call_id}")))?;
+
+        encoder.decode(payload).map_err(Error::from)
     }
 
-    /// Encode video for a call.
-    pub fn encode_video(&mut self, call_id: &str, y: &[u8], u: &[u8], v: &[u8], force_keyframe: bool) -> Result<VideoFrame> {
-        let state = self.active_calls.get_mut(call_id)
-            .ok_or_else(|| anyhow::anyhow!("Call not found"))?;
-        
-        let encoder = state.video_encoder.as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Video not enabled for this call"))?;
-        
+    /// Encode video for a call. When the call is video-muted a black
+    /// frame is encoded instead of the camera planes.
+    ///
+    /// # Errors
+    /// Returns an error if the call is unknown, video is not enabled
+    /// for it, the planes are too small, or AV1 encoding fails.
+    pub fn encode_video(
+        &mut self,
+        call_id: &str,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        force_keyframe: bool,
+    ) -> Result<VideoFrame> {
+        let state = self
+            .active_calls
+            .get_mut(call_id)
+            .ok_or_else(|| Error::Other(format!("call not found: {call_id}")))?;
+
+        let encoder = state
+            .video_encoder
+            .as_mut()
+            .ok_or_else(|| Error::Other(format!("video not enabled for call: {call_id}")))?;
+
+        let (black_y, black_uv);
+        let (y, u, v) = if state.video_muted {
+            // Limited-range black: Y=16, U=V=128.
+            black_y = vec![16u8; y.len()];
+            black_uv = vec![128u8; u.len().max(v.len())];
+            (
+                black_y.as_slice(),
+                &black_uv[..u.len()],
+                &black_uv[..v.len()],
+            )
+        } else {
+            (y, u, v)
+        };
         let payload = encoder.encode(y, u, v, force_keyframe)?;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let sequence = state.video_sequence;
+        state.video_sequence = state.video_sequence.wrapping_add(1);
 
         Ok(VideoFrame {
-            sequence: state.config.call_id.parse().unwrap_or(0),
-            timestamp,
+            sequence,
+            timestamp: now_millis(),
             payload,
             width: state.config.video_width,
             height: state.config.video_height,
@@ -349,10 +533,11 @@ impl MediaManager {
     }
 
     /// Check if it's time to send a video frame (rate limiting).
+    #[must_use]
     pub fn should_send_video_frame(&self, call_id: &str) -> bool {
-        self.active_calls.get(call_id)
-            .map(|s| s.last_video_frame.elapsed() >= s.video_frame_interval)
-            .unwrap_or(false)
+        self.active_calls
+            .get(call_id)
+            .is_some_and(|s| s.last_video_frame.elapsed() >= s.video_frame_interval)
     }
 
     /// Mark video frame sent (updates rate limiting).
@@ -362,37 +547,87 @@ impl MediaManager {
         }
     }
 
-    /// Set audio mute state for a call.
-    pub fn set_audio_muted(&mut self, call_id: &str, muted: bool) {
-        if let Some(state) = self.active_calls.get_mut(call_id) {
-            // In a real implementation, this would pause/resume audio capture
-            debug!(call_id, muted, "audio mute changed");
-        }
+    /// Set audio mute state for a call. Muted calls encode silence;
+    /// see [`Self::encode_audio`].
+    ///
+    /// # Errors
+    /// Returns an error if the call is unknown.
+    pub fn set_audio_muted(&mut self, call_id: &str, muted: bool) -> Result<()> {
+        let state = self
+            .active_calls
+            .get_mut(call_id)
+            .ok_or_else(|| Error::Other(format!("call not found: {call_id}")))?;
+        state.audio_muted = muted;
+        debug!(call_id, muted, "audio mute changed");
+        Ok(())
     }
 
-    /// Set video mute state for a call.
-    pub fn set_video_muted(&mut self, call_id: &str, muted: bool) {
-        if let Some(state) = self.active_calls.get_mut(call_id) {
-            // In a real implementation, this would pause/resume video capture
-            debug!(call_id, muted, "video mute changed");
-        }
+    /// Whether a call is audio-muted (`None` if the call is unknown).
+    #[must_use]
+    pub fn is_audio_muted(&self, call_id: &str) -> Option<bool> {
+        self.active_calls.get(call_id).map(|s| s.audio_muted)
     }
 
-    /// Switch camera for a call (front/back).
-    pub fn switch_camera(&mut self, call_id: &str) {
-        if let Some(state) = self.active_calls.get_mut(call_id) {
-            // In a real implementation, this would switch camera source
-            debug!(call_id, "camera switched");
-        }
+    /// Set video mute state for a call. Muted calls encode black
+    /// frames; see [`Self::encode_video`].
+    ///
+    /// # Errors
+    /// Returns an error if the call is unknown.
+    pub fn set_video_muted(&mut self, call_id: &str, muted: bool) -> Result<()> {
+        let state = self
+            .active_calls
+            .get_mut(call_id)
+            .ok_or_else(|| Error::Other(format!("call not found: {call_id}")))?;
+        state.video_muted = muted;
+        debug!(call_id, muted, "video mute changed");
+        Ok(())
+    }
+
+    /// Whether a call is video-muted (`None` if the call is unknown).
+    #[must_use]
+    pub fn is_video_muted(&self, call_id: &str) -> Option<bool> {
+        self.active_calls.get(call_id).map(|s| s.video_muted)
+    }
+
+    /// Switch camera for a call (front/back) and return the new
+    /// facing. The platform layer owns actual camera capture; this
+    /// records which source the call is using so state stays
+    /// consistent across the FFI boundary.
+    ///
+    /// # Errors
+    /// Returns an error if the call is unknown.
+    pub fn switch_camera(&mut self, call_id: &str) -> Result<CameraFacing> {
+        let state = self
+            .active_calls
+            .get_mut(call_id)
+            .ok_or_else(|| Error::Other(format!("call not found: {call_id}")))?;
+        state.camera_facing = match state.camera_facing {
+            CameraFacing::Front => CameraFacing::Back,
+            CameraFacing::Back => CameraFacing::Front,
+        };
+        debug!(call_id, facing = ?state.camera_facing, "camera switched");
+        Ok(state.camera_facing)
+    }
+
+    /// Current camera facing for a call (`None` if unknown).
+    #[must_use]
+    pub fn camera_facing(&self, call_id: &str) -> Option<CameraFacing> {
+        self.active_calls.get(call_id).map(|s| s.camera_facing)
+    }
+
+    /// Whether media state exists for a call.
+    #[must_use]
+    pub fn has_call(&self, call_id: &str) -> bool {
+        self.active_calls.contains_key(call_id)
     }
 
     /// Get mutable reference to global audio codec.
-    pub fn audio_codec(&mut self) -> Option<&mut AudioCodec> {
+    pub const fn audio_codec(&mut self) -> Option<&mut AudioCodec> {
         self.audio_codec.as_mut()
     }
 
     /// Get mutable reference to global video encoder.
-    pub fn video_encoder(&mut self) -> Option<&mut VideoEncoder> {
+    pub const fn video_encoder(&mut self) -> Option<&mut VideoEncoder> {
         self.video_encoder.as_mut()
     }
 }
@@ -401,6 +636,16 @@ impl Default for MediaManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn now_millis() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -431,7 +676,7 @@ mod tests {
 
         let config = CallConfig {
             call_id: "test-call".into(),
-            peer_id: vec![1,2,3],
+            peer_id: vec![1, 2, 3],
             audio_enabled: true,
             video_enabled: true,
             screen_share_enabled: false,
@@ -442,10 +687,62 @@ mod tests {
             video_bitrate_kbps: 1000,
         };
 
-        manager.start_call_media(config.clone()).unwrap();
+        manager.start_call_media(config).unwrap();
         assert!(manager.active_calls.contains_key("test-call"));
-        
+
         manager.stop_call_media("test-call").unwrap();
         assert!(!manager.active_calls.contains_key("test-call"));
+    }
+
+    fn test_config(call_id: &str) -> CallConfig {
+        CallConfig {
+            call_id: call_id.into(),
+            peer_id: vec![1, 2, 3],
+            audio_enabled: true,
+            video_enabled: true,
+            screen_share_enabled: false,
+            audio_sample_rate: 48000,
+            audio_channels: 2,
+            video_width: 640,
+            video_height: 480,
+            video_bitrate_kbps: 1000,
+        }
+    }
+
+    #[test]
+    fn mute_and_camera_state_are_real() {
+        let mut manager = MediaManager::new();
+        manager.start_call_media(test_config("call-1")).unwrap();
+
+        assert_eq!(manager.is_audio_muted("call-1"), Some(false));
+        manager.set_audio_muted("call-1", true).unwrap();
+        assert_eq!(manager.is_audio_muted("call-1"), Some(true));
+
+        // Muted encode produces a valid Opus frame of silence.
+        let loud = vec![i16::MAX; 960 * 2];
+        let frame = manager.encode_audio("call-1", &loud).unwrap();
+        assert_eq!(frame.sequence, 0);
+        let decoded = manager.decode_audio("call-1", &frame.payload).unwrap();
+        assert!(decoded.iter().all(|s| s.abs() < 100));
+
+        let frame2 = manager.encode_audio("call-1", &loud).unwrap();
+        assert_eq!(frame2.sequence, 1);
+
+        assert_eq!(manager.camera_facing("call-1"), Some(CameraFacing::Front));
+        assert_eq!(manager.switch_camera("call-1").unwrap(), CameraFacing::Back);
+        assert_eq!(
+            manager.switch_camera("call-1").unwrap(),
+            CameraFacing::Front
+        );
+
+        assert!(manager.set_audio_muted("nope", true).is_err());
+        assert!(manager.switch_camera("nope").is_err());
+        assert_eq!(manager.is_audio_muted("nope"), None);
+    }
+
+    #[test]
+    fn invalid_channel_count_rejected() {
+        assert!(AudioCodec::new(48000, 3).is_err());
+        assert!(AudioCodec::new(48000, 0).is_err());
     }
 }

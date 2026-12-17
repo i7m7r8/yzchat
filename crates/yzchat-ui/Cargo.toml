@@ -2,6 +2,10 @@
 name = "yzchat-ui"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Cross-platform Signal-like UI for yzchat (Slint, all-Rust)"
 
 [dependencies]

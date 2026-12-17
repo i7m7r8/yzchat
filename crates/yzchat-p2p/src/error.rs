@@ -1,8 +1,14 @@
 //! Error types for yzchat-p2p
+//!
+//! Payloads are plain strings so the error types are `Clone`, which the
+//! event enums (`P2PEvent`, `SignalingEvent`) require. The previous
+//! version wrapped `anyhow::Error` / `io::Error` / `serde_json::Error`
+//! (none of which are `Clone`) and `iroh::Error` (removed in iroh 1.x),
+//! so the crate did not compile.
 
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum Error {
     #[error("P2P manager not started")]
     NotStarted,
@@ -32,20 +38,20 @@ pub enum Error {
     NatTraversalFailed { reason: String },
 
     #[error("Iroh error: {0}")]
-    Iroh(#[from] iroh::Error),
+    Iroh(String),
 
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(String),
 
     #[error("Serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+    Serialization(String),
 
     #[error("Other error: {0}")]
-    Other(#[from] anyhow::Error),
+    Other(String),
 }
 
 /// Signaling-specific errors
-#[derive(Error, Debug)]
+#[derive(Error, Debug, Clone)]
 pub enum SignalingError {
     #[error("Signaling not started")]
     NotStarted,
@@ -63,21 +69,21 @@ pub enum SignalingError {
     SendFailed { reason: String },
 
     #[error("Iroh error: {0}")]
-    Iroh(#[from] iroh::Error),
+    Iroh(String),
 
     #[error("Other error: {0}")]
-    Other(#[from] anyhow::Error),
+    Other(String),
 }
 
 impl From<Error> for SignalingError {
     fn from(err: Error) -> Self {
         match err {
-            Error::NotStarted => SignalingError::NotStarted,
-            Error::PeerNotFound => SignalingError::PeerNotFound,
-            Error::Serialization(e) => SignalingError::SerializationError { reason: e.to_string() },
-            Error::SendFailed { reason } => SignalingError::SendFailed { reason },
-            Error::Iroh(e) => SignalingError::Iroh(e),
-            _ => SignalingError::Other(err.into()),
+            Error::NotStarted => Self::NotStarted,
+            Error::PeerNotFound => Self::PeerNotFound,
+            Error::Serialization(reason) => Self::SerializationError { reason },
+            Error::SendFailed { reason } => Self::SendFailed { reason },
+            Error::Iroh(reason) => Self::Iroh(reason),
+            other => Self::Other(other.to_string()),
         }
     }
 }

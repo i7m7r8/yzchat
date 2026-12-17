@@ -2,21 +2,31 @@
 name = "yzchat-p2p"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "P2P networking layer for yzchat"
 
 [dependencies]
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 dashmap = { workspace = true }
-rand = { workspace = true }
+uuid = { workspace = true }
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tracing = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 
-# iroh for P2P QUIC transport
-iroh = { version = "0.96", features = ["address-lookup-mdns", "address-lookup-pkarr-dht", "metrics"] }
+# iroh for P2P QUIC transport. 1.x split address lookup out of the main
+# crate: the old address-lookup-mdns / address-lookup-pkarr-dht features
+# are now the iroh-mdns-address-lookup (mDNS local discovery) and
+# iroh-mainline-address-lookup (pkarr records on the Mainline DHT)
+# crates, wired into the endpoint builder in src/lib.rs. The metrics
+# feature is part of iroh's default features in 1.x.
+iroh = { version = "1.7" }
+iroh-mdns-address-lookup = { version = "0.6" }
+iroh-mainline-address-lookup = { version = "0.6" }
 
 [features]
 default = ["std"]

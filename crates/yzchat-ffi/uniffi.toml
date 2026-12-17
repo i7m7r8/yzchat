@@ -1,0 +1,6 @@
+# UniFFI binding generation config. CI runs
+# `uniffi-bindgen generate --library <libyzchat_ffi.so> --language kotlin`
+# from this directory; library mode loads this file from the crate
+# root. The Android app imports the generated types as org.yzchat.*.
+[bindings.kotlin]
+package_name = "org.yzchat"
