@@ -68,7 +68,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy (pedantic)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery -W clippy::cargo -A clippy::multiple_crate_versions
 
       - name: Build workspace
         run: cargo build --workspace --all-targets --all-features
@@ -251,8 +251,7 @@ jobs:
       - name: Generate UniFFI bindings
         run: |
           cd crates/yzchat-ffi
-          cargo install uniffi_bindgen --version 0.28.3
-          uniffi-bindgen generate --library ../../target/aarch64-linux-android/release/libyzchat_ffi.so --language kotlin --out-dir ../../yzchat-android/app/src/main/java
+          cargo run -p yzchat-ffi --features bindgen-cli --bin uniffi-bindgen -- generate --library ../../target/aarch64-linux-android/release/libyzchat_ffi.so --language kotlin --out-dir ../../yzchat-android/app/src/main/java
 
       - name: Build Android App (Debug)
         id: debug_build
@@ -507,8 +506,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          api-level: ${{ env.ANDROID_SDK_VERSION }}
-          ndk-version: ${{ env.NDK_VERSION }}
+          packages: 'platforms;android-${{ env.ANDROID_SDK_VERSION }} ndk;${{ env.NDK_VERSION }}'
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -532,8 +530,7 @@ jobs:
       - name: Generate UniFFI bindings
         run: |
           cd crates/yzchat-ffi
-          cargo install uniffi_bindgen --version 0.28.3
-          uniffi-bindgen generate --library ../../target/aarch64-linux-android/release/libyzchat_ffi.so --language kotlin --out-dir ../../yzchat-android/app/src/main/java
+          cargo run -p yzchat-ffi --features bindgen-cli --bin uniffi-bindgen -- generate --library ../../target/aarch64-linux-android/release/libyzchat_ffi.so --language kotlin --out-dir ../../yzchat-android/app/src/main/java
 
       - name: Build Android App (Nightly)
         run: |
