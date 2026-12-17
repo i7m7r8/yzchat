@@ -1,6 +1,9 @@
-# UniFFI binding generation config. CI runs
-# `uniffi-bindgen generate --library <libyzchat_ffi.so> --language kotlin`
-# from this directory; library mode loads this file from the crate
-# root. The Android app imports the generated types as org.yzchat.*.
+# UniFFI binding generation config. CI generates Kotlin bindings
+# from src/yzchat.udl (UDL mode) because the release profile strips
+# symbols, which removes the UniFFI metadata library mode needs.
+# The Android app imports the generated types as org.yzchat.*.
 [bindings.kotlin]
 package_name = "org.yzchat"
+# UDL-mode generation (CI) cannot infer the cdylib name from a
+# stripped release .so; pin it so bindings load libyzchat_ffi.so.
+cdylib_name = "yzchat_ffi"
