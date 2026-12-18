@@ -20,11 +20,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material3.Divider
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -36,6 +38,8 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
+import org.yzchat.security.fingerprintIdentityKey
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,10 +76,12 @@ fun ChatScreen(
     messages: List<MessageItem> = emptyList(),
     onBackClick: () -> Unit,
     onSendMessage: (String) -> Boolean,
-    canSendMessage: Boolean = false
+    canSendMessage: Boolean = false,
+    identityKeyBytes: ByteArray? = null
 ) {
     var messageText by remember { mutableStateOf("") }
     var sendStatus by remember { mutableStateOf<String?>(null) }
+    var showIdentityFingerprint by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -116,6 +122,11 @@ fun ChatScreen(
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showIdentityFingerprint = true }) {
+                        Icon(Icons.Default.Info, contentDescription = "Identity fingerprint")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -188,6 +199,38 @@ fun ChatScreen(
                 canSendMessage = canSendMessage
             )
         }
+    }
+
+    if (showIdentityFingerprint) {
+        val fingerprint = identityKeyBytes?.let { key ->
+            runCatching { fingerprintIdentityKey(key) }.getOrNull()
+        }
+        AlertDialog(
+            onDismissRequest = { showIdentityFingerprint = false },
+            title = { Text("Identity fingerprint") },
+            text = {
+                Column {
+                    if (fingerprint == null) {
+                        Text("Fingerprint unavailable")
+                        Text(
+                            "This chat currently has no provisioned peer identity public key. A contact name alone cannot be used to calculate or compare one. This contact is not verified."
+                        )
+                    } else {
+                        Text("SHA-256 identity fingerprint (v1)")
+                        Text(fingerprint)
+                        Text(
+                            "Ask your contact for their own identity fingerprint through a separate trusted channel, such as in person. Compare every group. If any group differs, do not trust this identity."
+                        )
+                        Text("Showing this fingerprint does not verify the contact.")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showIdentityFingerprint = false }) {
+                    Text("Close")
+                }
+            }
+        )
     }
 }
 
