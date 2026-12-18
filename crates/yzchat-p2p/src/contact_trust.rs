@@ -595,7 +595,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.store_path();
         let _store = DurableContactTrustStore::create(&path).unwrap();
-        let lock_path = path.with_file_name(format!(".trust.json.yzchat-lock"));
+        let lock_path = path.with_file_name(".trust.json.yzchat-lock".to_string());
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
