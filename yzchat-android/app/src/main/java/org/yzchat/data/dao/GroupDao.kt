@@ -27,6 +27,9 @@ interface GroupDao {
     @Query("SELECT * FROM groups WHERE id = :id")
     suspend fun get(id: String): GroupEntity?
 
+    @Query("SELECT * FROM groups WHERE id = :id")
+    fun observeById(id: String): Flow<GroupEntity?>
+
     @Query("SELECT * FROM groups ORDER BY updatedAt DESC")
     fun getAll(): Flow<List<GroupEntity>>
 
