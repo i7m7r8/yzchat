@@ -516,6 +516,9 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+
       - name: Build Rust for Android (Nightly)
         run: |
           cd crates/yzchat-ffi
