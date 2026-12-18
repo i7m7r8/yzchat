@@ -26,6 +26,9 @@ interface ContactDao {
     @Query("SELECT * FROM contacts WHERE identityKey = :identityKey")
     suspend fun get(identityKey: String): ContactEntity?
 
+    @Query("SELECT * FROM contacts WHERE identityKey = :identityKey")
+    fun observeByIdentity(identityKey: String): Flow<ContactEntity?>
+
     @Query("SELECT * FROM contacts ORDER BY updatedAt DESC")
     fun getAll(): Flow<List<ContactEntity>>
 
