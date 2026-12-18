@@ -10,6 +10,7 @@
 //! blocking framed I/O operation are bounded, but this is not a production DoS
 //! strategy or a production-ready messaging protocol.
 
+use crate::identity_binding::VerifiedNoisePeerPin;
 use anyhow::{ensure, Context, Result};
 use rand::RngCore;
 use snow::{Builder, HandshakeState, TransportState};
@@ -62,7 +63,7 @@ pub struct AuthenticatedChannel {
 
 impl AuthenticatedChannel {
     /// Run Noise IK as initiator, requiring the expected responder static key.
-    pub fn initiate(
+    fn initiate(
         stream: TcpStream,
         local_static_private: &[u8; 32],
         expected_responder_static: &[u8; 32],
@@ -72,6 +73,20 @@ impl AuthenticatedChannel {
             local_static_private,
             expected_responder_static,
             IO_DEADLINE,
+        )
+    }
+
+    /// Run Noise IK using a peer key previously authorized by a versioned
+    /// identity binding and an explicit out-of-band contact identity pin.
+    pub fn initiate_for_verified_peer(
+        stream: TcpStream,
+        local_static_private: &[u8; 32],
+        expected_responder: &VerifiedNoisePeerPin,
+    ) -> Result<Self> {
+        Self::initiate(
+            stream,
+            local_static_private,
+            expected_responder.noise_static_public_key(),
         )
     }
 
@@ -138,7 +153,7 @@ impl AuthenticatedChannel {
     }
 
     /// Run Noise IK as responder, rejecting any initiator other than the pinned key.
-    pub fn accept(
+    fn accept(
         stream: TcpStream,
         local_static_private: &[u8; 32],
         expected_initiator_static: &[u8; 32],
@@ -148,6 +163,20 @@ impl AuthenticatedChannel {
             local_static_private,
             expected_initiator_static,
             IO_DEADLINE,
+        )
+    }
+
+    /// Run Noise IK using a peer key previously authorized by a versioned
+    /// identity binding and an explicit out-of-band contact identity pin.
+    pub fn accept_for_verified_peer(
+        stream: TcpStream,
+        local_static_private: &[u8; 32],
+        expected_initiator: &VerifiedNoisePeerPin,
+    ) -> Result<Self> {
+        Self::accept(
+            stream,
+            local_static_private,
+            expected_initiator.noise_static_public_key(),
         )
     }
 
