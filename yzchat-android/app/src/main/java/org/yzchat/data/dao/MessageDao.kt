@@ -29,8 +29,22 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC LIMIT :limit OFFSET :offset")
     suspend fun getByConversation(conversationId: String, limit: Int, offset: Int): List<MessageEntity>
 
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC LIMIT :limit")
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp DESC, id DESC LIMIT :limit")
     fun getByConversationFlow(conversationId: String, limit: Int): Flow<List<MessageEntity>>
+
+    @Query("""
+        SELECT * FROM messages
+        WHERE conversationId = :conversationId
+          AND (timestamp < :beforeTimestamp OR (timestamp = :beforeTimestamp AND id < :beforeId))
+        ORDER BY timestamp DESC, id DESC
+        LIMIT :limit
+    """)
+    suspend fun getOlderThan(
+        conversationId: String,
+        beforeTimestamp: Long,
+        beforeId: String,
+        limit: Int
+    ): List<MessageEntity>
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND timestamp > :after ORDER BY timestamp DESC")
     suspend fun getNewerThan(conversationId: String, after: String): List<MessageEntity>
